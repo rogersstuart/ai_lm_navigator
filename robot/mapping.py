@@ -1,0 +1,111 @@
+"""Top-down log-odds occupancy grid built from back-projected depth.
+
+Ported in spirit from ai_lm_simulator's occupancy/mapping layer, but fed by a depth camera
+instead of lidar. Only depth points within an obstacle HEIGHT BAND become "occupied"; floor
+returns mark "free". The grid is honest: it contains only what the camera has actually seen.
+
+Coordinate frames (the bug-prone part -- verify with map_demo.py before trusting it):
+  Camera (OpenCV): X right, Y down, Z forward.
+  World (Unity):   X right, Y up,   Z forward; yaw about +Y, heading = (sin yaw, cos yaw).
+At yaw=0, pitch=0 the camera looks along world +Z, so:
+  Z_c(forward) -> +Z,  X_c(right) -> +X,  Y_c(down) -> -Y.
+Pitch (cameraHorizon, + = looking down) tilts the camera basis about its right axis.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+
+class OccupancyGrid:
+    def __init__(self, size_m: float = 12.0, res_m: float = 0.05, max_range: float = 5.0,
+                 obstacle_lo: float = 0.20, obstacle_hi: float = 1.80) -> None:
+        self.res = res_m
+        self.n = int(round(size_m / res_m))
+        self.max_range = max_range
+        self.lo, self.hi = obstacle_lo, obstacle_hi
+        self.log = np.zeros((self.n, self.n), dtype=np.float32)  # log-odds; 0 = unknown
+        self.L_OCC, self.L_FREE, self.CLAMP = 0.85, -0.40, 8.0
+        self.origin: tuple[float, float] | None = None  # world (x,z) mapped to grid centre
+        self.last_pose = None
+
+    # --- world <-> grid -------------------------------------------------------
+    def _cells(self, wx: np.ndarray, wz: np.ndarray):
+        gx = np.floor((wx - self.origin[0]) / self.res + self.n / 2).astype(np.int32)
+        gz = np.floor((wz - self.origin[1]) / self.res + self.n / 2).astype(np.int32)
+        return gx, gz
+
+    def world_to_cell(self, wx: float, wz: float) -> tuple[int, int]:
+        gx, gz = self._cells(np.array([wx]), np.array([wz]))
+        return int(gx[0]), int(gz[0])
+
+    def cell_to_world(self, gx: int, gz: int) -> tuple[float, float]:
+        wx = (gx - self.n / 2 + 0.5) * self.res + self.origin[0]
+        wz = (gz - self.n / 2 + 0.5) * self.res + self.origin[1]
+        return wx, wz
+
+    # --- update ---------------------------------------------------------------
+    def update(self, frame) -> None:
+        d = frame.depth
+        H, W = d.shape
+        intr, pose = frame.intr, frame.pose
+        if self.origin is None:
+            self.origin = (pose.x, pose.z)
+        self.last_pose = pose
+
+        us, vs = np.meshgrid(np.arange(W), np.arange(H))
+        valid = (d > 0.1) & (d < self.max_range)
+        u = us[valid].astype(np.float32)
+        v = vs[valid].astype(np.float32)
+        dd = d[valid].astype(np.float32)
+
+        # camera-space (OpenCV: x right, y down, z forward)
+        xc = (u - intr.cx) / intr.fx * dd
+        yc = (v - intr.cy) / intr.fy * dd
+        zc = dd
+
+        th = math.radians(pose.yaw_deg)
+        ph = math.radians(pose.pitch_deg)
+        st, ct, sp, cp = math.sin(th), math.cos(th), math.sin(ph), math.cos(ph)
+        # World basis vectors for the camera axes (derived in the module docstring frame):
+        Fx, Fy, Fz = st * cp, -sp, ct * cp          # camera +Z (forward), pitched down
+        Rx, Ry, Rz = ct, 0.0, -st                   # camera +X (right), on the ground plane
+        Dx, Dy, Dz = -sp * st, -cp, -sp * ct        # camera +Y (down)
+
+        wx = pose.x + zc * Fx + xc * Rx + yc * Dx
+        wy = pose.cam_height + zc * Fy + xc * Ry + yc * Dy
+        wz = pose.z + zc * Fz + xc * Rz + yc * Dz
+
+        gx, gz = self._cells(wx, wz)
+        inb = (gx >= 0) & (gx < self.n) & (gz >= 0) & (gz < self.n)
+        gx, gz, wy = gx[inb], gz[inb], wy[inb]
+
+        obstacle = (wy > self.lo) & (wy < self.hi)
+        floor = wy <= self.lo  # returns at/below the band are traversable ground -> free
+
+        np.add.at(self.log, (gz[obstacle], gx[obstacle]), self.L_OCC)
+        np.add.at(self.log, (gz[floor], gx[floor]), self.L_FREE)
+        np.clip(self.log, -self.CLAMP, self.CLAMP, out=self.log)
+
+    # --- queries / viz --------------------------------------------------------
+    def prob(self) -> np.ndarray:
+        """Occupancy probability in [0,1] (0.5 = unknown)."""
+        return 1.0 - 1.0 / (1.0 + np.exp(self.log))
+
+    def to_image(self) -> np.ndarray:
+        """Render the map for visual sanity-checking: grey=unknown, white=free, black=occupied,
+        red dot = agent, green tick = heading. Returns (n, n, 3) uint8 (row 0 = +z at top)."""
+        p = self.prob()
+        img = np.full((self.n, self.n, 3), 128, np.uint8)   # unknown grey
+        img[p < 0.35] = (255, 255, 255)                     # free
+        img[p > 0.65] = (0, 0, 0)                           # occupied
+        if self.last_pose is not None and self.origin is not None:
+            ax, az = self.world_to_cell(self.last_pose.x, self.last_pose.z)
+            th = math.radians(self.last_pose.yaw_deg)
+            hx = int(ax + 6 * math.sin(th)); hz = int(az + 6 * math.cos(th))
+            for (cx, cz, col) in [(ax, az, (255, 0, 0)), (hx, hz, (0, 200, 0))]:
+                if 0 <= cx < self.n and 0 <= cz < self.n:
+                    img[max(0, cz - 1):cz + 2, max(0, cx - 1):cx + 2] = col
+        return np.flipud(img)  # flip so +z (forward at yaw 0) points up in the image
