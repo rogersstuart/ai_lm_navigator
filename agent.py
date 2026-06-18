@@ -58,6 +58,28 @@ def main() -> None:
         memory.update(objects.detect(f), step)
         return f
 
+    def approach_target(known, step: int, budget: int = 25) -> bool:
+        """Local reactive servo to a recognized target: face it, move in, perceiving each step --
+        so a mug on a counter (which the global planner won't path onto) still gets within reach
+        and view. Returns True once the target is confirmed in view and close."""
+        f2 = sensor.read()
+        for _ in range(budget):
+            if memory.visible_target(args.target):
+                return True
+            dx, dz = known[0] - f2.pose.x, known[1] - f2.pose.z
+            dist = math.hypot(dx, dz)
+            err = (math.degrees(math.atan2(dx, dz)) - f2.pose.yaw_deg + 180) % 360 - 180
+            if abs(err) > 20:
+                recorder.step(c, "RotateRight" if err > 0 else "RotateLeft")
+            elif dist > 1.0:
+                e = recorder.step(c, "MoveAhead")
+                if not e.metadata["lastActionSuccess"]:
+                    recorder.step(c, "RotateRight")     # blocked (the counter) -> turn and retry
+            else:
+                recorder.step(c, "RotateLeft")          # close: pan to bring it into frame
+            f2 = perceive(step)
+        return memory.visible_target(args.target)
+
     f = perceive(0)
     recorder.capture(c)
     for _ in range(12):                           # initial 360 scan: see what's around spawn
@@ -75,20 +97,32 @@ def main() -> None:
         cur = (f.pose.x, f.pose.z)
         known = memory.find(args.target)
         if known is not None:
-            # The target has been recognized -> drive straight to it (the LLM's job is done).
-            print(f"step {step:2d} | approach {args.target[:13]:13s} | recognized; driving to it")
-            goal, chosen = known, args.target
-        else:
-            frontier = grid.nearest_frontier(cur)
-            map_note = "unexplored frontier remains" if frontier else "area largely explored"
-            d = policy.decide(args.target, memory.summary(), map_note, feedback)
-            feedback = ""
-            print(f"step {step:2d} | {d['action']:7s} {d['target'][:13]:13s} | {d['reasoning'][:52]}")
-            if d["action"] == "done":
-                feedback = "You said done but the TARGET is not in view & within reach. Keep going."
-                continue
-            chosen = d["target"] if d["action"] == "goto" else "frontier"
-            goal = (memory.find(d["target"]) if d["action"] == "goto" else None) or frontier
+            # Target recognized -> get near via the planner if far, then reactively close in.
+            print(f"step {step:2d} | approach {args.target[:13]:13s} | recognized; closing in")
+            if math.dist(cur, known) > 2.0:
+                follower.goto(known, max_actions=max(8, args.max_steps - step), log=False)
+                f = perceive(step)
+            if approach_target(known, step):
+                result = {"success": True, "steps": step, "reason": "reached"}
+                print(f"  -> {args.target} in view & within reach"); break
+            # Couldn't confirm (bad/occluded detection) -> forget it and search from elsewhere.
+            for k in [k for k in memory.objects
+                      if args.target.lower() in k or k in args.target.lower()]:
+                memory.objects.pop(k, None)
+            feedback = (f"You went to where the {args.target} seemed to be but couldn't confirm "
+                        "it; keep searching from a new vantage.")
+            continue
+
+        frontier = grid.nearest_frontier(cur)
+        map_note = "unexplored frontier remains" if frontier else "area largely explored"
+        d = policy.decide(args.target, memory.summary(), map_note, feedback)
+        feedback = ""
+        print(f"step {step:2d} | {d['action']:7s} {d['target'][:13]:13s} | {d['reasoning'][:52]}")
+        if d["action"] == "done":
+            feedback = "You said done but the TARGET is not in view & within reach. Keep going."
+            continue
+        chosen = d["target"] if d["action"] == "goto" else "frontier"
+        goal = (memory.find(d["target"]) if d["action"] == "goto" else None) or frontier
 
         if goal is None:                          # nothing known and nothing to explore -> scan
             for _ in range(6):
@@ -98,7 +132,7 @@ def main() -> None:
 
         res = follower.goto(goal, max_actions=max(8, args.max_steps - step), log=False)
         f = perceive(step)
-        if known is None and res["status"] == "arrived" and res["actions"] == 0:
+        if res["status"] == "arrived" and res["actions"] == 0:
             # Already standing at that landmark and the target isn't here -> don't revisit it.
             feedback = (f"You are already at the {chosen} and the {args.target} is not here. "
                         "Explore a new area instead of going back to it.")
