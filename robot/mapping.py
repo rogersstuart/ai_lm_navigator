@@ -123,6 +123,27 @@ class OccupancyGrid:
         """Occupancy probability in [0,1] (0.5 = unknown)."""
         return 1.0 - 1.0 / (1.0 + np.exp(self.log))
 
+    def nearest_frontier(self, from_xz):
+        """World (x,z) of the nearest FREE cell adjacent to UNKNOWN space -- the edge of the
+        explored region, i.e. where to go to discover more. Returns None if nothing to explore."""
+        if self.origin is None:
+            return None
+        p = self.prob()
+        free = p < 0.35
+        unknown = (p >= 0.35) & (p <= 0.65)
+        fr = np.zeros_like(free)                 # free cells touching unknown (4-neighbour)
+        fr[1:, :] |= free[1:, :] & unknown[:-1, :]
+        fr[:-1, :] |= free[:-1, :] & unknown[1:, :]
+        fr[:, 1:] |= free[:, 1:] & unknown[:, :-1]
+        fr[:, :-1] |= free[:, :-1] & unknown[:, 1:]
+        idx = np.argwhere(fr)                    # rows of (gz, gx)
+        if idx.size == 0:
+            return None
+        agx, agz = self.world_to_cell(*from_xz)
+        d2 = (idx[:, 0] - agz) ** 2 + (idx[:, 1] - agx) ** 2
+        gz, gx = idx[int(d2.argmin())]
+        return self.cell_to_world(int(gx), int(gz))
+
     def to_image(self) -> np.ndarray:
         """Render the map for visual sanity-checking: grey=unknown, white=free, black=occupied,
         red dot = agent, green tick = heading. Returns (n, n, 3) uint8 (row 0 = +z at top)."""

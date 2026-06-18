@@ -100,6 +100,17 @@ def add_localize_arg(ap) -> None:
                     help="relative wheel/gyro odometry noise for --localize")
 
 
+def add_objects_arg(ap) -> None:
+    ap.add_argument("--objects", choices=["thor", "vlm"], default="thor",
+                    help="object perception: thor=ground-truth oracle, vlm=OpenAI vision (real)")
+
+
+def make_object_source(name: str):
+    """'thor' -> ground-truth oracle (sim stand-in); 'vlm' -> OpenAI vision recognition."""
+    from robot.perception import ThorObjects, VLMObjects
+    return VLMObjects() if name == "vlm" else ThorObjects()
+
+
 def make_localizer(controller, enabled: bool, noise: float = 0.03):
     """Build an EKF localizer seeded at the agent's start pose, or None to use ground-truth pose."""
     if not enabled:
