@@ -60,6 +60,10 @@ def main() -> None:
 
     f = perceive(0)
     recorder.capture(c)
+    for _ in range(12):                           # initial 360 scan: see what's around spawn
+        recorder.step(c, "RotateRight")
+        f = perceive(0)
+
     feedback = ""
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
@@ -69,30 +73,39 @@ def main() -> None:
             print(f"  -> {args.target} in view & within reach"); break
 
         cur = (f.pose.x, f.pose.z)
-        frontier = grid.nearest_frontier(cur)
-        map_note = "unexplored frontier remains" if frontier else "area largely explored"
-        d = policy.decide(args.target, memory.summary(), map_note, feedback)
-        feedback = ""
-        print(f"step {step:2d} | {d['action']:7s} {d['target'][:14]:14s} | {d['reasoning'][:54]}")
+        known = memory.find(args.target)
+        if known is not None:
+            # The target has been recognized -> drive straight to it (the LLM's job is done).
+            print(f"step {step:2d} | approach {args.target[:13]:13s} | recognized; driving to it")
+            goal, chosen = known, args.target
+        else:
+            frontier = grid.nearest_frontier(cur)
+            map_note = "unexplored frontier remains" if frontier else "area largely explored"
+            d = policy.decide(args.target, memory.summary(), map_note, feedback)
+            feedback = ""
+            print(f"step {step:2d} | {d['action']:7s} {d['target'][:13]:13s} | {d['reasoning'][:52]}")
+            if d["action"] == "done":
+                feedback = "You said done but the TARGET is not in view & within reach. Keep going."
+                continue
+            chosen = d["target"] if d["action"] == "goto" else "frontier"
+            goal = (memory.find(d["target"]) if d["action"] == "goto" else None) or frontier
 
-        if d["action"] == "done":
-            if memory.visible_target(args.target):
-                result = {"success": True, "steps": step, "reason": "declared_done"}; break
-            feedback = "You said done but the TARGET is not in view and within reach. Keep going."
+        if goal is None:                          # nothing known and nothing to explore -> scan
+            for _ in range(6):
+                recorder.step(c, "RotateRight")
+                f = perceive(step)
             continue
 
-        if d["action"] == "goto":
-            goal = memory.find(d["target"]) or memory.find(args.target)
-            if goal is None:                      # asked to go to something unknown -> explore
-                goal = frontier
-        else:                                     # explore
-            goal = frontier
-
-        if goal is None:                          # nothing to explore: rotate to scan
-            recorder.step(c, "RotateRight"); f = perceive(step); continue
-
-        follower.goto(goal, max_actions=max(8, args.max_steps - step), log=False)
+        res = follower.goto(goal, max_actions=max(8, args.max_steps - step), log=False)
         f = perceive(step)
+        if known is None and res["status"] == "arrived" and res["actions"] == 0:
+            # Already standing at that landmark and the target isn't here -> don't revisit it.
+            feedback = (f"You are already at the {chosen} and the {args.target} is not here. "
+                        "Explore a new area instead of going back to it.")
+            fr = grid.nearest_frontier((f.pose.x, f.pose.z))
+            if fr is not None:
+                follower.goto(fr, max_actions=20, log=False)
+                f = perceive(step)
 
     print(f"[agent] RESULT: {result}")
     c.stop()
