@@ -34,7 +34,7 @@ def main() -> None:
     os.makedirs(args.out, exist_ok=True)
 
     c = build_controller(args.scene, args.width, args.height, depth=True)
-    sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth))
+    sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale))
     grid = OccupancyGrid()
     recorder = Recorder(smooth=args.smooth, substeps=args.substeps)
 

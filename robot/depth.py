@@ -39,9 +39,14 @@ class NeuralDepth(DepthSource):
 
     def __init__(self,
                  model_id: str = "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
-                 device=None) -> None:
+                 device=None, scale: float = 2.1) -> None:
+        # `scale`: the model is metric but ~0.47x true depth in AI2-THOR's 90-deg FOV
+        # (measured consistently via eval/depth_eval.py), so 1/0.47 ~= 2.1 corrects it. The
+        # offset is stable because it's a camera-intrinsics mismatch. On the real robot the
+        # scale comes from camera-height ground-plane geometry or odometry, not this constant.
         self.model_id = model_id
         self.device = device
+        self.scale = scale
         self._pipe = None
 
     def _ensure(self):
@@ -68,4 +73,4 @@ class NeuralDepth(DepthSource):
         if d.shape != (h, w):                       # model res -> frame res (bilinear)
             d = np.asarray(Image.fromarray(d, mode="F").resize((w, h), Image.BILINEAR),
                            dtype=np.float32)
-        return d
+        return d * self.scale

@@ -73,15 +73,17 @@ class Recorder:
         return e
 
 
-def make_depth_source(name: str):
+def make_depth_source(name: str, scale: float = 2.1):
     """'thor' -> ground-truth oracle; 'neural' -> Depth-Anything V2 (what the Pi runs)."""
     from robot.depth import NeuralDepth, ThorDepth
-    return NeuralDepth() if name == "neural" else ThorDepth()
+    return NeuralDepth(scale=scale) if name == "neural" else ThorDepth()
 
 
 def add_depth_arg(ap) -> None:
     ap.add_argument("--depth", choices=["thor", "neural"], default="thor",
                     help="depth back-end: thor=ground-truth oracle, neural=Depth-Anything V2")
+    ap.add_argument("--depth-scale", type=float, default=2.1,
+                    help="metric scale for --depth neural (THOR ~2.1; see eval/depth_eval.py)")
 
 
 def common_parser(description: str) -> argparse.ArgumentParser:

@@ -44,7 +44,8 @@ def main() -> None:
     args = ap.parse_args()
 
     c = build_controller(args.scene, args.width, args.height, depth=True)
-    oracle, neural = ThorDepth(), NeuralDepth()
+    # scale=1.0 so we measure the RAW model output and report its true scale offset.
+    oracle, neural = ThorDepth(), NeuralDepth(scale=1.0)
 
     acc = []
     for i in range(args.frames):
