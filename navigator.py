@@ -14,10 +14,11 @@ the integration test: AI2-THOR API specifics may need small fixes from the logs.
 
 from __future__ import annotations
 
-import argparse
 import json
 import math
 import os
+
+from robot.runner import build_controller, common_parser, save_video
 
 # --- high-level actions exposed to the LLM -> AI2-THOR controller calls ---------
 # rotate step / move step are set on the Controller (rotateStepDegrees, gridSize).
@@ -159,14 +160,6 @@ class LLMAgent:
 
 # --- episode --------------------------------------------------------------------
 
-def save_video(frames, path: str, fps: int = 4) -> None:
-    """Write collected RGB frames to a video (.mp4 needs imageio-ffmpeg; .gif needs nothing)."""
-    import imageio
-    # macro_block_size=1 avoids forced resizing when dims aren't divisible by 16 (e.g. 300).
-    imageio.mimwrite(path, frames, fps=fps, macro_block_size=1)
-    print(f"[navigator] wrote {len(frames)} frames @ {fps}fps -> {path}")
-
-
 def run_episode(controller, target_type: str, agent: LLMAgent, max_steps: int = 60,
                 frames: list | None = None) -> dict:
     event = controller.step(action="Pass")  # initial observation
@@ -209,34 +202,9 @@ def run_episode(controller, target_type: str, agent: LLMAgent, max_steps: int = 
     return {"success": False, "steps": max_steps, "reason": "timeout"}
 
 
-def build_controller(scene: str, width: int, height: int):
-    from ai2thor.controller import Controller
-    try:
-        from ai2thor.platform import CloudRendering
-        platform = CloudRendering          # headless GPU rendering (Colab)
-    except Exception:
-        platform = None                    # fall back to default (local display/GPU)
-    kwargs = dict(agentMode="default", scene=scene, gridSize=0.25,
-                  rotateStepDegrees=30, snapToGrid=False, fieldOfView=90,
-                  width=width, height=height, renderInstanceSegmentation=False)
-    if platform is not None:
-        kwargs["platform"] = platform
-    return Controller(**kwargs)
-
-
 def main() -> None:
-    ap = argparse.ArgumentParser(description="LLM object-goal navigation in AI2-THOR.")
-    ap.add_argument("--scene", default="FloorPlan10", help="iTHOR scene (kitchens: FloorPlan1-30)")
-    ap.add_argument("--target", default="Mug", help="target objectType to find and approach")
+    ap = common_parser("LLM object-goal navigation in AI2-THOR.")
     ap.add_argument("--model", default=None, help="override OPENAI_MODEL")
-    ap.add_argument("--max-steps", type=int, default=60)
-    # We navigate from semantic metadata, not pixels, so keep the render small -- cheap and
-    # fast, since we never consume the RGB frame.
-    ap.add_argument("--width", type=int, default=300)
-    ap.add_argument("--height", type=int, default=300)
-    ap.add_argument("--video", default=None,
-                    help="write the episode's egocentric frames to this path (.mp4 or .gif)")
-    ap.add_argument("--fps", type=int, default=4, help="frames per second for --video")
     args = ap.parse_args()
 
     if not os.getenv("OPENAI_API_KEY"):
