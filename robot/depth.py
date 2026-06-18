@@ -39,14 +39,17 @@ class NeuralDepth(DepthSource):
 
     def __init__(self,
                  model_id: str = "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
-                 device=None, scale: float = 2.1) -> None:
-        # `scale`: the model is metric but ~0.47x true depth in AI2-THOR's 90-deg FOV
-        # (measured consistently via eval/depth_eval.py), so 1/0.47 ~= 2.1 corrects it. The
-        # offset is stable because it's a camera-intrinsics mismatch. On the real robot the
-        # scale comes from camera-height ground-plane geometry or odometry, not this constant.
+                 device=None, scale="ground", cam_height: float = 1.576) -> None:
+        # `scale` recovers the unknown monocular metric scale:
+        #   "ground" (default) -> per-frame from the floor + known camera height, the way a real
+        #                         single-camera robot does it (see robot/scale.py). No constant.
+        #   <float>            -> a fixed multiplier (e.g. 1.0 to inspect the raw model output).
+        # `cam_height` is the camera's height above the floor -- a measured robot spec.
         self.model_id = model_id
         self.device = device
         self.scale = scale
+        self.cam_height = cam_height
+        self._last_scale = 2.1          # fallback until the floor is first seen
         self._pipe = None
 
     def _ensure(self):
@@ -73,4 +76,15 @@ class NeuralDepth(DepthSource):
         if d.shape != (h, w):                       # model res -> frame res (bilinear)
             d = np.asarray(Image.fromarray(d, mode="F").resize((w, h), Image.BILINEAR),
                            dtype=np.float32)
-        return d * self.scale
+
+        if isinstance(self.scale, (int, float)):
+            return d * float(self.scale)
+
+        # "ground": recover metric scale from the floor + known camera height, every frame.
+        from robot.scale import ground_plane_scale
+        fov = float(event.metadata.get("fov", 90.0))
+        pitch = float(event.metadata["agent"].get("cameraHorizon", 0.0))
+        s = ground_plane_scale(d, fov, pitch, self.cam_height)
+        if s is not None:                           # smooth; reuse last when no floor in view
+            self._last_scale = 0.5 * self._last_scale + 0.5 * s
+        return d * self._last_scale

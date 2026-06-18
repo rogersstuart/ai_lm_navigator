@@ -73,17 +73,24 @@ class Recorder:
         return e
 
 
-def make_depth_source(name: str, scale: float = 2.1):
-    """'thor' -> ground-truth oracle; 'neural' -> Depth-Anything V2 (what the Pi runs)."""
+def make_depth_source(name: str, scale="ground"):
+    """'thor' -> ground-truth oracle; 'neural' -> Depth-Anything V2 (what the Pi runs).
+    `scale` is "ground" (recover per-frame from the floor) or a fixed float."""
     from robot.depth import NeuralDepth, ThorDepth
-    return NeuralDepth(scale=scale) if name == "neural" else ThorDepth()
+    if name != "neural":
+        return ThorDepth()
+    try:
+        scale = float(scale)            # "2.1" -> 2.1; "ground" stays a string
+    except (TypeError, ValueError):
+        pass
+    return NeuralDepth(scale=scale)
 
 
 def add_depth_arg(ap) -> None:
     ap.add_argument("--depth", choices=["thor", "neural"], default="thor",
                     help="depth back-end: thor=ground-truth oracle, neural=Depth-Anything V2")
-    ap.add_argument("--depth-scale", type=float, default=2.1,
-                    help="metric scale for --depth neural (THOR ~2.1; see eval/depth_eval.py)")
+    ap.add_argument("--depth-scale", default="ground",
+                    help="--depth neural scale: 'ground' (camera-height floor recovery) or a float")
 
 
 def common_parser(description: str) -> argparse.ArgumentParser:
