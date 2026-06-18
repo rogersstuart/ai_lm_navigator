@@ -7,8 +7,9 @@ image tokens), it carries a self-managed NOTES scratchpad as memory, and it emit
 actions. The task: FIND and APPROACH a target object in a real-looking house -- exactly the
 setting where LLM navigation (commonsense about where things are, language reasoning) shines.
 
-Runs on a GPU (Colab free tier via CloudRendering). The first cloud run is the integration
-test: AI2-THOR API specifics may need small fixes from the logs.
+Runs on a GPU with real graphics drivers via CloudRendering (Vulkan). A paid Colab GPU
+(A100/L4/V100) works; the free-tier T4 is compute-only and segfaults. The first cloud run is
+the integration test: AI2-THOR API specifics may need small fixes from the logs.
 """
 
 from __future__ import annotations
@@ -39,8 +40,10 @@ SYSTEM_PROMPT = (
     "direction -- ahead/left/right -- and distance), whether your last move was blocked, and "
     "your own NOTES from last step. Use commonsense about where objects live (a Mug is near "
     "a CoffeeMachine or counter; a Pillow is on a Sofa/Bed) to decide where to explore.\n\n"
-    "Reach the target by getting it IN VIEW and CLOSE (within ~1.5 m). When it is clearly in "
-    "view and close, output action 'done'.\n\n"
+    "Reach the target by getting it IN VIEW and CLOSE (within ~1.5 m). Output 'done' ONLY when "
+    "the observation explicitly shows a line like '>>> TARGET ... <<<' AND it is within reach. "
+    "NEVER output 'done' on a hunch or because you THINK the target is nearby -- if you do not "
+    "see the TARGET line, it is NOT in view, so keep searching.\n\n"
     "ACTIONS: move_ahead | move_back | turn_left | turn_right | look_up | look_down | done.\n"
     "Turning rotates a fixed step; move_ahead advances a fixed step. If a move was blocked, a "
     "wall/object is there -- turn and go around.\n\n"
@@ -89,7 +92,7 @@ def target_status(event, target_type: str, reach_m: float = 1.5):
     return close, best
 
 
-def format_observation(event, target_type: str, last_ok: bool) -> str:
+def format_observation(event, target_type: str, last_ok: bool, extra_note: str = "") -> str:
     """Build the plain-language brief the LLM reads -- from AI2-THOR semantic metadata only."""
     ag = event.metadata["agent"]
     ax, az = ag["position"]["x"], ag["position"]["z"]
@@ -97,7 +100,8 @@ def format_observation(event, target_type: str, last_ok: bool) -> str:
 
     lines = [f"TARGET: a {target_type}.",
              f"You are facing {yaw:.0f} deg.",
-             "" if last_ok else "(Your last move was BLOCKED -- something is in the way.)"]
+             "" if last_ok else "(Your last move was BLOCKED -- something is in the way.)",
+             extra_note]
 
     seen = []
     target_line = None
@@ -155,23 +159,45 @@ class LLMAgent:
 
 # --- episode --------------------------------------------------------------------
 
-def run_episode(controller, target_type: str, agent: LLMAgent, max_steps: int = 60) -> dict:
+def save_video(frames, path: str, fps: int = 4) -> None:
+    """Write collected RGB frames to a video (.mp4 needs imageio-ffmpeg; .gif needs nothing)."""
+    import imageio
+    # macro_block_size=1 avoids forced resizing when dims aren't divisible by 16 (e.g. 300).
+    imageio.mimwrite(path, frames, fps=fps, macro_block_size=1)
+    print(f"[navigator] wrote {len(frames)} frames @ {fps}fps -> {path}")
+
+
+def run_episode(controller, target_type: str, agent: LLMAgent, max_steps: int = 60,
+                frames: list | None = None) -> dict:
     event = controller.step(action="Pass")  # initial observation
+    if frames is not None:
+        frames.append(event.frame)
     last_ok = True
+    feedback = ""  # surfaced to the LLM next step (e.g. after a rejected 'done')
     for step in range(max_steps):
         close, dist = target_status(event, target_type)
-        obs = format_observation(event, target_type, last_ok)
+        obs = format_observation(event, target_type, last_ok, feedback)
+        feedback = ""
         decision = agent.decide(obs)
         act = decision["action"]
         dstr = f"{dist:.2f}m" if dist is not None else "unseen"
         print(f"step {step:2d} | target {dstr:7s} | {act:11s} | {decision['reasoning'][:60]}")
 
         if act == "done":
-            ok = close
-            print(f"  -> agent declared done. target close={ok}")
-            return {"success": ok, "steps": step, "reason": "declared_done"}
+            if close:
+                print("  -> agent declared done; target in view & within reach.")
+                return {"success": True, "steps": step, "reason": "declared_done"}
+            # Hallucinated done: the target is NOT actually in view & within reach. Reject it,
+            # tell the agent why, and force a scan so it keeps searching instead of stopping.
+            print("  -> rejected 'done' (target not in view & within reach); keep searching.")
+            feedback = ("You said DONE but the TARGET is NOT in view and within reach right now. "
+                        "Do not say done until the observation shows '>>> TARGET ... <<<'. "
+                        "Keep searching.")
+            act = "turn_right"
 
         event = controller.step(**ACTIONS[act])
+        if frames is not None:
+            frames.append(event.frame)
         last_ok = bool(event.metadata["lastActionSuccess"])
 
         # auto-success if the agent has genuinely reached the target
@@ -191,8 +217,8 @@ def build_controller(scene: str, width: int, height: int):
     except Exception:
         platform = None                    # fall back to default (local display/GPU)
     kwargs = dict(agentMode="default", scene=scene, gridSize=0.25,
-                  rotateStepDegrees=30, fieldOfView=90, width=width, height=height,
-                  renderInstanceSegmentation=False)
+                  rotateStepDegrees=30, snapToGrid=False, fieldOfView=90,
+                  width=width, height=height, renderInstanceSegmentation=False)
     if platform is not None:
         kwargs["platform"] = platform
     return Controller(**kwargs)
@@ -204,10 +230,13 @@ def main() -> None:
     ap.add_argument("--target", default="Mug", help="target objectType to find and approach")
     ap.add_argument("--model", default=None, help="override OPENAI_MODEL")
     ap.add_argument("--max-steps", type=int, default=60)
-    # We navigate from semantic metadata, not pixels, so keep the render small -- this stays
-    # fast even on CPU/llvmpipe rendering (Colab's free tier has no GPU graphics driver).
+    # We navigate from semantic metadata, not pixels, so keep the render small -- cheap and
+    # fast, since we never consume the RGB frame.
     ap.add_argument("--width", type=int, default=300)
     ap.add_argument("--height", type=int, default=300)
+    ap.add_argument("--video", default=None,
+                    help="write the episode's egocentric frames to this path (.mp4 or .gif)")
+    ap.add_argument("--fps", type=int, default=4, help="frames per second for --video")
     args = ap.parse_args()
 
     if not os.getenv("OPENAI_API_KEY"):
@@ -221,9 +250,12 @@ def main() -> None:
         print(f"[navigator] WARNING: '{args.target}' not in scene. Present: {sorted(types)[:20]}...")
 
     agent = LLMAgent(model=args.model)
-    result = run_episode(controller, args.target, agent, max_steps=args.max_steps)
+    frames: list | None = [] if args.video else None
+    result = run_episode(controller, args.target, agent, max_steps=args.max_steps, frames=frames)
     print(f"[navigator] RESULT: {result}")
     controller.stop()
+    if args.video and frames:
+        save_video(frames, args.video, fps=args.fps)
 
 
 if __name__ == "__main__":

@@ -14,45 +14,44 @@ pathfinding.
 This is **v2** of a PyBullet project at `../ai_lm_simulator` (see "Lineage" below). We pivoted
 to AI2-THOR because it's built for embodied-AI/LLM navigation and is where the LLM shines.
 
-## ⚠️ Where we left off — DO THIS FIRST
+## Where we left off — rendering is SOLVED; run an episode
 
-State: **v0 code is written but has never run end-to-end successfully.** We were blocked by a
-hardware limitation and just got access to a real GPU box (this machine, most likely).
+State: **the rendering blocker is resolved.** We run on **paid Colab with an A100** (a real
+graphics GPU). CloudRendering (Vulkan) initializes and produces frames + metadata. Last
+confirmed step: the Controller reached AI2-THOR's own parameter validation (i.e. Unity was
+fully rendering); the LLM episode is the next thing to confirm end-to-end.
 
-**The blocker (do not repeat):** *free Google Colab cannot render AI2-THOR* — its GPU has a
-**compute-only** driver (no Vulkan/OpenGL graphics), so Vulkan only exposes `llvmpipe` (CPU)
-and Unity segfaults (`returncode=-11`). Installing `libvulkan1`/`vulkan-tools`/an NVIDIA ICD
-does **not** fix a compute-only GPU.
+**What the blocker was (history, do not repeat the dead ends):** *free* Colab's T4 is
+**compute-only** (no graphics driver), so Vulkan only exposes `llvmpipe` (CPU) and Unity
+segfaults (`returncode=-11`). That is a hardware limit — `libvulkan1`/`vulkan-tools`/an ICD
+cannot fix a compute-only GPU. A **paid A100/L4/V100 runtime** has a full graphics driver and
+works. The X-server (GLX) path also renders on the A100 but throws Xlib `BadIDChoice` (opcode
+148) hangs — **prefer CloudRendering/Vulkan**, not X.
 
-**Immediate task — verify this box has GPU *graphics*, then run it:**
+**Two fixes that make it work (both already applied in the repo):**
+1. **Register the NVIDIA Vulkan ICD** — Colab ships the driver but not the manifest. Write
+   `/usr/share/vulkan/icd.d/nvidia_icd.json` → `{"file_format_version":"1.0.0","ICD":
+   {"library_path":"libGLX_nvidia.so.0","api_version":"1.3.277"}}`. Then
+   `vulkaninfo --summary | grep deviceName` MUST list `NVIDIA A100` (not just llvmpipe).
+2. **`snapToGrid=False`** in the Controller — required because `rotateStepDegrees=30` is not a
+   90° grid step. Without it AI2-THOR raises a RuntimeError. Already set in `build_controller`.
+
+**⚠️ Colab setup does NOT persist:** a fresh runtime wipes the pip installs *and* the ICD file,
+so CloudRendering segfaults again until you re-run setup. Use **`run_colab.ipynb`** (cells 1–2
+do the install + ICD + assert the real GPU); always run those first on a new runtime.
+
+**Immediate task — run it (in `run_colab.ipynb` on a paid A100 runtime):**
 ```bash
-# 1. Is a GPU present, and does it expose GRAPHICS (not just CUDA compute)?
-nvidia-smi -L
-sudo apt-get update && sudo apt-get install -y libvulkan1 vulkan-tools
-vulkaninfo --summary 2>/dev/null | grep -iE "deviceName"   # MUST list the real GPU, not only llvmpipe
-#    If it only shows llvmpipe -> this box is also compute-only; see "If no GPU graphics" below.
-
-# 2. Install deps
-pip install ai2thor openai
-
-# 3. Sanity check (headless-friendly via CloudRendering; first run downloads ~800MB Unity build)
-export OPENAI_API_KEY=sk-...            # the user must provide their key
-python -c "from ai2thor.controller import Controller; from ai2thor.platform import CloudRendering; \
-c=Controller(agentMode='default', scene='FloorPlan10', gridSize=0.25, rotateStepDegrees=30, \
-width=300, height=300, platform=CloudRendering); e=c.step(action='Pass'); \
-print('frame', e.frame.shape, 'objects', len(e.metadata['objects'])); c.stop()"
-
-# 4. Run an episode (the real payoff)
+# After notebook cells 1-2 confirm "NVIDIA A100" under Vulkan, and key is set:
 python navigator.py --scene FloorPlan10 --target Mug --max-steps 60
 ```
-If the sanity check prints a frame shape and object count, **CloudRendering works** — proceed to
-the episode and watch the per-step `step | target | action | reasoning` log to see the LLM
-reason toward the target. Report results to the user.
+Watch the per-step `step | target | action | reasoning` log to see the LLM reason toward the
+target. Report results to the user.
 
-**If no GPU graphics** (only llvmpipe) or rendering still segfaults: try an X-server path
-(`apt-get install -y xserver-xorg; Xorg`/`xvfb` + Controller without `platform=CloudRendering`),
-or tell the user this box is also compute-only. The free-but-text fallback discussed was
-**ALFWorld** (CPU, no rendering) — only pivot there if a working GPU truly isn't available.
+**If rendering ever regresses to segfault:** check `~/.config/unity3d/.../Player.log`; the
+usual cause is a fresh runtime that lost the ICD (re-run notebook cell 2). The free-but-text
+fallback discussed was **ALFWorld** (CPU, no rendering) — only relevant if a paid GPU isn't
+available.
 
 ## The code
 
