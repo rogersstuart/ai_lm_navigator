@@ -21,8 +21,8 @@ import imageio.v2 as imageio
 import numpy as np
 
 from robot.mapping import OccupancyGrid
-from robot.runner import (Recorder, add_depth_arg, build_controller, common_parser,
-                          make_depth_source, save_video)
+from robot.runner import (Recorder, add_depth_arg, add_localize_arg, build_controller,
+                          common_parser, make_depth_source, make_localizer, save_video)
 from robot.sensors import ThorSensorSource
 
 
@@ -30,11 +30,13 @@ def main() -> None:
     ap = common_parser("Stage 1: build + visualise the occupancy grid from depth.")
     ap.add_argument("--out", default="map_demo", help="dir for the saved map/rgb/depth images")
     add_depth_arg(ap)
+    add_localize_arg(ap)
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
     c = build_controller(args.scene, args.width, args.height, depth=True)
-    sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale))
+    sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
+                              localizer=make_localizer(c, args.localize, args.odom_noise))
     grid = OccupancyGrid()
     recorder = Recorder(smooth=args.smooth, substeps=args.substeps)
 

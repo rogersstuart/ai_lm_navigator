@@ -21,8 +21,8 @@ import imageio.v2 as imageio
 from robot.controller import Follower
 from robot.mapping import OccupancyGrid
 from robot.planner import Planner
-from robot.runner import (Recorder, add_depth_arg, build_controller, common_parser,
-                          make_depth_source, save_video)
+from robot.runner import (Recorder, add_depth_arg, add_localize_arg, build_controller,
+                          common_parser, make_depth_source, make_localizer, save_video)
 from robot.sensors import ThorSensorSource
 
 
@@ -30,11 +30,13 @@ def main() -> None:
     ap = common_parser("Stage 1b: A* + goto follower -- drive to a target object's location.")
     ap.add_argument("--out", default="goto_demo", help="dir for the saved occupancy map")
     add_depth_arg(ap)
+    add_localize_arg(ap)
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
     c = build_controller(args.scene, args.width, args.height, depth=True)
-    sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale))
+    sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
+                              localizer=make_localizer(c, args.localize, args.odom_noise))
     grid = OccupancyGrid()
     planner = Planner(grid)
     recorder = Recorder(smooth=args.smooth, substeps=args.substeps)

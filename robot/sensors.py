@@ -55,11 +55,13 @@ class ThorSensorSource:
     """Wraps an AI2-THOR Controller as a SensorSource. Build the Controller with
     `renderDepthImage=True` so `event.depth_frame` is populated."""
 
-    def __init__(self, controller, cam_height: float = 1.576, depth_source=None) -> None:
+    def __init__(self, controller, cam_height: float = 1.576, depth_source=None,
+                 localizer=None) -> None:
         from robot.depth import ThorDepth
         self.c = controller
         self.cam_height = cam_height
         self.depth_source = depth_source or ThorDepth()   # swap for NeuralDepth (Stage 2)
+        self.localizer = localizer                        # EKF pose estimate (Stage 3); None = GT
         e = controller.last_event
         h, w = e.frame.shape[:2]
         fov = float(e.metadata.get("fov", 90.0))  # the project builds with fieldOfView=90
@@ -69,9 +71,14 @@ class ThorSensorSource:
         e = self.c.last_event
         depth = self.depth_source.depth(e)
         ag = e.metadata["agent"]
+        gx, gz, gyaw = ag["position"]["x"], ag["position"]["z"], ag["rotation"]["y"]
+        if self.localizer is not None:
+            self.localizer.observe(gx, gz, gyaw)          # estimate drifts; GT only feeds odometry
+            px, pz, pyaw = self.localizer.pose()
+        else:
+            px, pz, pyaw = gx, gz, gyaw
         pose = Pose(
-            x=ag["position"]["x"], z=ag["position"]["z"],
-            yaw_deg=ag["rotation"]["y"], cam_height=self.cam_height,
+            x=px, z=pz, yaw_deg=pyaw, cam_height=self.cam_height,
             pitch_deg=float(ag.get("cameraHorizon", 0.0)),
         )
         return Frame(

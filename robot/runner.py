@@ -93,6 +93,25 @@ def add_depth_arg(ap) -> None:
                     help="--depth neural scale: 'ground' (camera-height floor recovery) or a float")
 
 
+def add_localize_arg(ap) -> None:
+    ap.add_argument("--localize", action="store_true",
+                    help="estimate pose via EKF odometry (drifts) instead of ground truth (Stage 3)")
+    ap.add_argument("--odom-noise", type=float, default=0.03,
+                    help="relative wheel/gyro odometry noise for --localize")
+
+
+def make_localizer(controller, enabled: bool, noise: float = 0.03):
+    """Build an EKF localizer seeded at the agent's start pose, or None to use ground-truth pose."""
+    if not enabled:
+        return None
+    from robot.estimator import EKF
+    from robot.localizer import Localizer
+    from robot.odometry import Odometry
+    ag = controller.last_event.metadata["agent"]
+    x, z, yaw = ag["position"]["x"], ag["position"]["z"], ag["rotation"]["y"]
+    return Localizer(Odometry(dist_noise=noise, ang_noise=noise), EKF(x, z, yaw))
+
+
 def common_parser(description: str) -> argparse.ArgumentParser:
     """Switches shared by every entry point. Scripts add their own extras on top."""
     ap = argparse.ArgumentParser(description=description)
