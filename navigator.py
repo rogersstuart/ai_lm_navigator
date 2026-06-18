@@ -18,7 +18,7 @@ import json
 import math
 import os
 
-from robot.runner import build_controller, common_parser, save_video
+from robot.runner import Recorder, build_controller, common_parser, save_video
 
 # --- high-level actions exposed to the LLM -> AI2-THOR controller calls ---------
 # rotate step / move step are set on the Controller (rotateStepDegrees, gridSize).
@@ -161,10 +161,10 @@ class LLMAgent:
 # --- episode --------------------------------------------------------------------
 
 def run_episode(controller, target_type: str, agent: LLMAgent, max_steps: int = 60,
-                frames: list | None = None) -> dict:
+                recorder=None) -> dict:
     event = controller.step(action="Pass")  # initial observation
-    if frames is not None:
-        frames.append(event.frame)
+    if recorder is not None:
+        recorder.capture(controller)
     last_ok = True
     feedback = ""  # surfaced to the LLM next step (e.g. after a rejected 'done')
     for step in range(max_steps):
@@ -188,9 +188,10 @@ def run_episode(controller, target_type: str, agent: LLMAgent, max_steps: int = 
                         "Keep searching.")
             act = "turn_right"
 
-        event = controller.step(**ACTIONS[act])
-        if frames is not None:
-            frames.append(event.frame)
+        if recorder is not None:
+            event = recorder.step(controller, ACTIONS[act]["action"])
+        else:
+            event = controller.step(**ACTIONS[act])
         last_ok = bool(event.metadata["lastActionSuccess"])
 
         # auto-success if the agent has genuinely reached the target
@@ -218,12 +219,13 @@ def main() -> None:
         print(f"[navigator] WARNING: '{args.target}' not in scene. Present: {sorted(types)[:20]}...")
 
     agent = LLMAgent(model=args.model)
-    frames: list | None = [] if args.video else None
-    result = run_episode(controller, args.target, agent, max_steps=args.max_steps, frames=frames)
+    recorder = Recorder(smooth=args.smooth, substeps=args.substeps) if args.video else None
+    result = run_episode(controller, args.target, agent, max_steps=args.max_steps,
+                         recorder=recorder)
     print(f"[navigator] RESULT: {result}")
     controller.stop()
-    if args.video and frames:
-        save_video(frames, args.video, fps=args.fps)
+    if recorder is not None:
+        save_video(recorder.frames, args.video, fps=args.fps)
 
 
 if __name__ == "__main__":

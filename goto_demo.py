@@ -21,21 +21,24 @@ import imageio.v2 as imageio
 from robot.controller import Follower
 from robot.mapping import OccupancyGrid
 from robot.planner import Planner
-from robot.runner import build_controller, common_parser, save_video
+from robot.runner import (Recorder, add_depth_arg, build_controller, common_parser,
+                          make_depth_source, save_video)
 from robot.sensors import ThorSensorSource
 
 
 def main() -> None:
     ap = common_parser("Stage 1b: A* + goto follower -- drive to a target object's location.")
     ap.add_argument("--out", default="goto_demo", help="dir for the saved occupancy map")
+    add_depth_arg(ap)
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
     c = build_controller(args.scene, args.width, args.height, depth=True)
-    sensor = ThorSensorSource(c)
+    sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth))
     grid = OccupancyGrid()
     planner = Planner(grid)
-    follower = Follower(c, sensor, grid, planner)
+    recorder = Recorder(smooth=args.smooth, substeps=args.substeps)
+    follower = Follower(c, sensor, grid, planner, recorder=recorder)
 
     targets = [o for o in c.last_event.metadata["objects"] if o["objectType"] == args.target]
     if not targets:
@@ -47,19 +50,18 @@ def main() -> None:
     line = ((goal[0] - start[0]) ** 2 + (goal[1] - start[1]) ** 2) ** 0.5
     print(f"[goto_demo] start={start} goal({args.target})={goal} straight-line={line:.2f} m")
 
-    frames = [c.last_event.frame]
+    recorder.capture(c)
     grid.update(sensor.read())
     for _ in range(12):                      # seed the map: one full turn
-        c.step(action="RotateRight")
+        recorder.step(c, "RotateRight")
         grid.update(sensor.read())
-        frames.append(c.last_event.frame)
 
-    result = follower.goto(goal, max_actions=args.max_steps, frames=frames)
+    result = follower.goto(goal, max_actions=args.max_steps)
     print(f"[goto_demo] RESULT: {result}")
 
     imageio.imwrite(f"{args.out}/occupancy_map.png", grid.to_image())
     if args.video:
-        save_video(frames, args.video, fps=args.fps)
+        save_video(recorder.frames, args.video, fps=args.fps)
     c.stop()
 
 

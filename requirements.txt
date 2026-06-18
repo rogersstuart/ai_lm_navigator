@@ -1,4 +1,11 @@
-# ai_lm_navigator dependencies. Install in a Colab GPU runtime.
+# ai_lm_navigator dependencies. Install in a Colab GPU runtime (see run_colab.ipynb).
 ai2thor>=5.0.0
 openai>=1.40
+numpy
+pillow
+imageio
+imageio-ffmpeg
+# Stage 2: neural monocular depth (Depth-Anything V2). torch ships in Colab; pinned loose.
+torch
+transformers>=4.45
 # prior>=1.0   # uncomment for ProcTHOR-10k procedurally generated houses

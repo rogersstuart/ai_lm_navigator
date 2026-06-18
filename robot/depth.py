@@ -1,0 +1,71 @@
+"""Pluggable depth source.
+
+Stage 1 used AI2-THOR's ground-truth depth; the Pi will run a neural monocular depth net
+(Depth-Anything V2 Small) on the Hailo HAT. Both implement `DepthSource` so the mapping stack
+is byte-for-byte identical in sim and on hardware -- only the depth back-end swaps. THOR depth
+stays available as an ORACLE for evaluating the neural estimate (eval/depth_eval.py).
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+
+class DepthSource:
+    """Returns a metric depth map (H, W) float32 in metres for an AI2-THOR event."""
+
+    def depth(self, event) -> np.ndarray:
+        raise NotImplementedError
+
+
+class ThorDepth(DepthSource):
+    """Ground-truth depth from AI2-THOR (oracle / Stage-1 stand-in). Needs the Controller built
+    with renderDepthImage=True."""
+
+    def depth(self, event) -> np.ndarray:
+        if event.depth_frame is None:
+            raise RuntimeError("Controller must be built with renderDepthImage=True "
+                               "(no depth_frame on the event).")
+        return np.asarray(event.depth_frame, dtype=np.float32)
+
+
+class NeuralDepth(DepthSource):
+    """Metric monocular depth via Depth-Anything V2 (Metric, Indoor, Small) on the RGB frame.
+
+    Runs on the GPU in sim; the same architecture compiles to a Hailo .hef on the Pi, so the
+    map is built the way the robot will build it. The model loads lazily (first depth() call)
+    so importing this module -- and using ThorDepth -- stays cheap and torch-free.
+    """
+
+    def __init__(self,
+                 model_id: str = "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
+                 device=None) -> None:
+        self.model_id = model_id
+        self.device = device
+        self._pipe = None
+
+    def _ensure(self):
+        if self._pipe is None:
+            import torch
+            from transformers import pipeline
+            if self.device is not None:
+                dev = self.device
+            else:
+                dev = 0 if torch.cuda.is_available() else -1
+            print(f"[NeuralDepth] loading {self.model_id} on device={dev} ...")
+            self._pipe = pipeline("depth-estimation", model=self.model_id, device=dev)
+        return self._pipe
+
+    def depth(self, event) -> np.ndarray:
+        from PIL import Image
+        pipe = self._ensure()
+        h, w = event.frame.shape[:2]
+        out = pipe(Image.fromarray(np.asarray(event.frame)))
+        # Metric models return metres in `predicted_depth`; fall back to `depth` if absent.
+        d = out.get("predicted_depth", out.get("depth"))
+        d = np.asarray(d, dtype=np.float32)
+        d = np.squeeze(d)
+        if d.shape != (h, w):                       # model res -> frame res (bilinear)
+            d = np.asarray(Image.fromarray(d, mode="F").resize((w, h), Image.BILINEAR),
+                           dtype=np.float32)
+        return d

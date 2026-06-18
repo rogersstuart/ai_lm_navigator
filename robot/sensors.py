@@ -55,9 +55,11 @@ class ThorSensorSource:
     """Wraps an AI2-THOR Controller as a SensorSource. Build the Controller with
     `renderDepthImage=True` so `event.depth_frame` is populated."""
 
-    def __init__(self, controller, cam_height: float = 1.576) -> None:
+    def __init__(self, controller, cam_height: float = 1.576, depth_source=None) -> None:
+        from robot.depth import ThorDepth
         self.c = controller
         self.cam_height = cam_height
+        self.depth_source = depth_source or ThorDepth()   # swap for NeuralDepth (Stage 2)
         e = controller.last_event
         h, w = e.frame.shape[:2]
         fov = float(e.metadata.get("fov", 90.0))  # the project builds with fieldOfView=90
@@ -65,9 +67,7 @@ class ThorSensorSource:
 
     def read(self) -> Frame:
         e = self.c.last_event
-        if e.depth_frame is None:
-            raise RuntimeError("Controller must be built with renderDepthImage=True "
-                               "(no depth_frame on the event).")
+        depth = self.depth_source.depth(e)
         ag = e.metadata["agent"]
         pose = Pose(
             x=ag["position"]["x"], z=ag["position"]["z"],
@@ -76,6 +76,6 @@ class ThorSensorSource:
         )
         return Frame(
             rgb=np.asarray(e.frame),
-            depth=np.asarray(e.depth_frame, dtype=np.float32),
+            depth=depth,
             pose=pose, intr=self.intr, meta=e.metadata,
         )

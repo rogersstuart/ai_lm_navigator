@@ -32,6 +32,58 @@ def save_video(frames, path: str, fps: int = 4) -> None:
     print(f"[video] wrote {len(frames)} frames @ {fps}fps -> {path}")
 
 
+_MOVE_ACTIONS = {"MoveAhead": 0.25, "MoveBack": 0.25}
+_TURN_ACTIONS = {"RotateLeft": 30.0, "RotateRight": 30.0}
+
+
+class Recorder:
+    """Steps the controller and collects RGB frames. With smooth=True, MoveAhead/Rotate are
+    sub-divided into `substeps` smaller actions (each rendered) so the video shows continuous
+    motion instead of one frame per 0.25 m / 30 deg jump -- i.e. watchable 24fps."""
+
+    def __init__(self, smooth: bool = False, substeps: int = 6) -> None:
+        self.frames: list = []
+        self.smooth = smooth
+        self.substeps = max(1, substeps)
+
+    def capture(self, controller):
+        """Record the current frame without stepping."""
+        self.frames.append(controller.last_event.frame)
+        return controller.last_event
+
+    def step(self, controller, action: str, **kw):
+        if self.smooth and action in _MOVE_ACTIONS:
+            mag = kw.pop("moveMagnitude", _MOVE_ACTIONS[action]) / self.substeps
+            e = None
+            for _ in range(self.substeps):
+                e = controller.step(action=action, moveMagnitude=mag, **kw)
+                self.frames.append(e.frame)
+                if not e.metadata["lastActionSuccess"]:
+                    break                       # hit a wall partway -> stop sub-stepping
+            return e
+        if self.smooth and action in _TURN_ACTIONS:
+            deg = kw.pop("degrees", _TURN_ACTIONS[action]) / self.substeps
+            e = None
+            for _ in range(self.substeps):
+                e = controller.step(action=action, degrees=deg, **kw)
+                self.frames.append(e.frame)
+            return e
+        e = controller.step(action=action, **kw)
+        self.frames.append(e.frame)
+        return e
+
+
+def make_depth_source(name: str):
+    """'thor' -> ground-truth oracle; 'neural' -> Depth-Anything V2 (what the Pi runs)."""
+    from robot.depth import NeuralDepth, ThorDepth
+    return NeuralDepth() if name == "neural" else ThorDepth()
+
+
+def add_depth_arg(ap) -> None:
+    ap.add_argument("--depth", choices=["thor", "neural"], default="thor",
+                    help="depth back-end: thor=ground-truth oracle, neural=Depth-Anything V2")
+
+
 def common_parser(description: str) -> argparse.ArgumentParser:
     """Switches shared by every entry point. Scripts add their own extras on top."""
     ap = argparse.ArgumentParser(description=description)
@@ -42,4 +94,7 @@ def common_parser(description: str) -> argparse.ArgumentParser:
     ap.add_argument("--max-steps", type=int, default=60, help="max primitive steps")
     ap.add_argument("--video", default=None, help="write the run's frames here (.mp4 or .gif)")
     ap.add_argument("--fps", type=int, default=4, help="frames per second for --video")
+    ap.add_argument("--smooth", action="store_true",
+                    help="sub-step moves/turns for smooth motion (pair with --fps 24)")
+    ap.add_argument("--substeps", type=int, default=6, help="sub-steps per action when --smooth")
     return ap

@@ -21,36 +21,38 @@ import imageio.v2 as imageio
 import numpy as np
 
 from robot.mapping import OccupancyGrid
-from robot.runner import build_controller, common_parser, save_video
+from robot.runner import (Recorder, add_depth_arg, build_controller, common_parser,
+                          make_depth_source, save_video)
 from robot.sensors import ThorSensorSource
 
 
 def main() -> None:
     ap = common_parser("Stage 1: build + visualise the occupancy grid from depth.")
     ap.add_argument("--out", default="map_demo", help="dir for the saved map/rgb/depth images")
+    add_depth_arg(ap)
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
     c = build_controller(args.scene, args.width, args.height, depth=True)
-    sensor = ThorSensorSource(c)
+    sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth))
     grid = OccupancyGrid()
+    recorder = Recorder(smooth=args.smooth, substeps=args.substeps)
 
     # Scripted trajectory (no LLM -- this tests perception/mapping in isolation):
     # spin a full turn, probe forward, spin again.
     plan = ["RotateRight"] * 12 + ["MoveAhead"] * 3 + ["RotateRight"] * 12
-    frames = [c.last_event.frame]
+    recorder.capture(c)
     grid.update(sensor.read())
     for i, action in enumerate(plan):
-        c.step(action=action)
+        recorder.step(c, action)
         f = sensor.read()
         grid.update(f)
-        frames.append(f.rgb)
         if i % 6 == 0:
             print(f"step {i:2d} {action:11s} | depth m: min={np.nanmin(f.depth):.2f} "
                   f"max={np.nanmax(f.depth):.2f} | occupied={(grid.prob() > 0.65).sum()}")
 
     imageio.imwrite(f"{args.out}/occupancy_map.png", grid.to_image())
-    imageio.imwrite(f"{args.out}/last_rgb.png", frames[-1])
+    imageio.imwrite(f"{args.out}/last_rgb.png", recorder.frames[-1])
     last = sensor.read().depth
     imageio.imwrite(f"{args.out}/last_depth.png",
                     (np.clip(last / grid.max_range, 0, 1) * 255).astype(np.uint8))
@@ -58,7 +60,7 @@ def main() -> None:
     print(f"[map_demo] saved -> {args.out}/ | free={(p < 0.35).sum()} "
           f"occupied={(p > 0.65).sum()} unknown={((p >= 0.35) & (p <= 0.65)).sum()}")
     if args.video:
-        save_video(frames, args.video, fps=args.fps)
+        save_video(recorder.frames, args.video, fps=args.fps)
     c.stop()
 
 

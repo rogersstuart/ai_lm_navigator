@@ -14,24 +14,23 @@ import math
 
 
 class Follower:
-    def __init__(self, controller, sensor, grid, planner, move_step: float = 0.25,
+    def __init__(self, controller, sensor, grid, planner, recorder=None, move_step: float = 0.25,
                  turn_step: float = 30.0, arrive_m: float = 0.9) -> None:
         self.c = controller
         self.sensor = sensor
         self.grid = grid
         self.planner = planner
+        self.recorder = recorder        # optional robot.runner.Recorder for video capture
         self.move_step = move_step
         self.turn_step = turn_step
         self.arrive_m = arrive_m
 
-    def _step(self, action, frames):
-        e = self.c.step(action=action)
+    def _step(self, action):
+        e = self.recorder.step(self.c, action) if self.recorder else self.c.step(action=action)
         self.grid.update(self.sensor.read())          # map grows as we move
-        if frames is not None:
-            frames.append(e.frame)
         return e
 
-    def goto(self, goal_world, max_actions: int = 80, frames=None, log: bool = True) -> dict:
+    def goto(self, goal_world, max_actions: int = 80, log: bool = True) -> dict:
         stuck = 0
         for i in range(max_actions):
             f = self.sensor.read()
@@ -56,14 +55,14 @@ class Follower:
             err = (target_yaw - f.pose.yaw_deg + 180.0) % 360.0 - 180.0
 
             if abs(err) > self.turn_step / 2.0:
-                self._step("RotateRight" if err > 0 else "RotateLeft", frames)
+                self._step("RotateRight" if err > 0 else "RotateLeft")
             else:
-                e = self._step("MoveAhead", frames)
+                e = self._step("MoveAhead")
                 if not e.metadata["lastActionSuccess"]:
                     # Hit something the map hadn't marked yet; the update above captured it,
                     # so turn a little and let the replanner route around next iteration.
                     stuck += 1
-                    self._step("RotateRight", frames)
+                    self._step("RotateRight")
                     if stuck >= 6:
                         if log:
                             print(f"  goto: stuck after {i} actions (dist {dist:.2f} m)")
