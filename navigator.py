@@ -204,8 +204,10 @@ def main() -> None:
     ap.add_argument("--target", default="Mug", help="target objectType to find and approach")
     ap.add_argument("--model", default=None, help="override OPENAI_MODEL")
     ap.add_argument("--max-steps", type=int, default=60)
-    ap.add_argument("--width", type=int, default=600)
-    ap.add_argument("--height", type=int, default=600)
+    # We navigate from semantic metadata, not pixels, so keep the render small -- this stays
+    # fast even on CPU/llvmpipe rendering (Colab's free tier has no GPU graphics driver).
+    ap.add_argument("--width", type=int, default=300)
+    ap.add_argument("--height", type=int, default=300)
     args = ap.parse_args()
 
     if not os.getenv("OPENAI_API_KEY"):
