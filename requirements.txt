@@ -1,0 +1,4 @@
+# ai_lm_navigator dependencies. Install in a Colab GPU runtime.
+ai2thor>=5.0.0
+openai>=1.40
+# prior>=1.0   # uncomment for ProcTHOR-10k procedurally generated houses
