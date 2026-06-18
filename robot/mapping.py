@@ -21,13 +21,18 @@ import numpy as np
 
 class OccupancyGrid:
     def __init__(self, size_m: float = 12.0, res_m: float = 0.05, max_range: float = 5.0,
-                 obstacle_lo: float = 0.20, obstacle_hi: float = 1.80) -> None:
+                 obstacle_lo: float = 0.20, obstacle_hi: float = 1.80,
+                 ray_samples: int = 48, max_rays: int = 6000) -> None:
         self.res = res_m
         self.n = int(round(size_m / res_m))
         self.max_range = max_range
         self.lo, self.hi = obstacle_lo, obstacle_hi
+        # L_OCC < threshold means one beam can't declare a wall -- it takes corroboration across
+        # views, which denoises imperfect (neural) depth. Free space is ray-traced (see update).
+        self.L_OCC, self.L_FREE, self.CLAMP = 0.50, -0.35, 8.0
+        self.ray_samples = ray_samples      # free-space samples per beam (agent -> hit)
+        self.max_rays = max_rays            # cap beams/frame for speed (subsampled)
         self.log = np.zeros((self.n, self.n), dtype=np.float32)  # log-odds; 0 = unknown
-        self.L_OCC, self.L_FREE, self.CLAMP = 0.85, -0.40, 8.0
         self.origin: tuple[float, float] | None = None  # world (x,z) mapped to grid centre
         self.last_pose = None
 
@@ -81,12 +86,36 @@ class OccupancyGrid:
         gx, gz = self._cells(wx, wz)
         inb = (gx >= 0) & (gx < self.n) & (gz >= 0) & (gz < self.n)
         gx, gz, wy = gx[inb], gz[inb], wy[inb]
+        n = self.n
 
         obstacle = (wy > self.lo) & (wy < self.hi)
         floor = wy <= self.lo  # returns at/below the band are traversable ground -> free
 
-        np.add.at(self.log, (gz[obstacle], gx[obstacle]), self.L_OCC)
-        np.add.at(self.log, (gz[floor], gx[floor]), self.L_FREE)
+        # Occupied: one vote per obstacle cell this frame (dedup so a single beam can't stack).
+        occ_lin = np.unique(gz[obstacle].astype(np.int64) * n + gx[obstacle])
+
+        # Free: ray-trace from the agent cell toward every measured point and mark traversed
+        # cells free (inverse sensor model). This carves open corridors and erodes the false
+        # obstacles noisy monocular depth sprinkles around -- a stray pixel can no longer wall
+        # off the map. Beams are subsampled for speed; samples stop short of the endpoint.
+        agx, agz = self.world_to_cell(self.last_pose.x, self.last_pose.z)
+        k = gx.size
+        if k > self.max_rays:
+            sel = np.random.choice(k, self.max_rays, replace=False)
+            ex, ez = gx[sel], gz[sel]
+        else:
+            ex, ez = gx, gz
+        t = np.linspace(0.0, 0.92, self.ray_samples)[None, :]
+        sx = np.round(agx + (ex[:, None] - agx) * t).astype(np.int64)
+        sz = np.round(agz + (ez[:, None] - agz) * t).astype(np.int64)
+        ok = (sx >= 0) & (sx < n) & (sz >= 0) & (sz < n)
+        free_lin = np.concatenate([sz[ok] * n + sx[ok],
+                                   gz[floor].astype(np.int64) * n + gx[floor]])
+        free_lin = np.setdiff1d(np.unique(free_lin), occ_lin, assume_unique=True)
+
+        flat = self.log.reshape(-1)
+        flat[occ_lin] += self.L_OCC
+        flat[free_lin] += self.L_FREE
         np.clip(self.log, -self.CLAMP, self.CLAMP, out=self.log)
 
     # --- queries / viz --------------------------------------------------------
