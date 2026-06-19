@@ -130,29 +130,22 @@ def main() -> None:
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
     for step in range(args.max_steps):
-        if memory.visible_target(args.target):
-            result = {"success": True, "steps": step, "reason": "reached"}
-            print(f"  -> reached {args.target} (in view & within reach)"); break
-
-        cur = (f.pose.x, f.pose.z)
-        # Only commit to an approach once the target has been corroborated (>=2 detections),
-        # so a single jittery VLM detection can't send us chasing a phantom.
-        known = memory.find(args.target) if memory.confidence(args.target) >= 2 else None
-        if known is not None:
-            # Target recognized -> get near via the planner if far, then reactively close in.
-            print(f"step {step:2d} | approach {args.target[:13]:13s} | recognized; closing in")
-            if math.dist(cur, known) > 2.0:
-                follower.goto(known, max_actions=max(8, args.max_steps - step), log=False)
-                f = perceive(step)
+        # Trigger the approach on LIVE visibility, not the tracker's confidence: noisy monocular
+        # depth fragments the mug into many 1-count objects, so count never accumulates -- but the
+        # VLM detects the mug reliably nearly every frame. If it's in view, go to it (IBVS).
+        tv = memory.target_view(args.target)
+        if tv is not None and tv[2]:
+            print(f"step {step:2d} | approach {args.target[:13]:13s} | in view, closing in")
             if approach_target(step):
                 result = {"success": True, "steps": step, "reason": "reached"}
                 print(f"  -> reached {args.target}"); break
-            # Couldn't confirm (bad/occluded detection) -> forget it and search from elsewhere.
-            memory.forget(args.target)
-            feedback = (f"You went to where the {args.target} seemed to be but couldn't confirm "
-                        "it; keep searching from a new vantage.")
+            # Pursued a candidate but couldn't confirm it (false/edge detection) -> keep searching.
+            feedback = (f"You approached a candidate {args.target} but couldn't confirm it; "
+                        "search a different area.")
+            f = perceive(step)
             continue
 
+        cur = (f.pose.x, f.pose.z)
         frontier = grid.nearest_frontier(cur)
         note = "unexplored frontier remains." if frontier else "area largely explored."
         if searched:
