@@ -208,17 +208,22 @@ def run_episode(c, args):
         if known is not None:
             if math.dist(cur, known) > follower.arrive_m + 0.3:
                 follower.goto(known, max_actions=max(8, args.max_steps - step), log=False)
+                f = perceive(step)
+            # Local scan to RE-ACQUIRE line-of-sight to the remembered target (the seed scan saw
+            # it from some angle, so a scan here will too) -- don't drop it after a single turn.
+            acquired = False
+            for _ in range(12):
+                tv = memory.target_view(args.target)
+                if tv is not None and tv[2]:
+                    acquired = True
+                    break
+                recorder.step(c, "RotateRight", degrees=30)
+                f = perceive(step)
+            if acquired:
+                print(f"step {step:2d} | reorient {args.target[:11]:11s} | re-acquired -> approach")
             else:
-                err = (math.degrees(math.atan2(known[0] - f.pose.x, known[1] - f.pose.z))
-                       - f.pose.yaw_deg + 180) % 360 - 180
-                recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 60))
-            f = perceive(step)
-            tv = memory.target_view(args.target)
-            if tv is None or not tv[2]:
                 memory.forget(args.target)
-                print(f"step {step:2d} | reorient {args.target[:11]:11s} | not where remembered; dropping")
-            else:
-                print(f"step {step:2d} | reorient {args.target[:11]:11s} | brought into view")
+                print(f"step {step:2d} | reorient {args.target[:11]:11s} | can't re-acquire; dropping")
             continue
 
         # Not remembered -> LLM names a landmark to check; otherwise EXPLORE (physically relocate).
