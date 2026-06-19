@@ -55,7 +55,7 @@ def main() -> None:
     def perceive(step: int):
         f = sensor.read()
         grid.update(f)
-        memory.update(objects.detect(f), step)
+        memory.update(objects.detect(f, args.target), step)   # target-aware recognition
         return f
 
     def approach_target(step: int, budget: int = 40) -> bool:

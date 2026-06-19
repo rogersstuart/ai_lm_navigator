@@ -38,14 +38,14 @@ def _bearing(pose, wx: float, wz: float) -> float:
 
 
 class ObjectSource:
-    def detect(self, frame) -> list:
+    def detect(self, frame, target: str | None = None) -> list:
         raise NotImplementedError
 
 
 class ThorObjects(ObjectSource):
     """Ground-truth oracle: the visible objects from THOR metadata (sim stand-in for a detector)."""
 
-    def detect(self, frame) -> list:
+    def detect(self, frame, target: str | None = None) -> list:
         out, pose = [], frame.pose
         for o in frame.meta.get("objects", []):
             if not o.get("visible"):
@@ -67,12 +67,20 @@ class VLMObjects(ObjectSource):
         self.model = model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
         self.client = client or OpenAI()
 
-    def detect(self, frame) -> list:
+    def detect(self, frame, target: str | None = None) -> list:
+        # Target-aware: the THOR object type (e.g. "Mug") may not match the object's APPEARANCE
+        # (FloorPlan10's mug looks like a plain cup/glass). Tell the VLM what we seek so it
+        # localizes it under any look and labels it with the canonical target name we match on.
+        tline = ""
+        if target:
+            tline = (f' Importantly, if a {target} is visible -- even if it looks like a similar '
+                     f'item (e.g. a cup or glass for a mug) -- INCLUDE it labelled exactly '
+                     f'"{target}".')
         prompt = (
             "You are a robot's vision system. List the distinct, navigation-relevant objects you "
-            "can see (appliances, furniture, and small objects like a mug). For EACH give a short "
-            "label and a TIGHT bounding box as normalized [x0,y0,x1,y1] in [0,1] "
-            "(x: 0=left..1=right, y: 0=top..1=bottom). Reply STRICT JSON: "
+            "can see (appliances, furniture, and small objects like a mug)." + tline +
+            " For EACH give a short label and a TIGHT bounding box as normalized [x0,y0,x1,y1] in "
+            "[0,1] (x: 0=left..1=right, y: 0=top..1=bottom). Reply STRICT JSON: "
             '{"objects":[{"label":"Mug","box":[0.45,0.55,0.55,0.70]}, ...]}.')
         try:
             resp = self.client.chat.completions.create(
