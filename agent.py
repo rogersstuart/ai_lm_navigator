@@ -59,11 +59,11 @@ def main() -> None:
         return f
 
     def approach_target(step: int, budget: int = 30, reach: float = 1.5) -> bool:
-        """Drive to the target's TRACKED location and stop within reach. Success is proximity to
-        the remembered position -- the mug leaving the camera FOV or being unresolvable up close
-        no longer matters (the robot localized it once; it doesn't need to keep it in view to
-        arrive). Handles a target on a counter: if a forward move is blocked but we're essentially
-        there, that counts as reached."""
+        """Drive to the target's TRACKED location and stop within reach -- using the remembered
+        position, so the target leaving view doesn't matter. Terminates as soon as we're within
+        reach, blocked-but-essentially-there, OR can't get any closer -- so it never orbits and
+        twitches around a near point (where the bearing swings wildly)."""
+        best, stall = 1e9, 0
         for _ in range(budget):
             goal = memory.find(args.target)
             if goal is None:
@@ -72,19 +72,26 @@ def main() -> None:
             dist = math.hypot(goal[0] - p.x, goal[1] - p.z)
             if dist <= reach:
                 return True
+            if dist < best - 0.05:                      # making progress toward it?
+                best, stall = dist, 0
+            else:
+                stall += 1
+            if stall >= 4 and dist <= reach + 0.8:      # as close as we can get -> reached
+                return True
             err = (math.degrees(math.atan2(goal[0] - p.x, goal[1] - p.z)) - p.yaw_deg + 180) % 360 - 180
-            if abs(err) > 12:                           # face it in ONE precise turn, no overshoot
+            # Correct heading only when there's room; up close, just nudge forward (NO twitch).
+            if abs(err) > 12 and dist > reach + 0.4:
                 recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
             else:
                 e = recorder.step(c, "MoveAhead")
                 if not e.metadata["lastActionSuccess"]:
-                    if dist <= reach + 0.6:
+                    if dist <= reach + 0.8:
                         return True                     # blocked by the counter but essentially there
                     recorder.step(c, "RotateRight", degrees=45)   # otherwise sidestep and retry
             perceive(step)
-        goal = memory.find(args.target)
         p = sensor.read().pose
-        return goal is not None and math.hypot(goal[0] - p.x, goal[1] - p.z) <= reach
+        goal = memory.find(args.target)
+        return goal is not None and math.hypot(goal[0] - p.x, goal[1] - p.z) <= reach + 0.5
 
     f = perceive(0)
     recorder.capture(c)
