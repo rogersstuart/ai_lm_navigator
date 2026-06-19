@@ -30,9 +30,12 @@ class OccupancyGrid:
         # L_OCC < threshold means one beam can't declare a wall -- it takes corroboration across
         # views, which denoises imperfect (neural) depth. Free space is ray-traced (see update).
         self.L_OCC, self.L_FREE, self.CLAMP = 0.50, -0.35, 8.0
+        self.free_thr, self.occ_thr = 0.35, 0.65          # prob thresholds for free / occupied
         self.ray_samples = ray_samples      # free-space samples per beam (agent -> hit)
         self.max_rays = max_rays            # cap beams/frame for speed (subsampled)
+        self.recog_range = 2.5              # range within which a small object is recognizable (m)
         self.log = np.zeros((self.n, self.n), dtype=np.float32)  # log-odds; 0 = unknown
+        self.observed = np.zeros((self.n, self.n), dtype=bool)   # cells looked at from <recog_range
         self.origin: tuple[float, float] | None = None  # world (x,z) mapped to grid centre
         self.last_pose = None
 
@@ -118,6 +121,14 @@ class OccupancyGrid:
         flat[free_lin] += self.L_FREE
         np.clip(self.log, -self.CLAMP, self.CLAMP, out=self.log)
 
+        # Coverage: a free cell counts as OBSERVED once seen from within recognition range (a small
+        # object there could have been recognized) -- not merely mapped at long range.
+        agx, agz = self.world_to_cell(self.last_pose.x, self.last_pose.z)
+        rc = self.recog_range / self.res
+        fz, fx = free_lin // n, free_lin % n
+        near = (fz - agz) ** 2 + (fx - agx) ** 2 < rc * rc
+        self.observed.reshape(-1)[free_lin[near]] = True
+
     # --- queries / viz --------------------------------------------------------
     def prob(self) -> np.ndarray:
         """Occupancy probability in [0,1] (0.5 = unknown)."""
@@ -143,6 +154,52 @@ class OccupancyGrid:
         d2 = (idx[:, 0] - agz) ** 2 + (idx[:, 1] - agx) ** 2
         gz, gx = idx[int(d2.argmin())]
         return self.cell_to_world(int(gx), int(gz))
+
+    def coverage(self) -> float:
+        """Fraction of currently-free cells that have been OBSERVED (looked at up close)."""
+        free = self.prob() < self.free_thr
+        tot = int(free.sum())
+        return float((self.observed & free).sum()) / tot if tot else 0.0
+
+    def _frontier_mask(self):
+        p = self.prob()
+        free = p < self.free_thr
+        unknown = (p >= self.free_thr) & (p <= self.occ_thr)
+        fr = np.zeros_like(free)
+        fr[1:, :] |= free[1:, :] & unknown[:-1, :]
+        fr[:-1, :] |= free[:-1, :] & unknown[1:, :]
+        fr[:, 1:] |= free[:, 1:] & unknown[:, :-1]
+        fr[:, :-1] |= free[:, :-1] & unknown[:, 1:]
+        return fr
+
+    def frontier_clusters(self, min_size: int = 4):
+        """Connected components of the frontier (free cells bordering unknown). Returns a list of
+        (centroid_world_xz, size) sorted largest-first -- size is an information-gain proxy."""
+        if self.origin is None:
+            return []
+        fr = self._frontier_mask()
+        cells = {(int(r), int(c)) for r, c in np.argwhere(fr)}
+        seen, clusters = set(), []
+        for cell in cells:
+            if cell in seen:
+                continue
+            stack, comp = [cell], []
+            seen.add(cell)
+            while stack:                              # 8-connected flood fill over frontier cells
+                cr, cc = stack.pop()
+                comp.append((cr, cc))
+                for dr in (-1, 0, 1):
+                    for dc in (-1, 0, 1):
+                        nb = (cr + dr, cc + dc)
+                        if nb in cells and nb not in seen:
+                            seen.add(nb)
+                            stack.append(nb)
+            if len(comp) >= min_size:
+                gz = sum(r for r, _ in comp) / len(comp)
+                gx = sum(c for _, c in comp) / len(comp)
+                clusters.append((self.cell_to_world(int(round(gx)), int(round(gz))), len(comp)))
+        clusters.sort(key=lambda x: -x[1])
+        return clusters
 
     def to_image(self) -> np.ndarray:
         """Render the map for visual sanity-checking: grey=unknown, white=free, black=occupied,

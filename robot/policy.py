@@ -60,3 +60,27 @@ class LLMPolicy:
                     "reasoning": str(data.get("reasoning", ""))[:200]}
         except Exception as e:                   # network / parse -> safe default: explore
             return {"action": "explore", "target": "", "reasoning": f"LLM error ({e}); exploring."}
+
+    def rank(self, target: str, seen_types) -> dict:
+        """Rank which already-mapped landmark types the target is likely ON/NEAR, and suggest
+        not-yet-seen types to explore toward. This is the LLM's real job -- a semantic-prior query
+        called only a few times per episode (start + when new landmark types appear), NOT per step."""
+        types = ", ".join(sorted(set(seen_types))) or "(none yet)"
+        user = (f"A robot is searching a home for a {target}. It has mapped these object types: "
+                f"{types}. Rank which of THOSE the {target} is most likely ON or NEAR (most likely "
+                f"first). Also list up to 3 object types NOT in that list that, if found, would lead "
+                f"to the {target}. Reply STRICT JSON: {{\"ranked\":[types...], \"explore\":"
+                f"[types...], \"reasoning\":short}}.")
+        try:
+            resp = self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "system",
+                           "content": "You rank likely locations of household objects."},
+                          {"role": "user", "content": user}],
+                response_format={"type": "json_object"})
+            d = json.loads(resp.choices[0].message.content or "{}")
+            return {"ranked": [str(x) for x in d.get("ranked", [])],
+                    "explore": [str(x) for x in d.get("explore", [])],
+                    "reasoning": str(d.get("reasoning", ""))[:200]}
+        except Exception as e:
+            return {"ranked": list(seen_types), "explore": [], "reasoning": f"LLM error ({e})"}

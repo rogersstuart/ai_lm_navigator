@@ -49,6 +49,19 @@ def test_target_view_prefers_live_visible():
     assert vis and abs(cx - 0.55) < 1e-6 and area == 0.05
 
 
+def test_frontier_clusters_and_coverage():
+    g = OccupancyGrid(size_m=4.0, res_m=0.1)
+    g.origin = (0.0, 0.0)
+    g.log[15:25, 15:25] = -2.0            # a free block surrounded by unknown
+    g.observed[15:25, 15:25] = True
+    fc = g.frontier_clusters(min_size=4)
+    assert len(fc) >= 1 and fc[0][1] > 10                 # one frontier ring, sizeable
+    assert g.coverage() > 0.9                             # the free block is all observed
+    g2 = OccupancyGrid(size_m=2.0, res_m=0.1)
+    g2.origin = (0.0, 0.0)
+    assert g2.frontier_clusters() == []                  # all-unknown -> nothing to explore
+
+
 def test_pixel_to_world_straight_ahead():
     intr = Intrinsics.from_fov(100, 100, 90.0)
     pose = Pose(x=0.0, z=0.0, yaw_deg=0.0, cam_height=1.5, pitch_deg=0.0)

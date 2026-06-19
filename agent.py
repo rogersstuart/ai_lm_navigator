@@ -27,6 +27,7 @@ from robot.mapping import OccupancyGrid
 from robot.memory import ObjectMemory
 from robot.planner import Planner
 from robot.policy import LLMPolicy
+from robot.searcher import Searcher
 from robot.runner import (Recorder, add_depth_arg, add_localize_arg, add_objects_arg,
                           build_controller, common_parser, make_depth_source, make_localizer,
                           make_object_source, save_video)
@@ -91,33 +92,6 @@ def run_episode(c, args):
             vlog(f"perceive: saw [{seen}] | {t}")
         return f
 
-    def explore_step(step: int):
-        """Guarantee the agent RELOCATES: turn toward the most open direction (from depth) and
-        drive forward, mapping as it goes -- so search covers new ground instead of spinning in
-        place (the failure the metrics exposed)."""
-        d = sensor.read().depth
-        h, w = d.shape
-        band = d[h // 3: 2 * h // 3]
-        clear = []
-        for t in (band[:, :w // 3], band[:, w // 3: 2 * w // 3], band[:, 2 * w // 3:]):
-            v = t[(t > 0.1) & (t < 8.0) & np.isfinite(t)]
-            clear.append(float(np.median(v)) if v.size else 0.0)
-        idx = int(np.argmax(clear))                   # 0=left, 1=centre, 2=right (most open)
-        if idx == 0:
-            recorder.step(c, "RotateLeft", degrees=40)
-        elif idx == 2:
-            recorder.step(c, "RotateRight", degrees=40)
-        moved = 0
-        for _ in range(4):
-            e = recorder.step(c, "MoveAhead")
-            grid.update(sensor.read())
-            if not e.metadata["lastActionSuccess"]:
-                recorder.step(c, "RotateRight", degrees=40)
-                break
-            moved += 1
-        vlog(f"explore: open={['L', 'C', 'R'][idx]} moved {moved}")
-        return perceive(step)
-
     def approach_target(step: int, budget: int = 40) -> bool:
         """IBVS final approach: servo on the target's IMAGE position (depth-INDEPENDENT) -- keep it
         centered horizontally and drive forward until it fills enough of the frame, looking down to
@@ -180,73 +154,27 @@ def run_episode(c, args):
         f = perceive(0)
     print(f"[agent] scan done | {memory.summary()}")
 
-    feedback = ""
-    searched: list = []        # world positions already checked (episodic "I looked here")
+    searcher = Searcher(grid, planner, follower, memory, policy, args.target, recorder, sensor,
+                        perceive, vlog)
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
     for step in range(args.max_steps):
-        # Trigger the approach on LIVE visibility, not the tracker's confidence: noisy monocular
-        # depth fragments the mug into many 1-count objects, so count never accumulates -- but the
-        # VLM detects the mug reliably nearly every frame. If it's in view, go to it (IBVS).
+        # Live-visibility short-circuit: target in view -> approach it (IBVS). Otherwise hand off
+        # to the search policy (frontier coverage + LLM-ranked landmark vantages + scan).
         tv = memory.target_view(args.target)
         if tv is not None and tv[2]:
             print(f"step {step:2d} | approach {args.target[:13]:13s} | in view, closing in")
             if approach_target(step):
                 result = {"success": True, "steps": step, "reason": "reached"}
                 print(f"  -> reached {args.target}"); break
-            # Pursued a candidate but couldn't confirm it (false/edge detection) -> keep searching.
-            feedback = (f"You approached a candidate {args.target} but couldn't confirm it; "
-                        "search a different area.")
+            memory.forget(args.target)            # couldn't confirm -> drop & let search reposition
             f = perceive(step)
             continue
 
-        cur = (f.pose.x, f.pose.z)
-        # If we REMEMBER where the target is but it isn't in view, go to that spot and turn to
-        # FACE it (fixes "target 0.8 m away but the agent never looks at it"). If we can't
-        # re-acquire it there, the remembered position was stale -> drop it and search on.
-        known = memory.find(args.target)
-        if known is not None:
-            if math.dist(cur, known) > follower.arrive_m + 0.3:
-                follower.goto(known, max_actions=max(8, args.max_steps - step), log=False)
-                f = perceive(step)
-            # Local scan to RE-ACQUIRE line-of-sight to the remembered target (the seed scan saw
-            # it from some angle, so a scan here will too) -- don't drop it after a single turn.
-            acquired = False
-            for _ in range(12):
-                tv = memory.target_view(args.target)
-                if tv is not None and tv[2]:
-                    acquired = True
-                    break
-                recorder.step(c, "RotateRight", degrees=30)
-                f = perceive(step)
-            if acquired:
-                print(f"step {step:2d} | reorient {args.target[:11]:11s} | re-acquired -> approach")
-            else:
-                memory.forget(args.target)
-                print(f"step {step:2d} | reorient {args.target[:11]:11s} | can't re-acquire; dropping")
-            continue
-
-        # Not remembered -> LLM names a landmark to check; otherwise EXPLORE (physically relocate).
-        frontier = grid.nearest_frontier(cur)
-        note = "unexplored area remains." if frontier else "much of the area is explored."
-        if searched:
-            note += f" You have already searched {len(searched)} spot(s) without finding it."
-        d = policy.decide(args.target, memory.summary(), note, feedback)
-        feedback = ""
-        print(f"step {step:2d} | {d['action']:7s} {d['target'][:13]:13s} | {d['reasoning'][:52]}")
-        if d["action"] == "done":
-            feedback = "You said done but the TARGET is not in view. Keep searching."
-            continue
-
-        landmark = memory.find(d["target"]) if d["action"] == "goto" else None
-        if landmark is not None and not any(math.dist(landmark, s) < 1.5 for s in searched):
-            res = follower.goto(landmark, max_actions=max(8, args.max_steps - step), log=False)
-            searched.append(landmark)
-            f = perceive(step)
-            if res["status"] == "arrived" and res["actions"] == 0:
-                f = explore_step(step)            # landmark already underfoot -> cover new ground
-        else:
-            f = explore_step(step)                # explore: guaranteed to relocate
+        if searcher.tick(step) == "exhausted":
+            result = {"success": False, "steps": step, "reason": "exhausted"}
+            print(f"  -> search exhausted (coverage {grid.coverage():.0%}); {args.target} not found")
+            break
 
     path_len = recorder.path_len
     if result["success"] and shortest:
