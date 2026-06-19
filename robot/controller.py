@@ -25,13 +25,19 @@ class Follower:
         self.turn_step = turn_step
         self.arrive_m = arrive_m
 
-    def _step(self, action):
-        e = self.recorder.step(self.c, action) if self.recorder else self.c.step(action=action)
+    def _step(self, action, **kw):
+        e = (self.recorder.step(self.c, action, **kw) if self.recorder
+             else self.c.step(action=action, **kw))
         self.grid.update(self.sensor.read())          # map grows as we move
         return e
 
+    def _turn(self, err):
+        """Rotate to face a heading error EXACTLY (one turn, clamped) -- no fixed-step overshoot
+        that ping-pongs left/right."""
+        return self._step("RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45.0))
+
     def goto(self, goal_world, max_actions: int = 80, log: bool = True) -> dict:
-        stuck = 0
+        stuck, path, since_replan = 0, None, 99
         for i in range(max_actions):
             f = self.sensor.read()
             cur = (f.pose.x, f.pose.z)
@@ -41,28 +47,30 @@ class Follower:
                     print(f"  goto: arrived ({dist:.2f} m) in {i} actions")
                 return {"status": "arrived", "actions": i, "dist": dist}
 
-            path = self.planner.plan(cur, goal_world)
+            # Replan only every few steps (or after a collision), not every step -- chasing a
+            # waypoint that jitters on a noisy map is what makes it weave side to side.
+            if path is None or since_replan >= 4:
+                path = self.planner.plan(cur, goal_world)
+                since_replan = 0
             if not path or len(path) < 2:
                 if log:
                     print(f"  goto: no path (dist {dist:.2f} m) after {i} actions")
                 return {"status": "no_path", "actions": i, "dist": dist}
+            since_replan += 1
 
-            # Aim at the first waypoint that is at least half a step away.
-            wp = next((p for p in path[1:] if math.dist(cur, p) > self.move_step * 0.5),
+            wp = next((p for p in path[1:] if math.dist(cur, p) > self.move_step * 0.75),
                       path[-1])
             dx, dz = wp[0] - cur[0], wp[1] - cur[1]
-            target_yaw = math.degrees(math.atan2(dx, dz))    # heading = (sin yaw, cos yaw)
-            err = (target_yaw - f.pose.yaw_deg + 180.0) % 360.0 - 180.0
+            err = (math.degrees(math.atan2(dx, dz)) - f.pose.yaw_deg + 180.0) % 360.0 - 180.0
 
-            if abs(err) > self.turn_step / 2.0:
-                self._step("RotateRight" if err > 0 else "RotateLeft")
+            if abs(err) > 12.0:                       # deadband: don't fidget over tiny errors
+                self._turn(err)
             else:
                 e = self._step("MoveAhead")
                 if not e.metadata["lastActionSuccess"]:
-                    # Hit something the map hadn't marked yet; the update above captured it,
-                    # so turn a little and let the replanner route around next iteration.
                     stuck += 1
-                    self._step("RotateRight")
+                    path = None                       # the map just learned a wall -> replan
+                    self._step("RotateRight", degrees=45.0)
                     if stuck >= 6:
                         if log:
                             print(f"  goto: stuck after {i} actions (dist {dist:.2f} m)")

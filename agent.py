@@ -73,14 +73,14 @@ def main() -> None:
             if dist <= reach:
                 return True
             err = (math.degrees(math.atan2(goal[0] - p.x, goal[1] - p.z)) - p.yaw_deg + 180) % 360 - 180
-            if abs(err) > 20:
-                recorder.step(c, "RotateRight" if err > 0 else "RotateLeft")
+            if abs(err) > 12:                           # face it in ONE precise turn, no overshoot
+                recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
             else:
                 e = recorder.step(c, "MoveAhead")
                 if not e.metadata["lastActionSuccess"]:
                     if dist <= reach + 0.6:
                         return True                     # blocked by the counter but essentially there
-                    recorder.step(c, "RotateRight")     # otherwise sidestep and retry
+                    recorder.step(c, "RotateRight", degrees=45)   # otherwise sidestep and retry
             perceive(step)
         goal = memory.find(args.target)
         p = sensor.read().pose
