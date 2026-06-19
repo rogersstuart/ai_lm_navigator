@@ -58,40 +58,50 @@ def main() -> None:
         memory.update(objects.detect(f), step)
         return f
 
+    def _bearing_err(goal, pose):
+        return (math.degrees(math.atan2(goal[0] - pose.x, goal[1] - pose.z))
+                - pose.yaw_deg + 180) % 360 - 180
+
     def approach_target(step: int, budget: int = 30, reach: float = 1.5) -> bool:
-        """Drive to the target's TRACKED location and stop within reach -- using the remembered
-        position, so the target leaving view doesn't matter. Terminates as soon as we're within
-        reach, blocked-but-essentially-there, OR can't get any closer -- so it never orbits and
-        twitches around a near point (where the bearing swings wildly)."""
-        best, stall = 1e9, 0
+        """Two phases: (1) close the distance to the target's tracked location (proximity, minimal
+        turning -- no continuous visibility needed), then (2) turn to FACE it and confirm it is
+        actually in view. Success requires SEEING the target up close, but the facing is a clean
+        one-direction scan so it never twitches left-right."""
+        # Phase 1 -- get within reach of the remembered position.
         for _ in range(budget):
+            if memory.visible_target(args.target):
+                return True
             goal = memory.find(args.target)
             if goal is None:
-                return False                            # lost the track entirely
+                return False
             p = sensor.read().pose
             dist = math.hypot(goal[0] - p.x, goal[1] - p.z)
             if dist <= reach:
-                return True
-            if dist < best - 0.05:                      # making progress toward it?
-                best, stall = dist, 0
-            else:
-                stall += 1
-            if stall >= 4 and dist <= reach + 0.8:      # as close as we can get -> reached
-                return True
-            err = (math.degrees(math.atan2(goal[0] - p.x, goal[1] - p.z)) - p.yaw_deg + 180) % 360 - 180
-            # Correct heading only when there's room; up close, just nudge forward (NO twitch).
-            if abs(err) > 12 and dist > reach + 0.4:
+                break
+            err = _bearing_err(goal, p)
+            if abs(err) > 25:                           # only steer when well off course
                 recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
             else:
                 e = recorder.step(c, "MoveAhead")
                 if not e.metadata["lastActionSuccess"]:
                     if dist <= reach + 0.8:
-                        return True                     # blocked by the counter but essentially there
-                    recorder.step(c, "RotateRight", degrees=45)   # otherwise sidestep and retry
+                        break                           # blocked (counter) but essentially there
+                    recorder.step(c, "RotateRight", degrees=45)
             perceive(step)
-        p = sensor.read().pose
+
+        # Phase 2 -- face the target, then scan one direction until it is actually in view.
         goal = memory.find(args.target)
-        return goal is not None and math.hypot(goal[0] - p.x, goal[1] - p.z) <= reach + 0.5
+        if goal is not None:
+            err = _bearing_err(goal, sensor.read().pose)
+            if abs(err) > 12:
+                recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
+                perceive(step)
+        for _ in range(12):
+            if memory.visible_target(args.target):
+                return True
+            recorder.step(c, "RotateRight", degrees=30)  # smooth one-direction look-around
+            perceive(step)
+        return memory.visible_target(args.target)
 
     f = perceive(0)
     recorder.capture(c)
@@ -104,9 +114,9 @@ def main() -> None:
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
     for step in range(args.max_steps):
-        if memory.near_target(args.target, f.pose.x, f.pose.z):
+        if memory.visible_target(args.target):
             result = {"success": True, "steps": step, "reason": "reached"}
-            print(f"  -> reached {args.target} (within reach of its tracked location)"); break
+            print(f"  -> reached {args.target} (in view & within reach)"); break
 
         cur = (f.pose.x, f.pose.z)
         # Only commit to an approach once the target has been corroborated (>=2 detections),
