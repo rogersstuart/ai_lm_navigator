@@ -52,62 +52,78 @@ def main() -> None:
     memory = ObjectMemory()
     policy = LLMPolicy(model=args.model)
 
+    def vlog(*a):
+        if args.verbose:
+            print("    .", *a)
+
     def perceive(step: int):
         f = sensor.read()
         grid.update(f)
-        memory.update(objects.detect(f, args.target), step)   # target-aware recognition
+        dets = objects.detect(f, args.target)                 # target-aware recognition
+        memory.update(dets, step)
+        if args.verbose:
+            tv = memory.target_view(args.target)
+            seen = ", ".join(sorted({d.label for d in dets})) or "-"
+            t = (f"{args.target}: cx={tv[0]:.2f} "
+                 f"area={('%.3f' % tv[1]) if tv[1] is not None else '-'} dist={tv[3]:.2f} "
+                 f"vis={tv[2]} conf={memory.confidence(args.target)}") if tv \
+                else f"{args.target}: not in memory"
+            vlog(f"perceive: saw [{seen}] | {t}")
         return f
 
     def approach_target(step: int, budget: int = 40) -> bool:
         """IBVS final approach: servo on the target's IMAGE position (depth-INDEPENDENT) -- keep it
         centered horizontally and drive forward until it fills enough of the frame, looking down to
-        catch objects on surfaces. No chasing a jittery depth-derived point, so no left-right
-        twitch and no false 'reached' from a stale position."""
+        catch objects on surfaces. No chasing a jittery depth-derived point. Traced (--verbose)."""
         AREA_OK, CX_TOL, HFOV = 0.012, 0.14, 90.0
-        misses, looked_down = 0, False
+        misses, looked_down, acted, outcome = 0, False, 0, "budget"
         for _ in range(budget):
             perceive(step)
             v = memory.target_view(args.target)          # (image_cx, image_area, visible_now, dist)
             if v is None or not v[2]:                     # not detected in this frame
                 if not looked_down:                       # objects sit on surfaces -> look down once
                     recorder.step(c, "LookDown"); looked_down = True
+                    vlog("approach: target not in view -> look down")
                 elif misses >= 14:
-                    break                                 # can't re-acquire -> give up this approach
+                    outcome = "lost"; break               # can't re-acquire -> give up this approach
                 else:
-                    recorder.step(c, "RotateRight", degrees=20)   # search-scan to re-acquire
-                misses += 1
+                    recorder.step(c, "RotateRight", degrees=20)
+                    vlog(f"approach: target not in view (miss {misses}) -> search-rotate")
+                misses += 1; acted += 1
                 continue
             misses = 0
             cx, area, _, dist = v
             close = area >= AREA_OK if area is not None else dist <= 1.5
-            # Once it fills the frame, stop chasing centering: cx swings wildly for a near object,
-            # and over-correcting it is the left-right "oscillation". Succeed on big + roughly
-            # centered, and only turn when clearly off-axis.
-            tol = 0.30 if close else CX_TOL
+            tol = 0.30 if close else CX_TOL               # stop chasing centering once it fills frame
+            astr = (f"cx={cx:.2f} area={('%.3f' % area) if area is not None else '-'} "
+                    f"dist={dist:.2f} close={close}")
             if abs(cx - 0.5) <= tol and close:
-                if looked_down:
-                    recorder.step(c, "LookUp")
-                return True
+                outcome = "reached"; vlog(f"approach: {astr} -> REACHED"); break
             if abs(cx - 0.5) > tol:                       # center it: turn by the image offset
                 td = (cx - 0.5) * HFOV
                 recorder.step(c, "RotateRight" if td > 0 else "RotateLeft", degrees=min(abs(td), 20))
+                vlog(f"approach: {astr} -> center {td:+.0f}deg")
             else:
                 e = recorder.step(c, "MoveAhead")         # centered but not close -> drive in
                 if not e.metadata["lastActionSuccess"]:
                     if (area is not None and area >= AREA_OK * 0.5) or (area is None and dist <= 1.7):
-                        if looked_down:
-                            recorder.step(c, "LookUp")
-                        return True                       # blocked (counter) but in view & near
-                    recorder.step(c, "RotateRight", degrees=25)   # sidestep the obstacle
+                        outcome = "reached"; vlog(f"approach: {astr} -> blocked+near REACHED"); break
+                    recorder.step(c, "RotateRight", degrees=25)
+                    vlog(f"approach: {astr} -> blocked, sidestep")
+                else:
+                    vlog(f"approach: {astr} -> advance")
+            acted += 1
         if looked_down:
             recorder.step(c, "LookUp")
-        return False
+        print(f"[agent] approach {args.target}: {outcome} after {acted} actions")
+        return outcome == "reached"
 
     f = perceive(0)
     recorder.capture(c)
     for _ in range(12):                           # initial 360 scan: see what's around spawn
         recorder.step(c, "RotateRight")
         f = perceive(0)
+    print(f"[agent] scan done | {memory.summary()}")
 
     feedback = ""
     searched: list = []        # world positions already checked (episodic "I looked here")

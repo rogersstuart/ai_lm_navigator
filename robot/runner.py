@@ -146,4 +146,6 @@ def common_parser(description: str) -> argparse.ArgumentParser:
                     help="MOTION sub-stepping: render each move/turn as N sub-actions (independent "
                          "of --fps); makes the trajectory continuous, not the playback speed")
     ap.add_argument("--substeps", type=int, default=6, help="sub-steps per action when --smooth")
+    ap.add_argument("--verbose", action="store_true",
+                    help="print per-perception / per-approach-action diagnostics")
     return ap
