@@ -87,6 +87,7 @@ def main() -> None:
         f = perceive(0)
 
     feedback = ""
+    searched: list = []        # world positions already checked (episodic "I looked here")
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
     for step in range(args.max_steps):
@@ -114,32 +115,34 @@ def main() -> None:
             continue
 
         frontier = grid.nearest_frontier(cur)
-        map_note = "unexplored frontier remains" if frontier else "area largely explored"
-        d = policy.decide(args.target, memory.summary(), map_note, feedback)
+        note = "unexplored frontier remains." if frontier else "area largely explored."
+        if searched:
+            note += f" You have already searched {len(searched)} spot(s) without finding it."
+        d = policy.decide(args.target, memory.summary(), note, feedback)
         feedback = ""
         print(f"step {step:2d} | {d['action']:7s} {d['target'][:13]:13s} | {d['reasoning'][:52]}")
         if d["action"] == "done":
             feedback = "You said done but the TARGET is not in view & within reach. Keep going."
             continue
-        chosen = d["target"] if d["action"] == "goto" else "frontier"
-        goal = (memory.find(d["target"]) if d["action"] == "goto" else None) or frontier
 
-        if goal is None:                          # nothing known and nothing to explore -> scan
+        chosen = d["target"] if d["action"] == "goto" else "frontier"
+        landmark = memory.find(d["target"]) if d["action"] == "goto" else None
+        if landmark is not None and any(math.dist(landmark, s) < 1.5 for s in searched):
+            landmark = None       # already checked there -> force exploration instead
+            feedback = (f"You already searched near the {chosen} and the {args.target} was not "
+                        "there. Go somewhere you have NOT searched.")
+        goal = landmark or frontier
+
+        if goal is None:                          # nothing new known and nothing to explore -> scan
             for _ in range(6):
                 recorder.step(c, "RotateRight")
                 f = perceive(step)
             continue
 
-        res = follower.goto(goal, max_actions=max(8, args.max_steps - step), log=False)
+        follower.goto(goal, max_actions=max(8, args.max_steps - step), log=False)
         f = perceive(step)
-        if res["status"] == "arrived" and res["actions"] == 0:
-            # Already standing at that landmark and the target isn't here -> don't revisit it.
-            feedback = (f"You are already at the {chosen} and the {args.target} is not here. "
-                        "Explore a new area instead of going back to it.")
-            fr = grid.nearest_frontier((f.pose.x, f.pose.z))
-            if fr is not None:
-                follower.goto(fr, max_actions=20, log=False)
-                f = perceive(step)
+        if landmark is not None:                  # we went to a landmark; remember we checked it
+            searched.append(landmark)
 
     print(f"[agent] RESULT: {result}")
     c.stop()
