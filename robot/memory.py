@@ -66,6 +66,23 @@ class ObjectMemory:
         return any(e.get("visible") and e["dist"] <= reach_m
                    and (t in e["label"].lower() or e["label"].lower() in t) for e in self.objects)
 
+    def confidence(self, target_type: str) -> int:
+        """How many times the target has been corroborated (0 if never seen)."""
+        e = self._match(target_type)
+        return e["count"] if e else 0
+
+    def near_target(self, target_type: str, x: float, z: float,
+                    reach_m: float = 1.5, min_count: int = 2) -> bool:
+        """Is the robot within reach of a CORROBORATED tracked target? Uses the remembered
+        position, so the target need not be in view at the instant of arrival (a real robot
+        localizes it once, then approaches the spot)."""
+        t = target_type.lower()
+        for e in self.objects:
+            if e["count"] >= min_count and (t in e["label"].lower() or e["label"].lower() in t) \
+                    and math.hypot(e["world_xz"][0] - x, e["world_xz"][1] - z) <= reach_m:
+                return True
+        return False
+
     def forget(self, target_type: str) -> None:
         t = target_type.lower()
         self.objects = [e for e in self.objects

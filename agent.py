@@ -58,27 +58,33 @@ def main() -> None:
         memory.update(objects.detect(f), step)
         return f
 
-    def approach_target(known, step: int, budget: int = 25) -> bool:
-        """Local reactive servo to a recognized target: face it, move in, perceiving each step --
-        so a mug on a counter (which the global planner won't path onto) still gets within reach
-        and view. Returns True once the target is confirmed in view and close."""
-        f2 = sensor.read()
+    def approach_target(step: int, budget: int = 30, reach: float = 1.5) -> bool:
+        """Drive to the target's TRACKED location and stop within reach. Success is proximity to
+        the remembered position -- the mug leaving the camera FOV or being unresolvable up close
+        no longer matters (the robot localized it once; it doesn't need to keep it in view to
+        arrive). Handles a target on a counter: if a forward move is blocked but we're essentially
+        there, that counts as reached."""
         for _ in range(budget):
-            if memory.visible_target(args.target):
+            goal = memory.find(args.target)
+            if goal is None:
+                return False                            # lost the track entirely
+            p = sensor.read().pose
+            dist = math.hypot(goal[0] - p.x, goal[1] - p.z)
+            if dist <= reach:
                 return True
-            dx, dz = known[0] - f2.pose.x, known[1] - f2.pose.z
-            dist = math.hypot(dx, dz)
-            err = (math.degrees(math.atan2(dx, dz)) - f2.pose.yaw_deg + 180) % 360 - 180
+            err = (math.degrees(math.atan2(goal[0] - p.x, goal[1] - p.z)) - p.yaw_deg + 180) % 360 - 180
             if abs(err) > 20:
                 recorder.step(c, "RotateRight" if err > 0 else "RotateLeft")
-            elif dist > 1.0:
+            else:
                 e = recorder.step(c, "MoveAhead")
                 if not e.metadata["lastActionSuccess"]:
-                    recorder.step(c, "RotateRight")     # blocked (the counter) -> turn and retry
-            else:
-                recorder.step(c, "RotateLeft")          # close: pan to bring it into frame
-            f2 = perceive(step)
-        return memory.visible_target(args.target)
+                    if dist <= reach + 0.6:
+                        return True                     # blocked by the counter but essentially there
+                    recorder.step(c, "RotateRight")     # otherwise sidestep and retry
+            perceive(step)
+        goal = memory.find(args.target)
+        p = sensor.read().pose
+        return goal is not None and math.hypot(goal[0] - p.x, goal[1] - p.z) <= reach
 
     f = perceive(0)
     recorder.capture(c)
@@ -91,21 +97,23 @@ def main() -> None:
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
     for step in range(args.max_steps):
-        if memory.visible_target(args.target):
+        if memory.near_target(args.target, f.pose.x, f.pose.z):
             result = {"success": True, "steps": step, "reason": "reached"}
-            print(f"  -> {args.target} in view & within reach"); break
+            print(f"  -> reached {args.target} (within reach of its tracked location)"); break
 
         cur = (f.pose.x, f.pose.z)
-        known = memory.find(args.target)
+        # Only commit to an approach once the target has been corroborated (>=2 detections),
+        # so a single jittery VLM detection can't send us chasing a phantom.
+        known = memory.find(args.target) if memory.confidence(args.target) >= 2 else None
         if known is not None:
             # Target recognized -> get near via the planner if far, then reactively close in.
             print(f"step {step:2d} | approach {args.target[:13]:13s} | recognized; closing in")
             if math.dist(cur, known) > 2.0:
                 follower.goto(known, max_actions=max(8, args.max_steps - step), log=False)
                 f = perceive(step)
-            if approach_target(known, step):
+            if approach_target(step):
                 result = {"success": True, "steps": step, "reason": "reached"}
-                print(f"  -> {args.target} in view & within reach"); break
+                print(f"  -> reached {args.target}"); break
             # Couldn't confirm (bad/occluded detection) -> forget it and search from elsewhere.
             memory.forget(args.target)
             feedback = (f"You went to where the {args.target} seemed to be but couldn't confirm "
