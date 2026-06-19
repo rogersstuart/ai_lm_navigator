@@ -64,12 +64,18 @@ class ObjectMemory:
         return e["world_xz"] if e else None
 
     def target_view(self, target_type: str):
-        """Latest image-space signal for IBVS: (image_cx, image_area, visible_now, dist), or None.
-        image_cx/area are depth-INDEPENDENT (where the object appears + how big), so servoing on
-        them avoids the jittery depth-derived position."""
-        e = self._match(target_type)
-        if e is None:
+        """Image-space signal for IBVS: (image_cx, image_area, visible_now, dist), or None.
+        Prefers a CURRENTLY-VISIBLE matching detection (servo on the live, most-prominent object
+        seen THIS frame) over a stale tracked entry -- noisy monocular depth fragments one mug
+        into many tracked objects, so the highest-count one is often not the one in view."""
+        t = target_type.lower()
+        matches = [e for e in self.objects
+                   if t in e["label"].lower() or e["label"].lower() in t]
+        if not matches:
             return None
+        visible = [e for e in matches if e.get("visible")]
+        e = (max(visible, key=lambda x: x.get("image_area") or 0.0) if visible
+             else max(matches, key=lambda x: x["count"]))
         return e.get("image_cx", 0.5), e.get("image_area"), bool(e.get("visible")), e["dist"]
 
     def visible_target(self, target_type: str, reach_m: float = 1.5) -> bool:

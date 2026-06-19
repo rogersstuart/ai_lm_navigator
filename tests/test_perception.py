@@ -40,6 +40,15 @@ def test_memory_merges_jittery_detections():
     assert m.find("Mug") is None and len(m.objects) == 1
 
 
+def test_target_view_prefers_live_visible():
+    m = ObjectMemory()
+    for s in range(3):                                   # a far mug seen often (high count)
+        m.update([Detection("Mug", (5.0, 5.0), 5.0, 30.0, image_cx=0.1, image_area=0.001)], s)
+    m.update([Detection("Mug", (0.0, 1.0), 1.0, 0.0, image_cx=0.55, image_area=0.05)], 3)
+    cx, area, vis, dist = m.target_view("Mug")           # must be the LIVE visible one, not max-count
+    assert vis and abs(cx - 0.55) < 1e-6 and area == 0.05
+
+
 def test_pixel_to_world_straight_ahead():
     intr = Intrinsics.from_fov(100, 100, 90.0)
     pose = Pose(x=0.0, z=0.0, yaw_deg=0.0, cam_height=1.5, pitch_deg=0.0)
