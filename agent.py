@@ -76,28 +76,35 @@ def main() -> None:
         centered horizontally and drive forward until it fills enough of the frame, looking down to
         catch objects on surfaces. No chasing a jittery depth-derived point. Traced (--verbose)."""
         AREA_OK, CX_TOL, HFOV = 0.012, 0.14, 90.0
-        misses, looked_down, acted, outcome = 0, False, 0, "budget"
+        consec_miss, looked_down, acted, outcome = 0, False, 0, "budget"
+        last = None                                       # (cx, area, dist) from last real sighting
         for _ in range(budget):
             perceive(step)
             v = memory.target_view(args.target)          # (image_cx, image_area, visible_now, dist)
-            if v is None or not v[2]:                     # not detected in this frame
-                if not looked_down:                       # objects sit on surfaces -> look down once
-                    recorder.step(c, "LookDown"); looked_down = True
-                    vlog("approach: target not in view -> look down")
-                elif misses >= 14:
-                    outcome = "lost"; break               # can't re-acquire -> give up this approach
-                else:
-                    recorder.step(c, "RotateRight", degrees=20)
-                    vlog(f"approach: target not in view (miss {misses}) -> search-rotate")
-                misses += 1; acted += 1
-                continue
-            misses = 0
-            cx, area, _, dist = v
+            fresh = v is not None and v[2]
+            if fresh:
+                consec_miss = 0
+                cx, area, _, dist = v
+                last = (cx, area, dist)
+            else:
+                consec_miss += 1
+                if last is None or consec_miss > 3:       # sustained loss -> re-acquire
+                    if not looked_down:                   # objects sit on surfaces -> look down once
+                        recorder.step(c, "LookDown"); looked_down = True
+                        vlog("approach: lost -> look down")
+                    elif consec_miss > 14:
+                        outcome = "lost"; break
+                    else:
+                        recorder.step(c, "RotateRight", degrees=20)
+                        vlog(f"approach: lost (miss {consec_miss}) -> search-rotate")
+                    acted += 1
+                    continue
+                cx, area, dist = last                     # COAST on last-known through a brief flicker
             close = area >= AREA_OK if area is not None else dist <= 1.5
             tol = 0.30 if close else CX_TOL               # stop chasing centering once it fills frame
-            astr = (f"cx={cx:.2f} area={('%.3f' % area) if area is not None else '-'} "
-                    f"dist={dist:.2f} close={close}")
-            if abs(cx - 0.5) <= tol and close:
+            tag = "fresh" if fresh else "coast"
+            astr = f"{tag} cx={cx:.2f} area={('%.3f' % area) if area is not None else '-'} close={close}"
+            if fresh and abs(cx - 0.5) <= tol and close:  # only declare reached on a FRESH detection
                 outcome = "reached"; vlog(f"approach: {astr} -> REACHED"); break
             if abs(cx - 0.5) > tol:                       # center it: turn by the image offset
                 td = (cx - 0.5) * HFOV
@@ -106,7 +113,8 @@ def main() -> None:
             else:
                 e = recorder.step(c, "MoveAhead")         # centered but not close -> drive in
                 if not e.metadata["lastActionSuccess"]:
-                    if (area is not None and area >= AREA_OK * 0.5) or (area is None and dist <= 1.7):
+                    if fresh and ((area is not None and area >= AREA_OK * 0.5)
+                                  or (area is None and dist <= 1.7)):
                         outcome = "reached"; vlog(f"approach: {astr} -> blocked+near REACHED"); break
                     recorder.step(c, "RotateRight", degrees=25)
                     vlog(f"approach: {astr} -> blocked, sidestep")
