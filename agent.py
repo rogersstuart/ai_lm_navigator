@@ -20,6 +20,8 @@ from __future__ import annotations
 import math
 import os
 
+import numpy as np
+
 from robot.controller import Follower
 from robot.mapping import OccupancyGrid
 from robot.memory import ObjectMemory
@@ -88,6 +90,33 @@ def run_episode(c, args):
                 else f"{args.target}: not in memory"
             vlog(f"perceive: saw [{seen}] | {t}")
         return f
+
+    def explore_step(step: int):
+        """Guarantee the agent RELOCATES: turn toward the most open direction (from depth) and
+        drive forward, mapping as it goes -- so search covers new ground instead of spinning in
+        place (the failure the metrics exposed)."""
+        d = sensor.read().depth
+        h, w = d.shape
+        band = d[h // 3: 2 * h // 3]
+        clear = []
+        for t in (band[:, :w // 3], band[:, w // 3: 2 * w // 3], band[:, 2 * w // 3:]):
+            v = t[(t > 0.1) & (t < 8.0) & np.isfinite(t)]
+            clear.append(float(np.median(v)) if v.size else 0.0)
+        idx = int(np.argmax(clear))                   # 0=left, 1=centre, 2=right (most open)
+        if idx == 0:
+            recorder.step(c, "RotateLeft", degrees=40)
+        elif idx == 2:
+            recorder.step(c, "RotateRight", degrees=40)
+        moved = 0
+        for _ in range(4):
+            e = recorder.step(c, "MoveAhead")
+            grid.update(sensor.read())
+            if not e.metadata["lastActionSuccess"]:
+                recorder.step(c, "RotateRight", degrees=40)
+                break
+            moved += 1
+        vlog(f"explore: open={['L', 'C', 'R'][idx]} moved {moved}")
+        return perceive(step)
 
     def approach_target(step: int, budget: int = 40) -> bool:
         """IBVS final approach: servo on the target's IMAGE position (depth-INDEPENDENT) -- keep it
@@ -172,35 +201,47 @@ def run_episode(c, args):
             continue
 
         cur = (f.pose.x, f.pose.z)
+        # If we REMEMBER where the target is but it isn't in view, go to that spot and turn to
+        # FACE it (fixes "target 0.8 m away but the agent never looks at it"). If we can't
+        # re-acquire it there, the remembered position was stale -> drop it and search on.
+        known = memory.find(args.target)
+        if known is not None:
+            if math.dist(cur, known) > follower.arrive_m + 0.3:
+                follower.goto(known, max_actions=max(8, args.max_steps - step), log=False)
+            else:
+                err = (math.degrees(math.atan2(known[0] - f.pose.x, known[1] - f.pose.z))
+                       - f.pose.yaw_deg + 180) % 360 - 180
+                recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 60))
+            f = perceive(step)
+            tv = memory.target_view(args.target)
+            if tv is None or not tv[2]:
+                memory.forget(args.target)
+                print(f"step {step:2d} | reorient {args.target[:11]:11s} | not where remembered; dropping")
+            else:
+                print(f"step {step:2d} | reorient {args.target[:11]:11s} | brought into view")
+            continue
+
+        # Not remembered -> LLM names a landmark to check; otherwise EXPLORE (physically relocate).
         frontier = grid.nearest_frontier(cur)
-        note = "unexplored frontier remains." if frontier else "area largely explored."
+        note = "unexplored area remains." if frontier else "much of the area is explored."
         if searched:
             note += f" You have already searched {len(searched)} spot(s) without finding it."
         d = policy.decide(args.target, memory.summary(), note, feedback)
         feedback = ""
         print(f"step {step:2d} | {d['action']:7s} {d['target'][:13]:13s} | {d['reasoning'][:52]}")
         if d["action"] == "done":
-            feedback = "You said done but the TARGET is not in view & within reach. Keep going."
+            feedback = "You said done but the TARGET is not in view. Keep searching."
             continue
 
-        chosen = d["target"] if d["action"] == "goto" else "frontier"
         landmark = memory.find(d["target"]) if d["action"] == "goto" else None
-        if landmark is not None and any(math.dist(landmark, s) < 1.5 for s in searched):
-            landmark = None       # already checked there -> force exploration instead
-            feedback = (f"You already searched near the {chosen} and the {args.target} was not "
-                        "there. Go somewhere you have NOT searched.")
-        goal = landmark or frontier
-
-        if goal is None:                          # nothing new known and nothing to explore -> scan
-            for _ in range(6):
-                recorder.step(c, "RotateRight")
-                f = perceive(step)
-            continue
-
-        follower.goto(goal, max_actions=max(8, args.max_steps - step), log=False)
-        f = perceive(step)
-        if landmark is not None:                  # we went to a landmark; remember we checked it
+        if landmark is not None and not any(math.dist(landmark, s) < 1.5 for s in searched):
+            res = follower.goto(landmark, max_actions=max(8, args.max_steps - step), log=False)
             searched.append(landmark)
+            f = perceive(step)
+            if res["status"] == "arrived" and res["actions"] == 0:
+                f = explore_step(step)            # landmark already underfoot -> cover new ground
+        else:
+            f = explore_step(step)                # explore: guaranteed to relocate
 
     path_len = recorder.path_len
     if result["success"] and shortest:
