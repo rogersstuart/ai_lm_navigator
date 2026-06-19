@@ -1,0 +1,82 @@
+"""Stage 4 metrics: Success Rate + SPL over a batch of (scene, target) object-goal episodes.
+
+Runs the full agent (agent.run_episode) across scenes x targets on a SINGLE reused controller and
+reports overall SR/SPL plus a per-target breakdown -- turning "it reached the mug once" into a
+real, reportable result. Use --objects thor for a cheap oracle baseline, or --objects vlm
+--depth neural for the honest RGB-only perception; add --localize (--vo) to include odometry.
+
+    python eval/metrics.py --scenes FloorPlan10,FloorPlan1 --targets Mug,Apple,Bread \
+        --objects vlm --depth neural --localize --max-steps 40
+
+SR = fraction of episodes that reached the target. SPL = success weighted by path efficiency
+(shortest_path / max(shortest_path, path_travelled)). Setup: run_colab.ipynb cells 1-2; key set.
+WARNING: with --objects vlm this makes many OpenAI vision calls per episode -- start small.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections import defaultdict
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from robot.runner import (add_depth_arg, add_localize_arg, add_objects_arg, build_controller,
+                          common_parser)
+from agent import run_episode
+
+
+def main() -> None:
+    ap = common_parser("Stage 4 metrics: SR + SPL over scenes x targets.")
+    ap.add_argument("--model", default=None, help="override OPENAI_MODEL")
+    ap.add_argument("--scenes", default="FloorPlan10", help="comma-separated iTHOR scenes")
+    ap.add_argument("--targets", default="Mug,Apple,Bread", help="comma-separated objectTypes")
+    add_depth_arg(ap)
+    add_objects_arg(ap)
+    add_localize_arg(ap)
+    args = ap.parse_args()
+    if not os.getenv("OPENAI_API_KEY"):
+        raise SystemExit("Set OPENAI_API_KEY first.")
+    scenes = [s.strip() for s in args.scenes.split(",") if s.strip()]
+    targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    args.video = None                                   # no per-episode video in a batch
+
+    c = build_controller(scenes[0], args.width, args.height, depth=True)
+    rows, by_target = [], defaultdict(list)
+    for scene in scenes:
+        for target in targets:
+            c.reset(scene)
+            types = {o["objectType"] for o in c.last_event.metadata["objects"]}
+            if target not in types:
+                print(f"{scene:14s} {target:12s} | (absent, skipped)")
+                continue
+            args.scene, args.target = scene, target
+            try:
+                res, _ = run_episode(c, args)
+            except Exception as e:                      # one bad episode shouldn't kill the batch
+                print(f"{scene:14s} {target:12s} | ERROR {e!r}")
+                continue
+            rows.append(res)
+            by_target[target].append(res)
+            print(f"{scene:14s} {target:12s} | success={int(res['success'])} "
+                  f"steps={res['steps']:2d} spl={res['spl']:.2f} "
+                  f"path={res['path_len']:.1f}m short={res['shortest']}")
+    c.stop()
+
+    def agg(rs):
+        n = len(rs)
+        sr = sum(r["success"] for r in rs) / n if n else 0.0
+        spl = sum(r["spl"] for r in rs) / n if n else 0.0
+        return n, sr, spl
+
+    print("\n=== per target ===")
+    for t in targets:
+        n, sr, spl = agg(by_target[t])
+        if n:
+            print(f"{t:12s} n={n:2d}  SR={sr:.2f}  SPL={spl:.2f}")
+    n, sr, spl = agg(rows)
+    print(f"\n=== OVERALL  n={n}  SR={sr:.2f}  SPL={spl:.2f} ===")
+
+
+if __name__ == "__main__":
+    main()

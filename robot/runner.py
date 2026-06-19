@@ -5,6 +5,7 @@ one AI2-THOR controller builder, one video writer, and one common set of CLI swi
 from __future__ import annotations
 
 import argparse
+import math
 
 
 def build_controller(scene: str, width: int, height: int, depth: bool = False, fov: int = 90):
@@ -45,6 +46,16 @@ class Recorder:
         self.frames: list = []
         self.smooth = smooth
         self.substeps = max(1, substeps)
+        self.path_len = 0.0                      # total ground-truth distance travelled (for SPL)
+        self._last_pos = None
+
+    def _track(self, controller, e):
+        p = controller.last_event.metadata["agent"]["position"]
+        cur = (p["x"], p["z"])
+        if self._last_pos is not None:
+            self.path_len += math.hypot(cur[0] - self._last_pos[0], cur[1] - self._last_pos[1])
+        self._last_pos = cur
+        return e
 
     def capture(self, controller):
         """Record the current frame without stepping."""
@@ -60,17 +71,17 @@ class Recorder:
                 self.frames.append(e.frame)
                 if not e.metadata["lastActionSuccess"]:
                     break                       # hit a wall partway -> stop sub-stepping
-            return e
+            return self._track(controller, e)
         if self.smooth and action in _TURN_ACTIONS:
             deg = kw.pop("degrees", _TURN_ACTIONS[action]) / self.substeps
             e = None
             for _ in range(self.substeps):
                 e = controller.step(action=action, degrees=deg, **kw)
                 self.frames.append(e.frame)
-            return e
+            return self._track(controller, e)
         e = controller.step(action=action, **kw)
         self.frames.append(e.frame)
-        return e
+        return self._track(controller, e)
 
 
 def make_depth_source(name: str, scale="ground"):

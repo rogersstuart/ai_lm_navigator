@@ -31,17 +31,32 @@ from robot.runner import (Recorder, add_depth_arg, add_localize_arg, add_objects
 from robot.sensors import ThorSensorSource
 
 
-def main() -> None:
-    ap = common_parser("Stage 4: LLM object-goal navigation on the honest autonomy stack.")
-    ap.add_argument("--model", default=None, help="override OPENAI_MODEL")
-    add_depth_arg(ap)
-    add_objects_arg(ap)
-    add_localize_arg(ap)
-    args = ap.parse_args()
-    if not os.getenv("OPENAI_API_KEY"):
-        raise SystemExit("Set OPENAI_API_KEY first.")
+def _shortest_len(c, target, start):
+    """Geodesic shortest-path length from `start` to the nearest `target` object (best-effort;
+    falls back to straight-line if THOR's path query is unavailable)."""
+    objs = [o for o in c.last_event.metadata["objects"] if o["objectType"] == target]
+    if not objs:
+        return None
+    obj = min(objs, key=lambda o: o["distance"])
+    try:
+        e = c.step(action="GetShortestPathToObject", objectId=obj["objectId"])
+        ar = e.metadata.get("actionReturn")
+        corners = ar.get("corners") if isinstance(ar, dict) else ar
+        if e.metadata.get("lastActionSuccess") and corners and len(corners) >= 2:
+            return sum(math.dist((corners[i]["x"], corners[i]["z"]),
+                                 (corners[i + 1]["x"], corners[i + 1]["z"]))
+                       for i in range(len(corners) - 1))
+    except Exception:
+        pass
+    op = obj["position"]
+    return math.dist(start, (op["x"], op["z"]))
 
-    c = build_controller(args.scene, args.width, args.height, depth=True)
+
+def run_episode(c, args):
+    """Run one object-goal episode on controller `c` (reset to args.scene). Returns
+    (result, recorder); result has success/steps/reason/path_len/shortest/spl. Does NOT stop
+    the controller, so a metrics batch can reuse it across scenes."""
+    c.reset(args.scene)
     sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
                               localizer=make_localizer(c, args.localize, args.odom_noise, args.vo))
     grid = OccupancyGrid()
@@ -51,6 +66,9 @@ def main() -> None:
     objects = make_object_source(args.objects)
     memory = ObjectMemory()
     policy = LLMPolicy(model=args.model)
+    ag0 = c.last_event.metadata["agent"]["position"]
+    start = (ag0["x"], ag0["z"])
+    shortest = _shortest_len(c, args.target, start)
 
     def vlog(*a):
         if args.verbose:
@@ -184,6 +202,27 @@ def main() -> None:
         if landmark is not None:                  # we went to a landmark; remember we checked it
             searched.append(landmark)
 
+    path_len = recorder.path_len
+    if result["success"] and shortest:
+        spl = shortest / max(shortest, path_len) if path_len > 0 else 1.0
+    else:
+        spl = 0.0
+    result.update(path_len=round(path_len, 2),
+                  shortest=round(shortest, 2) if shortest else None, spl=round(spl, 3))
+    return result, recorder
+
+
+def main() -> None:
+    ap = common_parser("Stage 4: LLM object-goal navigation on the honest autonomy stack.")
+    ap.add_argument("--model", default=None, help="override OPENAI_MODEL")
+    add_depth_arg(ap)
+    add_objects_arg(ap)
+    add_localize_arg(ap)
+    args = ap.parse_args()
+    if not os.getenv("OPENAI_API_KEY"):
+        raise SystemExit("Set OPENAI_API_KEY first.")
+    c = build_controller(args.scene, args.width, args.height, depth=True)
+    result, recorder = run_episode(c, args)
     print(f"[agent] RESULT: {result}")
     c.stop()
     if args.video:
