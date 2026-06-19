@@ -80,13 +80,17 @@ def main() -> None:
             misses = 0
             cx, area, _, dist = v
             close = area >= AREA_OK if area is not None else dist <= 1.5
-            if abs(cx - 0.5) <= CX_TOL and close:        # centered AND filling the frame -> reached
+            # Once it fills the frame, stop chasing centering: cx swings wildly for a near object,
+            # and over-correcting it is the left-right "oscillation". Succeed on big + roughly
+            # centered, and only turn when clearly off-axis.
+            tol = 0.30 if close else CX_TOL
+            if abs(cx - 0.5) <= tol and close:
                 if looked_down:
                     recorder.step(c, "LookUp")
                 return True
-            if abs(cx - 0.5) > CX_TOL:                    # center it: turn by the image offset
+            if abs(cx - 0.5) > tol:                       # center it: turn by the image offset
                 td = (cx - 0.5) * HFOV
-                recorder.step(c, "RotateRight" if td > 0 else "RotateLeft", degrees=min(abs(td), 30))
+                recorder.step(c, "RotateRight" if td > 0 else "RotateLeft", degrees=min(abs(td), 20))
             else:
                 e = recorder.step(c, "MoveAhead")         # centered but not close -> drive in
                 if not e.metadata["lastActionSuccess"]:

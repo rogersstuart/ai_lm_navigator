@@ -140,8 +140,10 @@ def common_parser(description: str) -> argparse.ArgumentParser:
     ap.add_argument("--height", type=int, default=640)
     ap.add_argument("--max-steps", type=int, default=60, help="max primitive steps")
     ap.add_argument("--video", default=None, help="write the run's frames here (.mp4 or .gif)")
-    ap.add_argument("--fps", type=int, default=4, help="frames per second for --video")
+    ap.add_argument("--fps", type=int, default=4,
+                    help="video PLAYBACK rate only -- does NOT change the sim, motion, or frames")
     ap.add_argument("--smooth", action="store_true",
-                    help="sub-step moves/turns for smooth motion (pair with --fps 24)")
+                    help="MOTION sub-stepping: render each move/turn as N sub-actions (independent "
+                         "of --fps); makes the trajectory continuous, not the playback speed")
     ap.add_argument("--substeps", type=int, default=6, help="sub-steps per action when --smooth")
     return ap
