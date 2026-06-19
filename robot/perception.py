@@ -29,6 +29,8 @@ class Detection:
     world_xz: tuple[float, float]
     distance: float
     bearing_deg: float          # relative to the agent heading (+ = right)
+    image_cx: float = 0.5       # normalized horizontal image position (0=left,1=right) -- for IBVS
+    image_area: float | None = None  # normalized bbox area (closeness proxy); None for the oracle
 
 
 def _bearing(pose, wx: float, wz: float) -> float:
@@ -49,8 +51,10 @@ class ThorObjects(ObjectSource):
             if not o.get("visible"):
                 continue
             wx, wz = o["position"]["x"], o["position"]["z"]
+            bearing = _bearing(pose, wx, wz)
+            cx = min(max(0.5 + bearing / 90.0, 0.0), 1.0)   # bearing -> image x (90deg HFOV)
             out.append(Detection(o["objectType"], (wx, wz),
-                                 math.hypot(wx - pose.x, wz - pose.z), _bearing(pose, wx, wz)))
+                                 math.hypot(wx - pose.x, wz - pose.z), bearing, image_cx=cx))
         return out
 
 
@@ -95,11 +99,15 @@ class VLMObjects(ObjectSource):
             valid = region[(region > 0.1) & (region < 8.0) & np.isfinite(region)]
             if valid.size == 0:
                 continue
-            d = float(np.median(valid))             # robust depth over the box, not one pixel
+            # FOREGROUND depth: a small object only fills part of its box, so the median grabs
+            # the background behind it. Take a low percentile -> the near surface (the object).
+            d = float(np.percentile(valid, 20))
             wx, _, wz = pixel_to_world((u0 + u1) / 2, (v0 + v1) / 2, d, frame.pose, frame.intr)
+            cx = ((u0 + u1) / 2) / max(w - 1, 1)
+            area = ((u1 - u0 + 1) * (v1 - v0 + 1)) / float(w * h)
             out.append(Detection(str(o.get("label", "?")), (wx, wz),
                                  math.hypot(wx - frame.pose.x, wz - frame.pose.z),
-                                 _bearing(frame.pose, wx, wz)))
+                                 _bearing(frame.pose, wx, wz), image_cx=cx, image_area=area))
         return out
 
 

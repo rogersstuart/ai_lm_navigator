@@ -58,57 +58,46 @@ def main() -> None:
         memory.update(objects.detect(f), step)
         return f
 
-    def _bearing_err(goal, pose):
-        return (math.degrees(math.atan2(goal[0] - pose.x, goal[1] - pose.z))
-                - pose.yaw_deg + 180) % 360 - 180
-
-    def approach_target(step: int, budget: int = 30, reach: float = 1.5) -> bool:
-        """Two phases: (1) close the distance to the target's tracked location (proximity, minimal
-        turning -- no continuous visibility needed), then (2) turn to FACE it and confirm it is
-        actually in view. Success requires SEEING the target up close, but the facing is a clean
-        one-direction scan so it never twitches left-right."""
-        # Phase 1 -- get within reach of the remembered position.
+    def approach_target(step: int, budget: int = 40) -> bool:
+        """IBVS final approach: servo on the target's IMAGE position (depth-INDEPENDENT) -- keep it
+        centered horizontally and drive forward until it fills enough of the frame, looking down to
+        catch objects on surfaces. No chasing a jittery depth-derived point, so no left-right
+        twitch and no false 'reached' from a stale position."""
+        AREA_OK, CX_TOL, HFOV = 0.012, 0.14, 90.0
+        misses, looked_down = 0, False
         for _ in range(budget):
-            if memory.visible_target(args.target):
+            perceive(step)
+            v = memory.target_view(args.target)          # (image_cx, image_area, visible_now, dist)
+            if v is None or not v[2]:                     # not detected in this frame
+                if not looked_down:                       # objects sit on surfaces -> look down once
+                    recorder.step(c, "LookDown"); looked_down = True
+                elif misses >= 14:
+                    break                                 # can't re-acquire -> give up this approach
+                else:
+                    recorder.step(c, "RotateRight", degrees=20)   # search-scan to re-acquire
+                misses += 1
+                continue
+            misses = 0
+            cx, area, _, dist = v
+            close = area >= AREA_OK if area is not None else dist <= 1.5
+            if abs(cx - 0.5) <= CX_TOL and close:        # centered AND filling the frame -> reached
+                if looked_down:
+                    recorder.step(c, "LookUp")
                 return True
-            goal = memory.find(args.target)
-            if goal is None:
-                return False
-            p = sensor.read().pose
-            dist = math.hypot(goal[0] - p.x, goal[1] - p.z)
-            if dist <= reach:
-                break
-            err = _bearing_err(goal, p)
-            if abs(err) > 25:                           # only steer when well off course
-                recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
+            if abs(cx - 0.5) > CX_TOL:                    # center it: turn by the image offset
+                td = (cx - 0.5) * HFOV
+                recorder.step(c, "RotateRight" if td > 0 else "RotateLeft", degrees=min(abs(td), 30))
             else:
-                e = recorder.step(c, "MoveAhead")
+                e = recorder.step(c, "MoveAhead")         # centered but not close -> drive in
                 if not e.metadata["lastActionSuccess"]:
-                    if dist <= reach + 0.8:
-                        break                           # blocked (counter) but essentially there
-                    recorder.step(c, "RotateRight", degrees=45)
-            perceive(step)
-
-        # Phase 2 -- look DOWN (objects sit on surfaces below the camera), face the target, then
-        # scan one direction until it is actually in view; restore the camera before returning.
-        recorder.step(c, "LookDown")
-        perceive(step)
-        goal = memory.find(args.target)
-        if goal is not None:
-            err = _bearing_err(goal, sensor.read().pose)
-            if abs(err) > 12:
-                recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
-                perceive(step)
-        found = False
-        for _ in range(12):
-            if memory.visible_target(args.target):
-                found = True
-                break
-            recorder.step(c, "RotateRight", degrees=30)  # smooth one-direction look-around
-            perceive(step)
-        recorder.step(c, "LookUp")                       # restore level camera
-        perceive(step)
-        return found or memory.visible_target(args.target)
+                    if (area is not None and area >= AREA_OK * 0.5) or (area is None and dist <= 1.7):
+                        if looked_down:
+                            recorder.step(c, "LookUp")
+                        return True                       # blocked (counter) but in view & near
+                    recorder.step(c, "RotateRight", degrees=25)   # sidestep the obstacle
+        if looked_down:
+            recorder.step(c, "LookUp")
+        return False
 
     f = perceive(0)
     recorder.capture(c)

@@ -45,12 +45,14 @@ class ObjectMemory:
                 best["votes"][d.label] = best["votes"].get(d.label, 0) + 1
                 best["label"] = max(best["votes"], key=best["votes"].get)
                 best.update(dist=d.distance, bearing=d.bearing_deg, last_seen=step,
-                            visible=True, count=best["count"] + 1)
+                            visible=True, count=best["count"] + 1,
+                            image_cx=d.image_cx, image_area=d.image_area)
             else:
                 self.objects.append({"label": d.label, "votes": {d.label: 1},
                                      "world_xz": d.world_xz, "dist": d.distance,
                                      "bearing": d.bearing_deg, "last_seen": step,
-                                     "count": 1, "visible": True})
+                                     "count": 1, "visible": True,
+                                     "image_cx": d.image_cx, "image_area": d.image_area})
 
     def _match(self, target_type: str):
         t = target_type.lower()
@@ -60,6 +62,15 @@ class ObjectMemory:
     def find(self, target_type: str):
         e = self._match(target_type)
         return e["world_xz"] if e else None
+
+    def target_view(self, target_type: str):
+        """Latest image-space signal for IBVS: (image_cx, image_area, visible_now, dist), or None.
+        image_cx/area are depth-INDEPENDENT (where the object appears + how big), so servoing on
+        them avoids the jittery depth-derived position."""
+        e = self._match(target_type)
+        if e is None:
+            return None
+        return e.get("image_cx", 0.5), e.get("image_area"), bool(e.get("visible")), e["dist"]
 
     def visible_target(self, target_type: str, reach_m: float = 1.5) -> bool:
         t = target_type.lower()
