@@ -66,10 +66,10 @@ class VLMObjects(ObjectSource):
     def detect(self, frame) -> list:
         prompt = (
             "You are a robot's vision system. List the distinct, navigation-relevant objects you "
-            "can see (appliances, furniture, and small objects like a mug). For EACH, give a short "
-            "label and its approximate center as normalized image coordinates x,y in [0,1] "
+            "can see (appliances, furniture, and small objects like a mug). For EACH give a short "
+            "label and a TIGHT bounding box as normalized [x0,y0,x1,y1] in [0,1] "
             "(x: 0=left..1=right, y: 0=top..1=bottom). Reply STRICT JSON: "
-            '{"objects":[{"label":"Mug","x":0.5,"y":0.6}, ...]}.')
+            '{"objects":[{"label":"Mug","box":[0.45,0.55,0.55,0.70]}, ...]}.')
         try:
             resp = self.client.chat.completions.create(
                 model=self.model,
@@ -77,7 +77,7 @@ class VLMObjects(ObjectSource):
                     {"type": "text", "text": prompt},
                     {"type": "image_url",
                      "image_url": {"url": f"data:image/jpeg;base64,{_jpeg_b64(frame.rgb)}",
-                                   "detail": "low"}}]}],
+                                   "detail": "high"}}]}],
                 response_format={"type": "json_object"})
             objs = json.loads(resp.choices[0].message.content or "{}").get("objects", [])
         except Exception:
@@ -86,14 +86,17 @@ class VLMObjects(ObjectSource):
         out = []
         for o in objs:
             try:
-                ui = int(min(max(float(o["x"]) * w, 0), w - 1))
-                vi = int(min(max(float(o["y"]) * h, 0), h - 1))
+                x0, y0, x1, y1 = (float(v) for v in o["box"])
             except (KeyError, ValueError, TypeError):
                 continue
-            d = float(frame.depth[vi, ui])
-            if not (0.1 < d < 8.0):
+            u0, u1 = sorted((int(min(max(x0, 0), 1) * (w - 1)), int(min(max(x1, 0), 1) * (w - 1))))
+            v0, v1 = sorted((int(min(max(y0, 0), 1) * (h - 1)), int(min(max(y1, 0), 1) * (h - 1))))
+            region = frame.depth[v0:v1 + 1, u0:u1 + 1]
+            valid = region[(region > 0.1) & (region < 8.0) & np.isfinite(region)]
+            if valid.size == 0:
                 continue
-            wx, _, wz = pixel_to_world(ui, vi, d, frame.pose, frame.intr)
+            d = float(np.median(valid))             # robust depth over the box, not one pixel
+            wx, _, wz = pixel_to_world((u0 + u1) / 2, (v0 + v1) / 2, d, frame.pose, frame.intr)
             out.append(Detection(str(o.get("label", "?")), (wx, wz),
                                  math.hypot(wx - frame.pose.x, wz - frame.pose.z),
                                  _bearing(frame.pose, wx, wz)))

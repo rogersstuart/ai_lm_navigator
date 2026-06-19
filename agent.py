@@ -89,19 +89,26 @@ def main() -> None:
                     recorder.step(c, "RotateRight", degrees=45)
             perceive(step)
 
-        # Phase 2 -- face the target, then scan one direction until it is actually in view.
+        # Phase 2 -- look DOWN (objects sit on surfaces below the camera), face the target, then
+        # scan one direction until it is actually in view; restore the camera before returning.
+        recorder.step(c, "LookDown")
+        perceive(step)
         goal = memory.find(args.target)
         if goal is not None:
             err = _bearing_err(goal, sensor.read().pose)
             if abs(err) > 12:
                 recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
                 perceive(step)
+        found = False
         for _ in range(12):
             if memory.visible_target(args.target):
-                return True
+                found = True
+                break
             recorder.step(c, "RotateRight", degrees=30)  # smooth one-direction look-around
             perceive(step)
-        return memory.visible_target(args.target)
+        recorder.step(c, "LookUp")                       # restore level camera
+        perceive(step)
+        return found or memory.visible_target(args.target)
 
     f = perceive(0)
     recorder.capture(c)
