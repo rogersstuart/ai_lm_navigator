@@ -107,9 +107,7 @@ def main() -> None:
                 result = {"success": True, "steps": step, "reason": "reached"}
                 print(f"  -> {args.target} in view & within reach"); break
             # Couldn't confirm (bad/occluded detection) -> forget it and search from elsewhere.
-            for k in [k for k in memory.objects
-                      if args.target.lower() in k or k in args.target.lower()]:
-                memory.objects.pop(k, None)
+            memory.forget(args.target)
             feedback = (f"You went to where the {args.target} seemed to be but couldn't confirm "
                         "it; keep searching from a new vantage.")
             continue

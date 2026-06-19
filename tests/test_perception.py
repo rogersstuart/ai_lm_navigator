@@ -26,6 +26,20 @@ def test_memory_remembers_and_finds():
     assert "Fridge" in m.summary() and "Mug" in m.summary()
 
 
+def test_memory_merges_jittery_detections():
+    m = ObjectMemory()
+    # the same physical coffee maker, with label + position jitter across frames -> one object
+    m.update([Detection("Coffee Maker", (3.00, 1.00), 2.0, 5.0)], 0)
+    m.update([Detection("Coffee machine", (3.10, 1.05), 2.0, 5.0)], 1)
+    m.update([Detection("coffee maker", (2.95, 0.98), 2.0, 5.0)], 2)
+    assert len(m.objects) == 1, "jittery detections of one object should merge"
+    # a distinct nearby mug (incompatible label) must NOT merge into the coffee maker
+    m.update([Detection("Mug", (3.30, 1.30), 1.0, 0.0)], 3)
+    assert len(m.objects) == 2 and m.find("Mug") is not None
+    m.forget("Mug")
+    assert m.find("Mug") is None and len(m.objects) == 1
+
+
 def test_pixel_to_world_straight_ahead():
     intr = Intrinsics.from_fov(100, 100, 90.0)
     pose = Pose(x=0.0, z=0.0, yaw_deg=0.0, cam_height=1.5, pitch_deg=0.0)
