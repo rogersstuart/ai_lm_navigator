@@ -98,6 +98,8 @@ def add_localize_arg(ap) -> None:
                     help="estimate pose via EKF odometry (drifts) instead of ground truth (Stage 3)")
     ap.add_argument("--odom-noise", type=float, default=0.03,
                     help="relative wheel/gyro odometry noise for --localize")
+    ap.add_argument("--vo", action="store_true",
+                    help="fuse monocular visual odometry into the EKF (CPU/OpenCV; needs --localize)")
 
 
 def add_objects_arg(ap) -> None:
@@ -111,8 +113,9 @@ def make_object_source(name: str):
     return VLMObjects() if name == "vlm" else ThorObjects()
 
 
-def make_localizer(controller, enabled: bool, noise: float = 0.03):
-    """Build an EKF localizer seeded at the agent's start pose, or None to use ground-truth pose."""
+def make_localizer(controller, enabled: bool, noise: float = 0.03, vo: bool = False):
+    """Build an EKF localizer seeded at the agent's start pose, or None for ground-truth pose.
+    With vo=True, fuse monocular visual odometry to curb wheel-slip + gyro-bias drift."""
     if not enabled:
         return None
     from robot.estimator import EKF
@@ -120,7 +123,12 @@ def make_localizer(controller, enabled: bool, noise: float = 0.03):
     from robot.odometry import Odometry
     ag = controller.last_event.metadata["agent"]
     x, z, yaw = ag["position"]["x"], ag["position"]["z"], ag["rotation"]["y"]
-    return Localizer(Odometry(dist_noise=noise, ang_noise=noise), EKF(x, z, yaw))
+    odom = Odometry(dist_noise=noise, ang_noise=noise, gyro_bias_std=noise * 0.17)
+    visodom = None
+    if vo:
+        from robot.vo import VisualOdometry
+        visodom = VisualOdometry()
+    return Localizer(odom, EKF(x, z, yaw), vo=visodom)
 
 
 def common_parser(description: str) -> argparse.ArgumentParser:

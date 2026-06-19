@@ -73,7 +73,8 @@ class ThorSensorSource:
         ag = e.metadata["agent"]
         gx, gz, gyaw = ag["position"]["x"], ag["position"]["z"], ag["rotation"]["y"]
         if self.localizer is not None:
-            self.localizer.observe(gx, gz, gyaw)          # estimate drifts; GT only feeds odometry
+            # GT only synthesizes odometry; the frame feeds optional visual odometry.
+            self.localizer.observe(gx, gz, gyaw, rgb=e.frame, depth=depth, intr=self.intr)
             px, pz, pyaw = self.localizer.pose()
         else:
             px, pz, pyaw = gx, gz, gyaw

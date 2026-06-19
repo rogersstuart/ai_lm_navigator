@@ -55,7 +55,19 @@ def test_noise_causes_bounded_drift():
     assert perr < 1.0           # but stays sane over ~2.75 m travelled
 
 
+def test_yaw_covariance_grows_on_straight_runs():
+    import numpy as np
+    from robot.estimator import EKF
+    e = EKF(0.0, 0.0, 0.0)
+    y0 = e.P[2, 2]
+    for _ in range(20):
+        e.predict(0.25, 0.0)              # drive straight: no turning
+    assert e.P[2, 2] > y0                 # gyro-bias drift -> yaw uncertainty must grow (k_drift)
+    assert np.allclose(e.P, e.P.T)        # covariance stays symmetric
+
+
 if __name__ == "__main__":
     test_perfect_odometry_reconstructs_truth()
     test_noise_causes_bounded_drift()
+    test_yaw_covariance_grows_on_straight_runs()
     print("OK: all estimator tests pass")

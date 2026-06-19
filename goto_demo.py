@@ -36,7 +36,7 @@ def main() -> None:
 
     c = build_controller(args.scene, args.width, args.height, depth=True)
     sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
-                              localizer=make_localizer(c, args.localize, args.odom_noise))
+                              localizer=make_localizer(c, args.localize, args.odom_noise, args.vo))
     grid = OccupancyGrid()
     planner = Planner(grid)
     recorder = Recorder(smooth=args.smooth, substeps=args.substeps)

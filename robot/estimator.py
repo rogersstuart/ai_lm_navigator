@@ -22,12 +22,17 @@ def _wrap(a: float) -> float:
 class EKF:
     def __init__(self, x: float, z: float, yaw_deg: float,
                  dist_var_per_m: float = 9e-4, ang_var_per_rad: float = 4e-3,
-                 drift_var: float = 1e-6) -> None:
+                 yaw_drift_var_per_m: float = 3e-4,
+                 floor_pos: float = 1e-5, floor_yaw: float = 5e-5) -> None:
         self.s = np.array([x, z, math.radians(yaw_deg)], dtype=np.float64)
         self.P = np.diag([1e-4, 1e-4, 1e-4]).astype(np.float64)
-        self.kd = dist_var_per_m      # process variance added per metre travelled
-        self.kth = ang_var_per_rad    # process variance added per radian turned
-        self.drift = drift_var        # tiny per-step variance so P never collapses
+        self.kd = dist_var_per_m       # position process variance per metre travelled
+        self.kth = ang_var_per_rad     # heading process variance per radian turned
+        self.kdrift = yaw_drift_var_per_m  # heading drifts with DISTANCE too (gyro bias) -- the
+        #                                    term v1 had and the first port dropped; without it the
+        #                                    filter is overconfident in yaw on straight runs.
+        self.floor_pos = floor_pos     # absolute per-step variance floor (grows P even at rest /
+        self.floor_yaw = floor_yaw     # pure rotation, where motion-proportional terms vanish)
 
     def predict(self, d: float, dtheta: float) -> None:
         """Propagate with a measured forward distance `d` (m) and heading change `dtheta` (rad)."""
@@ -41,9 +46,14 @@ class EKF:
         G = np.array([[s, 0.5 * d * c],            # d(state')/d(measurement [d, dtheta])
                       [c, -0.5 * d * s],
                       [0.0, 1.0]])
-        M = np.diag([self.kd * abs(d), self.kth * abs(dtheta)])   # measurement noise grows w/ motion
+        # input noise: distance var grows with |d|; heading var grows with |dtheta| AND with |d|
+        # (gyro bias integrates over distance/time even on a straight run).
+        M = np.diag([self.kd * abs(d), self.kth * abs(dtheta) + self.kdrift * abs(d)])
         self.P = F @ self.P @ F.T + G @ M @ G.T
-        self.P[np.diag_indices(3)] += self.drift
+        self.P[0, 0] += self.floor_pos
+        self.P[1, 1] += self.floor_pos
+        self.P[2, 2] += self.floor_yaw
+        self.P = 0.5 * (self.P + self.P.T)        # keep symmetric (mandatory before corrections)
 
     def pose(self):
         return float(self.s[0]), float(self.s[1]), math.degrees(self.s[2])
