@@ -35,9 +35,9 @@ class ObjectMemory:
                 dd = math.hypot(e["world_xz"][0] - d.world_xz[0], e["world_xz"][1] - d.world_xz[1])
                 if dd < best_d:
                     best, best_d = e, dd
-            # merge if close AND label-compatible, or essentially the same point
-            if best is not None and best_d < self.merge_radius and (
-                    _compatible(best["label"], d.label) or best_d < 0.2):
+            # merge only if close AND label-compatible -- a tight-radius merge that ignored the
+            # label absorbed mug detections into nearby clutter (a microwave/pan), losing the mug.
+            if best is not None and best_d < self.merge_radius and _compatible(best["label"], d.label):
                 a = self.alpha
                 bx, bz = best["world_xz"]
                 best["world_xz"] = (bx * (1 - a) + d.world_xz[0] * a,
