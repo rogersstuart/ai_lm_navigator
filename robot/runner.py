@@ -48,6 +48,9 @@ class Recorder:
         self.substeps = max(1, substeps)
         self.path_len = 0.0                      # total ground-truth distance travelled (for SPL)
         self._last_pos = None
+        # If set to fn(rgb)->composite, emit ONE diagnostic composite per action (instead of the
+        # raw sub-stepped frames). Set by --debug to record a debug reel. See robot/debugview.py.
+        self.debug_compose = None
 
     def _track(self, controller, e):
         p = controller.last_event.metadata["agent"]["position"]
@@ -57,30 +60,37 @@ class Recorder:
         self._last_pos = cur
         return e
 
+    def _emit(self, sub_frames, last_event):
+        if self.debug_compose is not None:
+            self.frames.append(self.debug_compose(last_event.frame))   # one composite per action
+        else:
+            self.frames.extend(sub_frames)
+
     def capture(self, controller):
         """Record the current frame without stepping."""
-        self.frames.append(controller.last_event.frame)
+        self._emit([controller.last_event.frame], controller.last_event)
         return controller.last_event
 
     def step(self, controller, action: str, **kw):
+        sub = []
         if self.smooth and action in _MOVE_ACTIONS:
             mag = kw.pop("moveMagnitude", _MOVE_ACTIONS[action]) / self.substeps
             e = None
             for _ in range(self.substeps):
                 e = controller.step(action=action, moveMagnitude=mag, **kw)
-                self.frames.append(e.frame)
+                sub.append(e.frame)
                 if not e.metadata["lastActionSuccess"]:
                     break                       # hit a wall partway -> stop sub-stepping
-            return self._track(controller, e)
-        if self.smooth and action in _TURN_ACTIONS:
+        elif self.smooth and action in _TURN_ACTIONS:
             deg = kw.pop("degrees", _TURN_ACTIONS[action]) / self.substeps
             e = None
             for _ in range(self.substeps):
                 e = controller.step(action=action, degrees=deg, **kw)
-                self.frames.append(e.frame)
-            return self._track(controller, e)
-        e = controller.step(action=action, **kw)
-        self.frames.append(e.frame)
+                sub.append(e.frame)
+        else:
+            e = controller.step(action=action, **kw)
+            sub.append(e.frame)
+        self._emit(sub, e)
         return self._track(controller, e)
 
 
@@ -159,4 +169,7 @@ def common_parser(description: str) -> argparse.ArgumentParser:
     ap.add_argument("--substeps", type=int, default=6, help="sub-steps per action when --smooth")
     ap.add_argument("--verbose", action="store_true",
                     help="print per-perception / per-approach-action diagnostics")
+    ap.add_argument("--debug", action="store_true",
+                    help="record a DIAGNOSTIC video (camera + map + path/goal/objects + status) "
+                         "instead of the raw feed (use with --video)")
     return ap

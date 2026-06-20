@@ -21,10 +21,11 @@ def _type_match(label: str, t: str) -> bool:
 
 class Searcher:
     def __init__(self, grid, planner, navigator, memory, policy, target, recorder, sensor,
-                 perceive, vlog=lambda *a: None) -> None:
+                 perceive, vlog=lambda *a: None, dbg=None) -> None:
         self.grid, self.planner, self.nav = grid, planner, navigator
         self.memory, self.policy, self.target = memory, policy, target
         self.recorder, self.sensor, self.perceive, self.vlog = recorder, sensor, perceive, vlog
+        self.dbg = dbg                # shared debug-overlay state {status, goal} (or None)
         self.ranked: list = []
         self.explore_types: list = []
         self.seen_types: set = set()
@@ -117,6 +118,9 @@ class Searcher:
         cands.sort(key=lambda x: -x[0])
         _, kind, goto_xz, obj = cands[0]
         self.vlog(f"search: goal={kind} @ ({goto_xz[0]:.1f},{goto_xz[1]:.1f})")
+        if self.dbg is not None:
+            self.dbg["goal"] = goto_xz
+            self.dbg["status"] = f"s{step} EXPLORE {kind}"
 
         if math.dist(cur, goto_xz) > self.nav.follower.arrive_m:
             self.nav.navigate_to_pose(goto_xz, max_actions=40)

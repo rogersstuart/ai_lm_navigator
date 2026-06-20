@@ -105,6 +105,8 @@ def run_episode(c, args):
         p = sensor.read().pose
         blocked, _ = planner._layers()
         standoff = searcher._viewpoint(goal, (p.x, p.z), blocked)   # LOS standoff ~1.1 m off
+        dbg["status"] = f"s{step} NAVIGATE {args.target}"
+        dbg["goal"] = standoff
         navigator.navigate_to_pose(standoff, max_actions=max(12, args.max_steps - step))
         perceive(step)
         # Face the mapped target and confirm it is actually in view & within reach.
@@ -128,6 +130,13 @@ def run_episode(c, args):
         p = sensor.read().pose
         return bool(tv and tv[2] and g and math.hypot(g[0] - p.x, g[1] - p.z) <= success_dist)
 
+    dbg = {"status": "scanning", "goal": None}    # shared overlay state for the debug video
+    if args.debug:
+        from robot.debugview import compose
+        recorder.debug_compose = lambda rgb: compose(
+            rgb, grid, memory, args.target, status=dbg["status"], goal=dbg["goal"],
+            path=getattr(follower, "last_path", None))
+
     f = perceive(0)
     recorder.capture(c)
     for _ in range(12):                           # initial 360 scan: see what's around spawn
@@ -136,7 +145,7 @@ def run_episode(c, args):
     print(f"[agent] scan done | {memory.summary()}")
 
     searcher = Searcher(grid, planner, navigator, memory, policy, args.target, recorder, sensor,
-                        perceive, vlog)
+                        perceive, vlog, dbg=dbg)
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
     # Behaviour-tree-style coordinator: target on the semantic map -> NAVIGATE_TO_OBJECT; else

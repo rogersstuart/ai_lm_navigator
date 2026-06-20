@@ -28,6 +28,7 @@ class Follower:
         self.align_gate = align_gate          # enter DRIVING when |err| < this
         self.break_gate = break_gate          # leave DRIVING only when |err| > this (hysteresis)
         self.arrive_m = arrive_m
+        self.last_path = None                 # most recent planned path (for debug overlay)
 
     def _step(self, action, **kw):
         e = (self.recorder.step(self.c, action, **kw) if self.recorder
@@ -53,6 +54,7 @@ class Follower:
             # Replan only every few steps (chasing a per-step-jittering path makes it weave).
             if path is None or since_replan >= 4:
                 path = self.planner.plan(cur, goal_world)
+                self.last_path = path
                 since_replan = 0
             if not path or len(path) < 2:
                 if log:
