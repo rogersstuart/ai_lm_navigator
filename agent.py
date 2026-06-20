@@ -95,45 +95,42 @@ def run_episode(c, args):
         return f
 
     def navigate_to_object(step: int, success_dist: float = 1.5) -> bool:
-        """Standard navigate-then-servo object reach (mobile-manipulation pattern). The global
-        PLANNER handles the long-range drive to the vicinity (no wandering); a BOUNDED visual servo
-        then homes in on the LIVE detection for the final approach -- robust to the noisy monocular
-        localization that makes a pure planner-to-standoff land in the wrong place. Success =
-        target visible AND within success_dist of its (refined) detected position."""
-        g = memory.find(args.target)
-        if g is None:
-            return False
-        p = sensor.read().pose
-        if math.hypot(g[0] - p.x, g[1] - p.z) > 3.0:       # FAR: NavigateToPose to a LOS standoff
-            blocked, _ = planner._layers()
-            standoff = searcher._viewpoint(g, (p.x, p.z), blocked)
-            dbg["status"] = f"s{step} NAVIGATE {args.target}"
-            dbg["goal"] = standoff
-            navigator.navigate_to_pose(standoff, max_actions=max(12, args.max_steps - step))
-            perceive(step)
-        # NEAR: bounded visual servo -- scan to acquire, then face + drive to the live detection.
+        """Image-based visual servo approach (Chaumette/Hutchinson). The VLM's monocular-DEPTH
+        localization of a small object is unreliable (detections scatter across the whole map), so
+        we servo on the RELIABLE image signals -- bearing (image cx) and apparent size (bbox area)
+        -- and IGNORE the depth-derived world position. Bounded; on a real obstacle it falls back
+        to a Nav2 recovery (back up) rather than reactively wandering. Success = target centered &
+        large in the frame (or, for the oracle, visible & within success_dist)."""
+        AREA_OK, CX_TOL, HFOV = 0.012, 0.30, 90.0
+        misses = 0
         dbg["status"] = f"s{step} APPROACH {args.target}"
-        for _ in range(18):
-            tv = memory.target_view(args.target)
-            g = memory.find(args.target)
-            p = sensor.read().pose
-            if g is None:
+        for _ in range(20):
+            tv = memory.target_view(args.target)           # (image_cx, image_area, visible, dist)
+            if tv is None:
                 return False
-            dbg["goal"] = g
-            dist = math.hypot(g[0] - p.x, g[1] - p.z)
-            if tv is not None and tv[2] and dist <= success_dist:
-                vlog("approach: visible & within reach -> reached")
-                return True
-            if tv is not None and tv[2]:                   # visible -> home in on it
-                err = (math.degrees(math.atan2(g[0] - p.x, g[1] - p.z)) - p.yaw_deg + 180) % 360 - 180
-                if abs(err) > 20:
-                    recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
-                else:
-                    e = recorder.step(c, "MoveAhead")
-                    if not e.metadata["lastActionSuccess"] and dist <= success_dist + 0.6:
-                        return True                        # blocked (counter) but within reach
-            else:                                          # lost -> scan to re-acquire
+            cx, area, visible, dist = tv
+            dbg["goal"] = memory.find(args.target)
+            if not visible:                                # lost -> scan to re-acquire (bearing)
+                misses += 1
+                if misses > 8:
+                    return False                           # cannot re-acquire -> drop & re-search
                 recorder.step(c, "RotateRight", degrees=30)
+                perceive(step)
+                continue
+            misses = 0
+            close = area >= AREA_OK if area is not None else dist <= success_dist
+            if abs(cx - 0.5) <= CX_TOL and close:
+                vlog("approach: centered & close -> reached")
+                return True
+            if abs(cx - 0.5) > 0.15:                        # center on the IMAGE bearing (reliable)
+                td = (cx - 0.5) * HFOV
+                recorder.step(c, "RotateRight" if td > 0 else "RotateLeft", degrees=min(abs(td), 30))
+            else:
+                e = recorder.step(c, "MoveAhead")          # centered -> close in
+                if not e.metadata["lastActionSuccess"]:
+                    if close or (area is not None and area >= AREA_OK * 0.5):
+                        return True                        # blocked (counter) but essentially there
+                    navigator._recover(1)                  # real obstacle -> Nav2 recovery (back up)
             perceive(step)
         return False
 
