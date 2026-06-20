@@ -152,16 +152,19 @@ def run_episode(c, args):
                         perceive, vlog, dbg=dbg)
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
-    # Behaviour-tree-style coordinator: target on the semantic map -> NAVIGATE_TO_OBJECT; else
-    # EXPLORE (semantic frontier). Motion is planner-driven throughout (no reactive servo).
+    # Behaviour-tree-style coordinator: APPROACH (IBVS) when the target is actually visible or has
+    # been seen CONSISTENTLY (not one of the scattered single-shot phantom detections); else EXPLORE.
     for step in range(args.max_steps):
-        if memory.find(args.target) is not None:
-            print(f"step {step:2d} | navigate {args.target[:11]:11s} | to mapped target")
+        tv = memory.target_view(args.target)
+        visible = tv is not None and tv[2]
+        if visible or memory.confidence(args.target) >= 2:
+            print(f"step {step:2d} | approach {args.target[:11]:11s} | "
+                  f"{'in view' if visible else 'remembered'}")
             if navigate_to_object(step):
                 result = {"success": True, "steps": step, "reason": "reached"}
                 print(f"  -> reached {args.target}"); break
             memory.forget(args.target)            # couldn't confirm -> drop & keep exploring
-            print(f"step {step:2d} | navigate {args.target[:11]:11s} | unconfirmed; re-searching")
+            print(f"step {step:2d} | approach {args.target[:11]:11s} | unconfirmed; re-searching")
             continue
 
         if searcher.tick(step) == "exhausted":

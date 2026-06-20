@@ -90,10 +90,7 @@ class Searcher:
         cur = (cur_pose.x, cur_pose.z)
         blocked, _ = self.planner._layers()
 
-        cands = []   # (score, kind, goto_xz, obj_or_None)
-        tpos = self.memory.find(self.target)
-        if tpos is not None:                                   # remembered target -> top priority
-            cands.append((1e9, "target", self._viewpoint(tpos, cur, blocked), None))
+        cands = []   # (score, kind, goto_xz, obj_or_None) -- target approach is owned by the agent
         for e in self.memory.objects:                          # LLM-ranked landmark vantages
             if e.get("searched") or _type_match(e["label"], self.target):
                 continue
@@ -129,7 +126,5 @@ class Searcher:
         if obj is not None:
             obj["searched"] = True
 
-        acquired = self._scan(step)
-        if kind == "target" and not acquired:                  # remembered spot scanned, not there
-            self.memory.forget(self.target)
+        self._scan(step)                                       # scan the vantage (may reveal target)
         return "searching"
