@@ -20,9 +20,9 @@ def _type_match(label: str, t: str) -> bool:
 
 
 class Searcher:
-    def __init__(self, grid, planner, follower, memory, policy, target, recorder, sensor,
+    def __init__(self, grid, planner, navigator, memory, policy, target, recorder, sensor,
                  perceive, vlog=lambda *a: None) -> None:
-        self.grid, self.planner, self.follower = grid, planner, follower
+        self.grid, self.planner, self.nav = grid, planner, navigator
         self.memory, self.policy, self.target = memory, policy, target
         self.recorder, self.sensor, self.perceive, self.vlog = recorder, sensor, perceive, vlog
         self.ranked: list = []
@@ -77,7 +77,7 @@ class Searcher:
             tv = self.memory.target_view(self.target)
             if tv is not None and tv[2]:
                 return True
-            self.recorder.step(self.follower.c, "RotateRight", degrees=30)
+            self.recorder.step(self.nav.follower.c, "RotateRight", degrees=30)
             self.perceive(step)
         tv = self.memory.target_view(self.target)
         return tv is not None and tv[2]
@@ -118,8 +118,8 @@ class Searcher:
         _, kind, goto_xz, obj = cands[0]
         self.vlog(f"search: goal={kind} @ ({goto_xz[0]:.1f},{goto_xz[1]:.1f})")
 
-        if math.dist(cur, goto_xz) > self.follower.arrive_m:
-            self.follower.goto(goto_xz, max_actions=40, log=False)
+        if math.dist(cur, goto_xz) > self.nav.follower.arrive_m:
+            self.nav.navigate_to_pose(goto_xz, max_actions=40)
         self.perceive(step)
         self.visited.append(goto_xz)
         if obj is not None:

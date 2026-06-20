@@ -25,6 +25,7 @@ import numpy as np
 from robot.controller import Follower
 from robot.mapping import OccupancyGrid
 from robot.memory import ObjectMemory
+from robot.navigator import Navigator
 from robot.planner import Planner
 from robot.policy import LLMPolicy
 from robot.searcher import Searcher
@@ -66,6 +67,7 @@ def run_episode(c, args):
     planner = Planner(grid)
     recorder = Recorder(smooth=args.smooth, substeps=args.substeps)
     follower = Follower(c, sensor, grid, planner, recorder=recorder)
+    navigator = Navigator(follower, grid, recorder, sensor)
     objects = make_object_source(args.objects)
     memory = ObjectMemory()
     policy = LLMPolicy(model=args.model)
@@ -92,60 +94,39 @@ def run_episode(c, args):
             vlog(f"perceive: saw [{seen}] | {t}")
         return f
 
-    def approach_target(step: int, budget: int = 40) -> bool:
-        """IBVS final approach: servo on the target's IMAGE position (depth-INDEPENDENT) -- keep it
-        centered horizontally and drive forward until it fills enough of the frame, looking down to
-        catch objects on surfaces. No chasing a jittery depth-derived point. Traced (--verbose)."""
-        AREA_OK, CX_TOL, HFOV = 0.012, 0.14, 90.0
-        consec_miss, looked_down, acted, outcome = 0, False, 0, "budget"
-        last = None                                       # (cx, area, dist) from last real sighting
-        for _ in range(budget):
+    def navigate_to_object(step: int, success_dist: float = 1.5) -> bool:
+        """Standard ObjectNav reach (SemExp/PONI/Nav2 NavigateToPose): drive to a standoff at the
+        target's mapped location via the PLANNER (obstacle-avoiding, no image servo), then turn to
+        face it and confirm. Success = the target is visible AND within success_dist of the agent.
+        Replaces the reactive IBVS servo that wandered off-target."""
+        goal = memory.find(args.target)
+        if goal is None:
+            return False
+        p = sensor.read().pose
+        blocked, _ = planner._layers()
+        standoff = searcher._viewpoint(goal, (p.x, p.z), blocked)   # LOS standoff ~1.1 m off
+        navigator.navigate_to_pose(standoff, max_actions=max(12, args.max_steps - step))
+        perceive(step)
+        # Face the mapped target and confirm it is actually in view & within reach.
+        for _ in range(12):
+            tv = memory.target_view(args.target)
+            g = memory.find(args.target)
+            p = sensor.read().pose
+            if g is None:
+                return False
+            if tv is not None and tv[2] and math.hypot(g[0] - p.x, g[1] - p.z) <= success_dist:
+                vlog("navigate: confirmed in view & within reach")
+                return True
+            err = (math.degrees(math.atan2(g[0] - p.x, g[1] - p.z)) - p.yaw_deg + 180) % 360 - 180
+            if abs(err) > 15:                              # turn to face the target's location
+                recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
+            else:
+                recorder.step(c, "RotateRight", degrees=30)   # scan to bring a small object into frame
             perceive(step)
-            v = memory.target_view(args.target)          # (image_cx, image_area, visible_now, dist)
-            fresh = v is not None and v[2]
-            if fresh:
-                consec_miss = 0
-                cx, area, _, dist = v
-                last = (cx, area, dist)
-            else:
-                consec_miss += 1
-                if last is None or consec_miss > 3:       # sustained loss -> re-acquire
-                    if not looked_down:                   # objects sit on surfaces -> look down once
-                        recorder.step(c, "LookDown"); looked_down = True
-                        vlog("approach: lost -> look down")
-                    elif consec_miss > 14:
-                        outcome = "lost"; break
-                    else:
-                        recorder.step(c, "RotateRight", degrees=20)
-                        vlog(f"approach: lost (miss {consec_miss}) -> search-rotate")
-                    acted += 1
-                    continue
-                cx, area, dist = last                     # COAST on last-known through a brief flicker
-            close = area >= AREA_OK if area is not None else dist <= 1.5
-            tol = 0.30 if close else CX_TOL               # stop chasing centering once it fills frame
-            tag = "fresh" if fresh else "coast"
-            astr = f"{tag} cx={cx:.2f} area={('%.3f' % area) if area is not None else '-'} close={close}"
-            if fresh and abs(cx - 0.5) <= tol and close:  # only declare reached on a FRESH detection
-                outcome = "reached"; vlog(f"approach: {astr} -> REACHED"); break
-            if abs(cx - 0.5) > tol:                       # center it: turn by the image offset
-                td = (cx - 0.5) * HFOV
-                recorder.step(c, "RotateRight" if td > 0 else "RotateLeft", degrees=min(abs(td), 20))
-                vlog(f"approach: {astr} -> center {td:+.0f}deg")
-            else:
-                e = recorder.step(c, "MoveAhead")         # centered but not close -> drive in
-                if not e.metadata["lastActionSuccess"]:
-                    if fresh and ((area is not None and area >= AREA_OK * 0.5)
-                                  or (area is None and dist <= 1.7)):
-                        outcome = "reached"; vlog(f"approach: {astr} -> blocked+near REACHED"); break
-                    recorder.step(c, "RotateRight", degrees=25)
-                    vlog(f"approach: {astr} -> blocked, sidestep")
-                else:
-                    vlog(f"approach: {astr} -> advance")
-            acted += 1
-        if looked_down:
-            recorder.step(c, "LookUp")
-        print(f"[agent] approach {args.target}: {outcome} after {acted} actions")
-        return outcome == "reached"
+        tv = memory.target_view(args.target)
+        g = memory.find(args.target)
+        p = sensor.read().pose
+        return bool(tv and tv[2] and g and math.hypot(g[0] - p.x, g[1] - p.z) <= success_dist)
 
     f = perceive(0)
     recorder.capture(c)
@@ -154,21 +135,20 @@ def run_episode(c, args):
         f = perceive(0)
     print(f"[agent] scan done | {memory.summary()}")
 
-    searcher = Searcher(grid, planner, follower, memory, policy, args.target, recorder, sensor,
+    searcher = Searcher(grid, planner, navigator, memory, policy, args.target, recorder, sensor,
                         perceive, vlog)
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
+    # Behaviour-tree-style coordinator: target on the semantic map -> NAVIGATE_TO_OBJECT; else
+    # EXPLORE (semantic frontier). Motion is planner-driven throughout (no reactive servo).
     for step in range(args.max_steps):
-        # Live-visibility short-circuit: target in view -> approach it (IBVS). Otherwise hand off
-        # to the search policy (frontier coverage + LLM-ranked landmark vantages + scan).
-        tv = memory.target_view(args.target)
-        if tv is not None and tv[2]:
-            print(f"step {step:2d} | approach {args.target[:13]:13s} | in view, closing in")
-            if approach_target(step):
+        if memory.find(args.target) is not None:
+            print(f"step {step:2d} | navigate {args.target[:11]:11s} | to mapped target")
+            if navigate_to_object(step):
                 result = {"success": True, "steps": step, "reason": "reached"}
                 print(f"  -> reached {args.target}"); break
-            memory.forget(args.target)            # couldn't confirm -> drop & let search reposition
-            f = perceive(step)
+            memory.forget(args.target)            # couldn't confirm -> drop & keep exploring
+            print(f"step {step:2d} | navigate {args.target[:11]:11s} | unconfirmed; re-searching")
             continue
 
         if searcher.tick(step) == "exhausted":
