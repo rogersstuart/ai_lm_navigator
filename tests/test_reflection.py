@@ -1,0 +1,58 @@
+"""Unit tests for the reflection-robust front-end: depth confidence mask + bearing triangulation.
+Pure NumPy -- no GPU / THOR:  python tests/test_reflection.py"""
+
+import math
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from robot.depth import confidence_mask
+from robot.memory import _triangulate
+
+
+def test_mask_rejects_specular_far_keeps_texture():
+    rng = np.random.default_rng(0)
+    rgb = rng.integers(40, 160, (64, 64, 3)).astype(np.uint8)   # textured, not-too-bright base
+    depth = np.full((64, 64), 2.0, np.float32)
+    rgb[10:20, 10:20] = 255                                     # specular white patch (C1)
+    depth[40:50, 40:50] = 100.0                                 # implausibly far (C4)
+    trust = confidence_mask(rgb, depth, max_range=5.0)
+    assert not trust[15, 15]          # specular masked out
+    assert not trust[45, 45]          # far-depth masked out
+    assert trust[30, 30]              # ordinary textured surface kept
+
+
+def test_triangulate_converges():
+    true = (2.0, 2.0)
+    rays = [(ox, oz, math.atan2(true[0] - ox, true[1] - oz), 1.0)
+            for ox, oz in [(0.0, 0.0), (0.0, 2.0), (2.0, 0.0)]]
+    xz, rms, parallax = _triangulate(rays)
+    assert abs(xz[0] - 2.0) < 1e-3 and abs(xz[1] - 2.0) < 1e-3
+    assert rms < 1e-6 and parallax > 10.0
+
+
+def test_triangulate_rejects_parallel():
+    true = (2.0, 2.0)
+    rays = [(ox, 0.0, math.atan2(true[0] - ox, true[1]), 1.0) for ox in (0.0, 0.01, 0.02)]
+    out = _triangulate(rays)                       # tiny baseline -> ill-conditioned / low parallax
+    assert out is None or out[2] < 10.0
+
+
+def test_triangulate_flags_outlier_with_residual():
+    true = (2.0, 2.0)
+    rays = [(ox, oz, math.atan2(true[0] - ox, true[1] - oz), 1.0)
+            for ox, oz in [(0.0, 0.0), (0.0, 2.0), (2.0, 0.0)]]
+    rays.append((0.0, 0.0, math.atan2(5.0, -3.0), 1.0))        # a wrong-direction (phantom) ray
+    _, rms, _ = _triangulate(rays)
+    assert rms > 0.2                              # inconsistent ray -> large residual -> untrusted
+
+
+if __name__ == "__main__":
+    test_mask_rejects_specular_far_keeps_texture()
+    test_triangulate_converges()
+    test_triangulate_rejects_parallel()
+    test_triangulate_flags_outlier_with_residual()
+    print("OK: all reflection-robustness tests pass")

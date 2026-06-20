@@ -83,7 +83,7 @@ def run_episode(c, args):
         f = sensor.read()
         grid.update(f)
         dets = objects.detect(f, args.target)                 # target-aware recognition
-        memory.update(dets, step)
+        memory.update(dets, step, f.pose)
         if args.verbose:
             tv = memory.target_view(args.target)
             seen = ", ".join(sorted({d.label for d in dets})) or "-"

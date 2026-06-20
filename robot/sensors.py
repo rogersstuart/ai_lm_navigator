@@ -48,6 +48,7 @@ class Frame:
     depth: np.ndarray          # (H, W) float metres
     pose: Pose
     intr: Intrinsics
+    conf: np.ndarray = None    # (H, W) bool TRUST mask (True = trustworthy depth); None = all
     meta: dict = field(default_factory=dict)   # raw THOR metadata (objects, etc.)
 
 
@@ -69,7 +70,7 @@ class ThorSensorSource:
 
     def read(self) -> Frame:
         e = self.c.last_event
-        depth = self.depth_source.depth(e)
+        depth, conf = self.depth_source.depth_and_conf(e)
         ag = e.metadata["agent"]
         gx, gz, gyaw = ag["position"]["x"], ag["position"]["z"], ag["rotation"]["y"]
         if self.localizer is not None:
@@ -84,6 +85,6 @@ class ThorSensorSource:
         )
         return Frame(
             rgb=np.asarray(e.frame),
-            depth=depth,
+            depth=depth, conf=conf,
             pose=pose, intr=self.intr, meta=e.metadata,
         )

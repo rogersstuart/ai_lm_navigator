@@ -94,6 +94,8 @@ class Searcher:
         for e in self.memory.objects:                          # LLM-ranked landmark vantages
             if e.get("searched") or _type_match(e["label"], self.target):
                 continue
+            if not (e.get("triangulated") or e.get("count", 1) >= 2):
+                continue                  # provisional single-view position -> may be a phantom
             w = self._prior(e["label"])
             if w <= 0.3 or self._visited(e["world_xz"]):
                 continue

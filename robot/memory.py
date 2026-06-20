@@ -10,6 +10,37 @@ the agent chasing a 'moving' landmark and stops one fragile label fragmenting in
 from __future__ import annotations
 
 import math
+from collections import deque
+
+import numpy as np
+
+
+def _triangulate(rays):
+    """Least-squares intersection of 2D world rays (bearing-only landmark localization, VSLAM
+    standard). `rays` = [(ox, oz, bearing_rad, weight)]. Returns (xz, rms_residual_m, parallax_deg)
+    or None. Each ray contributes the projector P=I-nnᵀ onto its perpendicular; x* solves
+    (Σ wP) x = Σ wP o, i.e. the point closest to all rays."""
+    if len(rays) < 3:
+        return None
+    A = np.zeros((2, 2))
+    bvec = np.zeros(2)
+    bs = []
+    for ox, oz, b, w in rays:
+        n = np.array([math.sin(b), math.cos(b)])
+        P = np.eye(2) - np.outer(n, n)
+        A += w * P
+        bvec += w * (P @ np.array([ox, oz]))
+        bs.append(b)
+    parallax = math.degrees(max(bs) - min(bs))           # bearing spread (rays ~co-directional)
+    if np.linalg.cond(A) > 1e6:                           # near-parallel -> ill-conditioned
+        return None
+    x = np.linalg.solve(A, bvec)
+    res = 0.0
+    for ox, oz, b, w in rays:
+        n = np.array([math.sin(b), math.cos(b)])
+        perp = (np.eye(2) - np.outer(n, n)) @ (x - np.array([ox, oz]))
+        res += float(perp @ perp)
+    return (float(x[0]), float(x[1])), math.sqrt(res / len(rays)), parallax
 
 
 def _compatible(a: str, b: str) -> bool:
@@ -26,7 +57,7 @@ class ObjectMemory:
         self.merge_radius = merge_radius        # detections within this of a known object merge
         self.alpha = alpha                      # EMA weight for smoothing a tracked position
 
-    def update(self, detections, step: int) -> None:
+    def update(self, detections, step: int, pose=None) -> None:
         for e in self.objects:
             e["visible"] = False                # cleared; re-set for those seen this step
         for d in detections:
@@ -38,21 +69,37 @@ class ObjectMemory:
             # merge only if close AND label-compatible -- a tight-radius merge that ignored the
             # label absorbed mug detections into nearby clutter (a microwave/pan), losing the mug.
             if best is not None and best_d < self.merge_radius and _compatible(best["label"], d.label):
+                obj = best
                 a = self.alpha
-                bx, bz = best["world_xz"]
-                best["world_xz"] = (bx * (1 - a) + d.world_xz[0] * a,
-                                    bz * (1 - a) + d.world_xz[1] * a)
-                best["votes"][d.label] = best["votes"].get(d.label, 0) + 1
-                best["label"] = max(best["votes"], key=best["votes"].get)
-                best.update(dist=d.distance, bearing=d.bearing_deg, last_seen=step,
-                            visible=True, count=best["count"] + 1,
-                            image_cx=d.image_cx, image_area=d.image_area)
+                bx, bz = obj["world_xz"]
+                if not obj.get("triangulated"):     # EMA-smooth provisional pos until triangulated
+                    obj["world_xz"] = (bx * (1 - a) + d.world_xz[0] * a,
+                                       bz * (1 - a) + d.world_xz[1] * a)
+                obj["votes"][d.label] = obj["votes"].get(d.label, 0) + 1
+                obj["label"] = max(obj["votes"], key=obj["votes"].get)
+                obj.update(dist=d.distance, bearing=d.bearing_deg, last_seen=step,
+                           visible=True, count=obj["count"] + 1,
+                           image_cx=d.image_cx, image_area=d.image_area)
             else:
-                self.objects.append({"label": d.label, "votes": {d.label: 1},
-                                     "world_xz": d.world_xz, "dist": d.distance,
-                                     "bearing": d.bearing_deg, "last_seen": step,
-                                     "count": 1, "visible": True,
-                                     "image_cx": d.image_cx, "image_area": d.image_area})
+                obj = {"label": d.label, "votes": {d.label: 1},
+                       "world_xz": d.world_xz, "dist": d.distance,
+                       "bearing": d.bearing_deg, "last_seen": step,
+                       "count": 1, "visible": True,
+                       "image_cx": d.image_cx, "image_area": d.image_area,
+                       "rays": deque(maxlen=12), "triangulated": False, "pos_residual": None}
+                self.objects.append(obj)
+            # Bearing-only triangulation: the world bearing is reliable even when depth lies on a
+            # reflective scene, so accumulate (robot pose, bearing) rays and intersect them. Once
+            # there is enough parallax with a tight residual, this OVERRIDES the noisy EMA position.
+            if pose is not None and getattr(d, "bearing_world", None) is not None:
+                obj.setdefault("rays", deque(maxlen=12))
+                obj["rays"].append((pose.x, pose.z, math.radians(d.bearing_world),
+                                    (d.image_area or 0.001) + 1e-3))
+                tri = _triangulate(list(obj["rays"]))
+                if tri is not None and tri[2] >= 10.0 and tri[1] < 0.2:   # parallax>=10deg, rms<0.2m
+                    obj["world_xz"] = tri[0]
+                    obj["triangulated"] = True
+                    obj["pos_residual"] = tri[1]
 
     def _match(self, target_type: str):
         t = target_type.lower()
@@ -62,6 +109,12 @@ class ObjectMemory:
     def find(self, target_type: str):
         e = self._match(target_type)
         return e["world_xz"] if e else None
+
+    def trusted_position(self, target_type: str):
+        """Triangulated (reflection-robust) position of the target, or None if not yet trustworthy.
+        Use this for navigating to a coordinate; `find` may still be a noisy single-view guess."""
+        e = self._match(target_type)
+        return e["world_xz"] if (e and e.get("triangulated")) else None
 
     def target_view(self, target_type: str):
         """Image-space signal for IBVS: (image_cx, image_area, visible_now, dist), or None.
@@ -111,5 +164,6 @@ class ObjectMemory:
         rows = []
         for e in sorted(self.objects, key=lambda x: x["dist"]):
             tag = "in view" if e.get("visible") else "seen earlier"
-            rows.append(f"{e['label']} ({tag}, ~{e['dist']:.1f} m, bearing {e['bearing']:+.0f} deg)")
+            loc = "" if e.get("triangulated") else ", pos uncertain"
+            rows.append(f"{e['label']} ({tag}, ~{e['dist']:.1f} m, bearing {e['bearing']:+.0f} deg{loc})")
         return "Known objects: " + "; ".join(rows[:max_items])

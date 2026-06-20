@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from robot.geometry import pixel_to_world
+from robot.geometry import floor_intersection, pixel_to_world
 
 
 @dataclass
@@ -31,6 +31,7 @@ class Detection:
     bearing_deg: float          # relative to the agent heading (+ = right)
     image_cx: float = 0.5       # normalized horizontal image position (0=left,1=right) -- for IBVS
     image_area: float | None = None  # normalized bbox area (closeness proxy); None for the oracle
+    bearing_world: float | None = None  # ABSOLUTE world bearing of the ray (reliable; for triangulation)
 
 
 def _bearing(pose, wx: float, wz: float) -> float:
@@ -54,7 +55,8 @@ class ThorObjects(ObjectSource):
             bearing = _bearing(pose, wx, wz)
             cx = min(max(0.5 + bearing / 90.0, 0.0), 1.0)   # bearing -> image x (90deg HFOV)
             out.append(Detection(o["objectType"], (wx, wz),
-                                 math.hypot(wx - pose.x, wz - pose.z), bearing, image_cx=cx))
+                                 math.hypot(wx - pose.x, wz - pose.z), bearing, image_cx=cx,
+                                 bearing_world=math.degrees(math.atan2(wx - pose.x, wz - pose.z))))
         return out
 
 
@@ -103,19 +105,33 @@ class VLMObjects(ObjectSource):
                 continue
             u0, u1 = sorted((int(min(max(x0, 0), 1) * (w - 1)), int(min(max(x1, 0), 1) * (w - 1))))
             v0, v1 = sorted((int(min(max(y0, 0), 1) * (h - 1)), int(min(max(y1, 0), 1) * (h - 1))))
+            uc, vc = (u0 + u1) / 2, (v0 + v1) / 2
+            # Foreground depth from TRUSTED pixels only (reflective pixels are rejected -> no
+            # phantom range). The world position is only PROVISIONAL: ObjectMemory refines it by
+            # triangulating the reliable bearing across views. Depth-free fallbacks: floor-support
+            # ray-cast (object on the floor), else a nominal range along the bearing.
             region = frame.depth[v0:v1 + 1, u0:u1 + 1]
-            valid = region[(region > 0.1) & (region < 8.0) & np.isfinite(region)]
-            if valid.size == 0:
-                continue
-            # FOREGROUND depth: a small object only fills part of its box, so the median grabs
-            # the background behind it. Take a low percentile -> the near surface (the object).
-            d = float(np.percentile(valid, 20))
-            wx, _, wz = pixel_to_world((u0 + u1) / 2, (v0 + v1) / 2, d, frame.pose, frame.intr)
-            cx = ((u0 + u1) / 2) / max(w - 1, 1)
+            ok = (region > 0.1) & (region < 8.0) & np.isfinite(region)
+            if frame.conf is not None:
+                ok = ok & frame.conf[v0:v1 + 1, u0:u1 + 1].astype(bool)
+            d_hint = float(np.percentile(region[ok], 20)) if ok.sum() >= 5 else None
+            if d_hint is not None:
+                wx, _, wz = pixel_to_world(uc, vc, d_hint, frame.pose, frame.intr)
+            else:
+                fi = floor_intersection(uc, v1, frame.pose, frame.intr)
+                if fi is not None and math.hypot(fi[0] - frame.pose.x, fi[1] - frame.pose.z) < 8.0:
+                    wx, wz = fi
+                else:                                  # nominal 2 m along the (reliable) bearing
+                    bw = math.radians(frame.pose.yaw_deg
+                                      + math.degrees(math.atan2(uc - frame.intr.cx, frame.intr.fx)))
+                    wx, wz = frame.pose.x + 2.0 * math.sin(bw), frame.pose.z + 2.0 * math.cos(bw)
+            cx = uc / max(w - 1, 1)
             area = ((u1 - u0 + 1) * (v1 - v0 + 1)) / float(w * h)
+            bw_deg = frame.pose.yaw_deg + math.degrees(math.atan2(uc - frame.intr.cx, frame.intr.fx))
             out.append(Detection(str(o.get("label", "?")), (wx, wz),
                                  math.hypot(wx - frame.pose.x, wz - frame.pose.z),
-                                 _bearing(frame.pose, wx, wz), image_cx=cx, image_area=area))
+                                 _bearing(frame.pose, wx, wz), image_cx=cx, image_area=area,
+                                 bearing_world=bw_deg))
         return out
 
 

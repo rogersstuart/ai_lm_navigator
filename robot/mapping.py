@@ -27,9 +27,11 @@ class OccupancyGrid:
         self.n = int(round(size_m / res_m))
         self.max_range = max_range
         self.lo, self.hi = obstacle_lo, obstacle_hi
-        # L_OCC < threshold means one beam can't declare a wall -- it takes corroboration across
-        # views, which denoises imperfect (neural) depth. Free space is ray-traced (see update).
-        self.L_OCC, self.L_FREE, self.CLAMP = 0.50, -0.35, 8.0
+        # L_OCC << threshold so it takes ~3 corroborating views to declare a wall -- denoises
+        # imperfect (neural) depth and resists view-dependent reflection flicker. Free erodes a hair
+        # faster so a transient phantom wall gets carved out. Free space is ray-traced (see update).
+        self.L_OCC, self.L_FREE, self.CLAMP = 0.35, -0.45, 8.0
+        self.decay = 0.92                  # pull in-view log-odds toward 0 each frame (phantoms fade)
         self.free_thr, self.occ_thr = 0.35, 0.65          # prob thresholds for free / occupied
         self.ray_samples = ray_samples      # free-space samples per beam (agent -> hit)
         self.max_rays = max_rays            # cap beams/frame for speed (subsampled)
@@ -65,6 +67,8 @@ class OccupancyGrid:
 
         us, vs = np.meshgrid(np.arange(W), np.arange(H))
         valid = (d > 0.1) & (d < self.max_range)
+        if getattr(frame, "conf", None) is not None:      # reject reflective/untrusted pixels
+            valid = valid & frame.conf.astype(bool)
         u = us[valid].astype(np.float32)
         v = vs[valid].astype(np.float32)
         dd = d[valid].astype(np.float32)
@@ -93,6 +97,7 @@ class OccupancyGrid:
 
         obstacle = (wy > self.lo) & (wy < self.hi)
         floor = wy <= self.lo  # returns at/below the band are traversable ground -> free
+        mappable = wy < self.hi   # floor + obstacle band; ceiling (>= hi) never carves free space
 
         # Occupied: one vote per obstacle cell this frame (dedup so a single beam can't stack).
         occ_lin = np.unique(gz[obstacle].astype(np.int64) * n + gx[obstacle])
@@ -100,14 +105,16 @@ class OccupancyGrid:
         # Free: ray-trace from the agent cell toward every measured point and mark traversed
         # cells free (inverse sensor model). This carves open corridors and erodes the false
         # obstacles noisy monocular depth sprinkles around -- a stray pixel can no longer wall
-        # off the map. Beams are subsampled for speed; samples stop short of the endpoint.
+        # off the map. Endpoints are limited to non-ceiling returns so a reflected "sky" can't
+        # punch free space through a wall. Beams are subsampled for speed; samples stop short.
         agx, agz = self.world_to_cell(self.last_pose.x, self.last_pose.z)
-        k = gx.size
+        mgx, mgz = gx[mappable], gz[mappable]
+        k = mgx.size
         if k > self.max_rays:
             sel = np.random.choice(k, self.max_rays, replace=False)
-            ex, ez = gx[sel], gz[sel]
+            ex, ez = mgx[sel], mgz[sel]
         else:
-            ex, ez = gx, gz
+            ex, ez = mgx, mgz
         t = np.linspace(0.0, 0.92, self.ray_samples)[None, :]
         sx = np.round(agx + (ex[:, None] - agx) * t).astype(np.int64)
         sz = np.round(agz + (ez[:, None] - agz) * t).astype(np.int64)
@@ -117,6 +124,8 @@ class OccupancyGrid:
         free_lin = np.setdiff1d(np.unique(free_lin), occ_lin, assume_unique=True)
 
         flat = self.log.reshape(-1)
+        inview = np.union1d(occ_lin, free_lin)        # cells with evidence this frame
+        flat[inview] *= self.decay                    # T2: un-corroborated phantoms fade toward 0
         flat[occ_lin] += self.L_OCC
         flat[free_lin] += self.L_FREE
         np.clip(self.log, -self.CLAMP, self.CLAMP, out=self.log)
