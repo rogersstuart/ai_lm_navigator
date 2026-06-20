@@ -95,40 +95,47 @@ def run_episode(c, args):
         return f
 
     def navigate_to_object(step: int, success_dist: float = 1.5) -> bool:
-        """Standard ObjectNav reach (SemExp/PONI/Nav2 NavigateToPose): drive to a standoff at the
-        target's mapped location via the PLANNER (obstacle-avoiding, no image servo), then turn to
-        face it and confirm. Success = the target is visible AND within success_dist of the agent.
-        Replaces the reactive IBVS servo that wandered off-target."""
-        goal = memory.find(args.target)
-        if goal is None:
+        """Standard navigate-then-servo object reach (mobile-manipulation pattern). The global
+        PLANNER handles the long-range drive to the vicinity (no wandering); a BOUNDED visual servo
+        then homes in on the LIVE detection for the final approach -- robust to the noisy monocular
+        localization that makes a pure planner-to-standoff land in the wrong place. Success =
+        target visible AND within success_dist of its (refined) detected position."""
+        g = memory.find(args.target)
+        if g is None:
             return False
         p = sensor.read().pose
-        blocked, _ = planner._layers()
-        standoff = searcher._viewpoint(goal, (p.x, p.z), blocked)   # LOS standoff ~1.1 m off
-        dbg["status"] = f"s{step} NAVIGATE {args.target}"
-        dbg["goal"] = standoff
-        navigator.navigate_to_pose(standoff, max_actions=max(12, args.max_steps - step))
-        perceive(step)
-        # Face the mapped target and confirm it is actually in view & within reach.
-        for _ in range(12):
+        if math.hypot(g[0] - p.x, g[1] - p.z) > 3.0:       # FAR: NavigateToPose to a LOS standoff
+            blocked, _ = planner._layers()
+            standoff = searcher._viewpoint(g, (p.x, p.z), blocked)
+            dbg["status"] = f"s{step} NAVIGATE {args.target}"
+            dbg["goal"] = standoff
+            navigator.navigate_to_pose(standoff, max_actions=max(12, args.max_steps - step))
+            perceive(step)
+        # NEAR: bounded visual servo -- scan to acquire, then face + drive to the live detection.
+        dbg["status"] = f"s{step} APPROACH {args.target}"
+        for _ in range(18):
             tv = memory.target_view(args.target)
             g = memory.find(args.target)
             p = sensor.read().pose
             if g is None:
                 return False
-            if tv is not None and tv[2] and math.hypot(g[0] - p.x, g[1] - p.z) <= success_dist:
-                vlog("navigate: confirmed in view & within reach")
+            dbg["goal"] = g
+            dist = math.hypot(g[0] - p.x, g[1] - p.z)
+            if tv is not None and tv[2] and dist <= success_dist:
+                vlog("approach: visible & within reach -> reached")
                 return True
-            err = (math.degrees(math.atan2(g[0] - p.x, g[1] - p.z)) - p.yaw_deg + 180) % 360 - 180
-            if abs(err) > 15:                              # turn to face the target's location
-                recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
-            else:
-                recorder.step(c, "RotateRight", degrees=30)   # scan to bring a small object into frame
+            if tv is not None and tv[2]:                   # visible -> home in on it
+                err = (math.degrees(math.atan2(g[0] - p.x, g[1] - p.z)) - p.yaw_deg + 180) % 360 - 180
+                if abs(err) > 20:
+                    recorder.step(c, "RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45))
+                else:
+                    e = recorder.step(c, "MoveAhead")
+                    if not e.metadata["lastActionSuccess"] and dist <= success_dist + 0.6:
+                        return True                        # blocked (counter) but within reach
+            else:                                          # lost -> scan to re-acquire
+                recorder.step(c, "RotateRight", degrees=30)
             perceive(step)
-        tv = memory.target_view(args.target)
-        g = memory.find(args.target)
-        p = sensor.read().pose
-        return bool(tv and tv[2] and g and math.hypot(g[0] - p.x, g[1] - p.z) <= success_dist)
+        return False
 
     dbg = {"status": "scanning", "goal": None}    # shared overlay state for the debug video
     if args.debug:
