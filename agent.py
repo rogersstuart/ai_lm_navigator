@@ -118,7 +118,14 @@ def run_episode(c, args):
                 perceive(step)
                 continue
             misses = 0
-            close = area >= AREA_OK if area is not None else dist <= success_dist
+            # Closeness is METRIC distance, not image area: a large object (fridge) fills the frame
+            # from across the room, so an area threshold reads "close" immediately. dist is the
+            # detection's range (depth/floor-derived); triangulated position is used when trusted.
+            tp = memory.trusted_position(args.target)
+            if tp is not None:
+                ap = c.last_event.metadata["agent"]["position"]
+                dist = math.hypot(tp[0] - ap["x"], tp[1] - ap["z"])
+            close = dist <= success_dist
             if abs(cx - 0.5) <= CX_TOL and close:
                 vlog("approach: centered & close -> reached")
                 return True
