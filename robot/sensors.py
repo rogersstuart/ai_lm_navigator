@@ -49,6 +49,7 @@ class Frame:
     pose: Pose
     intr: Intrinsics
     conf: np.ndarray = None    # (H, W) bool TRUST mask (True = trustworthy depth); None = all
+    surface: np.ndarray = None  # (H, W) bool reflective-surface mask (mirror/window/glass); None = none
     meta: dict = field(default_factory=dict)   # raw THOR metadata (objects, etc.)
 
 

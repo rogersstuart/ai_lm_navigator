@@ -26,6 +26,7 @@ from robot.controller import Follower
 from robot.mapping import OccupancyGrid
 from robot.memory import ObjectMemory
 from robot.navigator import Navigator
+from robot.perception import surface_mask
 from robot.planner import Planner
 from robot.policy import LLMPolicy
 from robot.searcher import Searcher
@@ -81,8 +82,10 @@ def run_episode(c, args):
 
     def perceive(step: int):
         f = sensor.read()
-        grid.update(f)
-        dets = objects.detect(f, args.target)                 # target-aware recognition
+        dets, surfaces = objects.detect(f, args.target)       # VLM: objects + reflective surfaces
+        if surfaces:
+            f.surface = surface_mask(surfaces, f.depth.shape)  # rasterize BEFORE mapping
+        grid.update(f)                                         # map after surfaces known (wall them)
         memory.update(dets, step, f.pose)
         if args.verbose:
             tv = memory.target_view(args.target)

@@ -10,7 +10,10 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from robot.depth import confidence_mask
+from robot.mapping import OccupancyGrid
 from robot.memory import _triangulate
+from robot.perception import surface_mask
+from robot.sensors import Intrinsics, Pose
 
 
 def test_mask_rejects_specular_far_keeps_texture():
@@ -50,9 +53,27 @@ def test_triangulate_flags_outlier_with_residual():
     assert rms > 0.2                              # inconsistent ray -> large residual -> untrusted
 
 
+def test_surface_mask_rasterize():
+    m = surface_mask([{"kind": "mirror", "box": [0.0, 0.0, 0.5, 0.5]}], (20, 20))
+    assert m.dtype == bool and m[0, 0] and m[9, 9] and not m[19, 19]
+
+
+def test_surface_wall_inserts_cells():
+    g = OccupancyGrid(size_m=8.0, res_m=0.1)
+    g.origin = (0.0, 0.0)
+    intr = Intrinsics.from_fov(64, 64, 90.0)
+    pose = Pose(x=0.0, z=0.0, yaw_deg=0.0, cam_height=1.0, pitch_deg=0.0)
+    depth = np.full((64, 64), 2.0, np.float32)            # surrounding real geometry at 2 m
+    surf = surface_mask([{"box": [0.3, 0.3, 0.7, 0.7]}], (64, 64))
+    cells = g._surface_wall(surf, depth, None, intr, pose)
+    assert cells.size > 0                                  # a wall is localized for the mirror
+
+
 if __name__ == "__main__":
     test_mask_rejects_specular_far_keeps_texture()
     test_triangulate_converges()
     test_triangulate_rejects_parallel()
     test_triangulate_flags_outlier_with_residual()
+    test_surface_mask_rasterize()
+    test_surface_wall_inserts_cells()
     print("OK: all reflection-robustness tests pass")

@@ -39,14 +39,16 @@ def _bearing(pose, wx: float, wz: float) -> float:
 
 
 class ObjectSource:
-    def detect(self, frame, target: str | None = None) -> list:
+    def detect(self, frame, target: str | None = None):
+        """Returns (detections, surfaces): surfaces are reflective/transparent regions
+        [{"kind": str, "box": [x0,y0,x1,y1]}] to wall off the map (mirror/window/glass)."""
         raise NotImplementedError
 
 
 class ThorObjects(ObjectSource):
     """Ground-truth oracle: the visible objects from THOR metadata (sim stand-in for a detector)."""
 
-    def detect(self, frame, target: str | None = None) -> list:
+    def detect(self, frame, target: str | None = None):
         out, pose = [], frame.pose
         for o in frame.meta.get("objects", []):
             if not o.get("visible"):
@@ -57,7 +59,7 @@ class ThorObjects(ObjectSource):
             out.append(Detection(o["objectType"], (wx, wz),
                                  math.hypot(wx - pose.x, wz - pose.z), bearing, image_cx=cx,
                                  bearing_world=math.degrees(math.atan2(wx - pose.x, wz - pose.z))))
-        return out
+        return out, []                                       # oracle: GT depth, no reflections
 
 
 class VLMObjects(ObjectSource):
@@ -69,7 +71,7 @@ class VLMObjects(ObjectSource):
         self.model = model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
         self.client = client or OpenAI()
 
-    def detect(self, frame, target: str | None = None) -> list:
+    def detect(self, frame, target: str | None = None):
         # Target-aware: the THOR object type (e.g. "Mug") may not match the object's APPEARANCE
         # (FloorPlan10's mug looks like a plain cup/glass). Tell the VLM what we seek so it
         # localizes it under any look and labels it with the canonical target name we match on.
@@ -84,8 +86,11 @@ class VLMObjects(ObjectSource):
             "You are a robot's vision system. List the distinct, navigation-relevant objects you "
             "can see (appliances, furniture, and small objects like a mug)." + tline +
             " For EACH give a short label and a TIGHT bounding box as normalized [x0,y0,x1,y1] in "
-            "[0,1] (x: 0=left..1=right, y: 0=top..1=bottom). Reply STRICT JSON: "
-            '{"objects":[{"label":"Mug","box":[0.45,0.55,0.55,0.70]}, ...]}.')
+            "[0,1] (x: 0=left..1=right, y: 0=top..1=bottom). ALSO, SEPARATELY, report any "
+            "REFLECTIVE or TRANSPARENT surfaces -- mirrors, windows, glass doors, large glass "
+            "panels -- as 'surfaces' (depth sensing fails on these; err toward INCLUDING them). "
+            'Reply STRICT JSON: {"objects":[{"label":"Mug","box":[0.45,0.55,0.55,0.70]}, ...], '
+            '"surfaces":[{"kind":"mirror","box":[0.0,0.1,0.3,0.8]}, ...]}.')
         try:
             resp = self.client.chat.completions.create(
                 model=self.model,
@@ -95,9 +100,11 @@ class VLMObjects(ObjectSource):
                      "image_url": {"url": f"data:image/jpeg;base64,{_jpeg_b64(frame.rgb)}",
                                    "detail": "high"}}]}],
                 response_format={"type": "json_object"})
-            objs = json.loads(resp.choices[0].message.content or "{}").get("objects", [])
+            parsed = json.loads(resp.choices[0].message.content or "{}")
+            objs = parsed.get("objects", [])
+            surfaces = [s for s in parsed.get("surfaces", []) if isinstance(s, dict) and "box" in s]
         except Exception:
-            return []
+            return [], []
         h, w = frame.depth.shape
         out = []
         for o in objs:
@@ -134,7 +141,22 @@ class VLMObjects(ObjectSource):
                                  math.hypot(wx - frame.pose.x, wz - frame.pose.z),
                                  _bearing(frame.pose, wx, wz), image_cx=cx, image_area=area,
                                  bearing_world=bw_deg))
-        return out
+        return out, surfaces
+
+
+def surface_mask(surfaces, shape) -> np.ndarray:
+    """Rasterize reflective-surface boxes into a bool (H,W) mask (True = reflective/transparent)."""
+    h, w = shape
+    m = np.zeros((h, w), dtype=bool)
+    for s in surfaces or []:
+        try:
+            x0, y0, x1, y1 = (float(v) for v in s["box"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        u0, u1 = sorted((int(min(max(x0, 0), 1) * (w - 1)), int(min(max(x1, 0), 1) * (w - 1))))
+        v0, v1 = sorted((int(min(max(y0, 0), 1) * (h - 1)), int(min(max(y1, 0), 1) * (h - 1))))
+        m[v0:v1 + 1, u0:u1 + 1] = True
+    return m
 
 
 def _jpeg_b64(rgb) -> str:

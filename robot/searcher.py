@@ -30,6 +30,8 @@ class Searcher:
         self.explore_types: list = []
         self.seen_types: set = set()
         self.visited: list = []       # world (x,z) of goals already scanned (don't requeue)
+        self._last_path_len = 0.0     # anti-stuck: forward-progress watchdog
+        self._stall = 0
 
     def _refresh_ranking(self):
         """Re-query the LLM ranker only when new landmark types have appeared (cheap)."""
@@ -73,12 +75,17 @@ class Searcher:
         return best or landmark_xz
 
     def _scan(self, step) -> bool:
-        """Cheap in-place 360, perceiving each step; stop the instant the target comes into view."""
-        for _ in range(12):
+        """Look around like a person: face the left edge, then sweep RIGHT across the front 180 deg,
+        perceiving each step; only if the target isn't found does the sweep continue around the back
+        (net 360). Stops the instant the target comes into view -- no forced full spin."""
+        c = self.nav.follower.c
+        self.recorder.step(c, "RotateLeft", degrees=90)        # face the left edge of the sweep
+        self.perceive(step)
+        for _ in range(12):                                    # first 6 = front 180; +6 = back 180
             tv = self.memory.target_view(self.target)
             if tv is not None and tv[2]:
                 return True
-            self.recorder.step(self.nav.follower.c, "RotateRight", degrees=30)
+            self.recorder.step(c, "RotateRight", degrees=30)
             self.perceive(step)
         tv = self.memory.target_view(self.target)
         return tv is not None and tv[2]
@@ -129,4 +136,14 @@ class Searcher:
             obj["searched"] = True
 
         self._scan(step)                                       # scan the vantage (may reveal target)
+
+        # Anti-stuck: if we haven't physically moved over several ticks, stop (don't loop forever).
+        if self.recorder.path_len - self._last_path_len < 0.2:
+            self._stall += 1
+        else:
+            self._stall = 0
+        self._last_path_len = self.recorder.path_len
+        if self._stall >= 4:
+            self.vlog("search: no progress over 4 ticks -> exhausted")
+            return "exhausted"
         return "searching"

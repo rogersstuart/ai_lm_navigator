@@ -26,6 +26,9 @@ class OccupancyGrid:
         self.res = res_m
         self.n = int(round(size_m / res_m))
         self.max_range = max_range
+        # Monocular depth is only trustworthy up close; beyond near_field leave cells UNKNOWN
+        # rather than writing far phantom walls the planner then routes through.
+        self.near_field = min(2.5, max_range)
         self.lo, self.hi = obstacle_lo, obstacle_hi
         # L_OCC << threshold so it takes ~3 corroborating views to declare a wall -- denoises
         # imperfect (neural) depth and resists view-dependent reflection flicker. Free erodes a hair
@@ -66,9 +69,12 @@ class OccupancyGrid:
         self.last_pose = pose
 
         us, vs = np.meshgrid(np.arange(W), np.arange(H))
-        valid = (d > 0.1) & (d < self.max_range)
+        surface = getattr(frame, "surface", None)         # reflective-surface pixels (mirror/glass)
+        valid = (d > 0.1) & (d < self.near_field)          # trust only near-field depth
         if getattr(frame, "conf", None) is not None:      # reject reflective/untrusted pixels
             valid = valid & frame.conf.astype(bool)
+        if surface is not None:                            # never back-project THROUGH a mirror
+            valid = valid & ~surface.astype(bool)
         u = us[valid].astype(np.float32)
         v = vs[valid].astype(np.float32)
         dd = d[valid].astype(np.float32)
@@ -128,6 +134,13 @@ class OccupancyGrid:
         flat[inview] *= self.decay                    # T2: un-corroborated phantoms fade toward 0
         flat[occ_lin] += self.L_OCC
         flat[free_lin] += self.L_FREE
+
+        # Reflective surfaces -> a sticky WALL at the surface plane, so the planner can't route into
+        # the mirror's phantom room (its pixels were already excluded from carving above).
+        if surface is not None and surface.any():
+            surf_lin = self._surface_wall(surface, d, getattr(frame, "conf", None), intr, pose)
+            if surf_lin.size:
+                flat[surf_lin] += 2.0 * self.L_OCC
         np.clip(self.log, -self.CLAMP, self.CLAMP, out=self.log)
 
         # Coverage: a free cell counts as OBSERVED once seen from within recognition range (a small
@@ -137,6 +150,34 @@ class OccupancyGrid:
         fz, fx = free_lin // n, free_lin % n
         near = (fz - agz) ** 2 + (fx - agx) ** 2 < rc * rc
         self.observed.reshape(-1)[free_lin[near]] = True
+
+    def _surface_wall(self, surface, depth, conf, intr, pose):
+        """Linear cells for a reflective surface, placed at the distance of the surrounding REAL
+        geometry (the mirror frame / wall has valid depth even where the reflective interior does
+        not), spanning the surface's angular width. Used to wall off mirrors/windows/glass."""
+        from robot.geometry import pixel_to_world
+        H, W = surface.shape
+        ys, xs = np.where(surface)
+        if xs.size == 0:
+            return np.array([], dtype=np.int64)
+        u0, u1, v0, v1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+        pad = 10
+        band = depth[max(0, v0 - pad):v1 + pad + 1, max(0, u0 - pad):u1 + pad + 1]
+        bsurf = surface[max(0, v0 - pad):v1 + pad + 1, max(0, u0 - pad):u1 + pad + 1]
+        good = (band > 0.1) & (band < self.near_field) & np.isfinite(band) & ~bsurf.astype(bool)
+        if conf is not None:
+            good = good & conf[max(0, v0 - pad):v1 + pad + 1, max(0, u0 - pad):u1 + pad + 1].astype(bool)
+        if good.sum() < 10:
+            return np.array([], dtype=np.int64)
+        dist = float(np.median(band[good]))               # distance to surrounding real geometry
+        vmid = (v0 + v1) // 2
+        cells = []
+        for u in range(u0, u1 + 1, 3):                    # wall across the surface's angular span
+            wx, _, wz = pixel_to_world(float(u), float(vmid), dist, pose, intr)
+            gx, gz = self.world_to_cell(wx, wz)
+            if 0 <= gx < self.n and 0 <= gz < self.n:
+                cells.append(gz * self.n + gx)
+        return np.unique(np.array(cells, dtype=np.int64)) if cells else np.array([], dtype=np.int64)
 
     # --- queries / viz --------------------------------------------------------
     def prob(self) -> np.ndarray:
