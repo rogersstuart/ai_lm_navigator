@@ -91,11 +91,12 @@ def run_episode(c, args):
         if args.verbose:
             tv = memory.target_view(args.target)
             seen = ", ".join(sorted({d.label for d in dets})) or "-"
+            surf = ", ".join(s.get("kind", "?") for s in surfaces) or "-"
             t = (f"{args.target}: cx={tv[0]:.2f} "
                  f"area={('%.3f' % tv[1]) if tv[1] is not None else '-'} dist={tv[3]:.2f} "
                  f"vis={tv[2]} conf={memory.confidence(args.target)}") if tv \
                 else f"{args.target}: not in memory"
-            vlog(f"perceive: saw [{seen}] | {t}")
+            vlog(f"perceive: saw [{seen}] surfaces=[{surf}] | {t}")
         return f
 
     def navigate_to_object(step: int, success_dist: float = 1.5) -> bool:
@@ -166,12 +167,12 @@ def run_episode(c, args):
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
     trace = []
-    def trace_rec(step):                          # machine-readable per-step diagnostics (--trace)
-        if not args.trace:
+    def trace_rec(step):                          # per-step diagnostics: stdout (--verbose) + JSONL (--trace)
+        if not (args.trace or args.verbose):
             return
         tv = memory.target_view(args.target)
         p = grid.prob()
-        trace.append({
+        rec = {
             "step": step, "state": dbg.get("status"),
             "goal": [round(dbg["goal"][0], 2), round(dbg["goal"][1], 2)] if dbg.get("goal") else None,
             "coverage": round(grid.coverage(), 3), "frontiers": len(grid.frontier_clusters()),
@@ -189,7 +190,17 @@ def run_episode(c, args):
                          "xz": [round(e["world_xz"][0], 2), round(e["world_xz"][1], 2)],
                          "count": e["count"], "tri": e.get("triangulated", False),
                          "vis": e.get("visible", False)} for e in memory.objects],
-        })
+        }
+        if args.verbose:                          # rich per-step line on the console
+            t, mp = rec["target"], rec["map"]
+            print(f"  [diag] s{step:2d} {rec['state']} | cov {rec['coverage']:.0%} "
+                  f"occ/free/unk {mp['occ']}/{mp['free']}/{mp['unknown']} frontiers {rec['frontiers']} "
+                  f"surfaces {rec['surfaces']}")
+            print(f"  [diag]   {args.target}: mem={t['in_memory']} vis={t['visible']} cx={t['cx']} "
+                  f"area={t['area']} dist={t['dist']} conf={t['conf']} tri={t['triangulated']} "
+                  f"| objs={len(rec['objects'])}")
+        if args.trace:
+            trace.append(rec)
 
     # Behaviour-tree-style coordinator: APPROACH (IBVS) when the target is actually visible or has
     # been seen CONSISTENTLY (not one of the scattered single-shot phantom detections); else EXPLORE.
