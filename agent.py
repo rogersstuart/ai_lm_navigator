@@ -87,6 +87,7 @@ def run_episode(c, args):
             f.surface = surface_mask(surfaces, f.depth.shape)  # rasterize BEFORE mapping
         grid.update(f)                                         # map after surfaces known (wall them)
         memory.update(dets, step, f.pose)
+        dbg["frame"], dbg["dets"], dbg["surfaces"] = f, dets, surfaces   # for debug/trace
         if args.verbose:
             tv = memory.target_view(args.target)
             seen = ", ".join(sorted({d.label for d in dets})) or "-"
@@ -144,12 +145,14 @@ def run_episode(c, args):
             perceive(step)
         return False
 
-    dbg = {"status": "scanning", "goal": None}    # shared overlay state for the debug video
+    dbg = {"status": "scanning", "goal": None,    # shared overlay/trace state
+           "frame": None, "dets": None, "surfaces": None}
     if args.debug:
         from robot.debugview import compose
         recorder.debug_compose = lambda rgb: compose(
             rgb, grid, memory, args.target, status=dbg["status"], goal=dbg["goal"],
-            path=getattr(follower, "last_path", None))
+            path=getattr(follower, "last_path", None),
+            frame=dbg.get("frame"), dets=dbg.get("dets"), surfaces=dbg.get("surfaces"))
 
     f = perceive(0)
     recorder.capture(c)
@@ -162,9 +165,36 @@ def run_episode(c, args):
                         perceive, vlog, dbg=dbg)
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 
+    trace = []
+    def trace_rec(step):                          # machine-readable per-step diagnostics (--trace)
+        if not args.trace:
+            return
+        tv = memory.target_view(args.target)
+        p = grid.prob()
+        trace.append({
+            "step": step, "state": dbg.get("status"),
+            "goal": [round(dbg["goal"][0], 2), round(dbg["goal"][1], 2)] if dbg.get("goal") else None,
+            "coverage": round(grid.coverage(), 3), "frontiers": len(grid.frontier_clusters()),
+            "map": {"occ": int((p > grid.occ_thr).sum()), "free": int((p < grid.free_thr).sum()),
+                    "unknown": int(((p >= grid.free_thr) & (p <= grid.occ_thr)).sum())},
+            "target": {"in_memory": memory.find(args.target) is not None,
+                       "visible": bool(tv and tv[2]),
+                       "cx": round(tv[0], 3) if tv else None,
+                       "area": round(tv[1], 4) if (tv and tv[1] is not None) else None,
+                       "dist": round(tv[3], 2) if tv else None,
+                       "conf": memory.confidence(args.target),
+                       "triangulated": memory.trusted_position(args.target) is not None},
+            "surfaces": [s.get("kind") for s in (dbg.get("surfaces") or [])],
+            "objects": [{"label": e["label"],
+                         "xz": [round(e["world_xz"][0], 2), round(e["world_xz"][1], 2)],
+                         "count": e["count"], "tri": e.get("triangulated", False),
+                         "vis": e.get("visible", False)} for e in memory.objects],
+        })
+
     # Behaviour-tree-style coordinator: APPROACH (IBVS) when the target is actually visible or has
     # been seen CONSISTENTLY (not one of the scattered single-shot phantom detections); else EXPLORE.
     for step in range(args.max_steps):
+        trace_rec(step)
         tv = memory.target_view(args.target)
         visible = tv is not None and tv[2]
         if visible or memory.confidence(args.target) >= 2:
@@ -189,6 +219,12 @@ def run_episode(c, args):
         spl = 0.0
     result.update(path_len=round(path_len, 2),
                   shortest=round(shortest, 2) if shortest else None, spl=round(spl, 3))
+    if args.trace:
+        import json
+        trace.append({"result": result})
+        with open(args.trace, "w") as fh:
+            fh.write("\n".join(json.dumps(r) for r in trace) + "\n")
+        print(f"[trace] wrote {len(trace) - 1} steps + result -> {args.trace}")
     return result, recorder
 
 

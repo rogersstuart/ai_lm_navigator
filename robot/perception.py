@@ -32,6 +32,7 @@ class Detection:
     image_cx: float = 0.5       # normalized horizontal image position (0=left,1=right) -- for IBVS
     image_area: float | None = None  # normalized bbox area (closeness proxy); None for the oracle
     bearing_world: float | None = None  # ABSOLUTE world bearing of the ray (reliable; for triangulation)
+    box: list | None = None     # normalized [x0,y0,x1,y1] image bbox (for the debug overlay)
 
 
 def _bearing(pose, wx: float, wz: float) -> float:
@@ -140,7 +141,7 @@ class VLMObjects(ObjectSource):
             out.append(Detection(str(o.get("label", "?")), (wx, wz),
                                  math.hypot(wx - frame.pose.x, wz - frame.pose.z),
                                  _bearing(frame.pose, wx, wz), image_cx=cx, image_area=area,
-                                 bearing_world=bw_deg))
+                                 bearing_world=bw_deg, box=[x0, y0, x1, y1]))
         return out, surfaces
 
 

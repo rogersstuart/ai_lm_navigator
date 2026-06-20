@@ -172,4 +172,7 @@ def common_parser(description: str) -> argparse.ArgumentParser:
     ap.add_argument("--debug", action="store_true",
                     help="record a DIAGNOSTIC video (camera + map + path/goal/objects + status) "
                          "instead of the raw feed (use with --video)")
+    ap.add_argument("--trace", default=None,
+                    help="write a per-step machine-readable JSONL diagnostic trace here "
+                         "(pose/map/target/objects/surfaces) for offline analysis")
     return ap
