@@ -75,9 +75,11 @@ class VLMObjects(ObjectSource):
         # localizes it under any look and labels it with the canonical target name we match on.
         tline = ""
         if target:
-            tline = (f' Importantly, if a {target} is visible -- even if it looks like a similar '
-                     f'item (e.g. a cup or glass for a mug) -- INCLUDE it labelled exactly '
-                     f'"{target}".')
+            tline = (f' If the actual {target} is genuinely visible, label it exactly "{target}" '
+                     f'even if a more generic name would also fit (e.g. "cup" for a mug). But do '
+                     f'NOT apply the label "{target}" to a DIFFERENT kind of object just because it '
+                     f'is similar in shape or colour (e.g. a microwave or monitor is not a '
+                     f'television) -- only use "{target}" if you are confident it really is one.')
         prompt = (
             "You are a robot's vision system. List the distinct, navigation-relevant objects you "
             "can see (appliances, furniture, and small objects like a mug)." + tline +
