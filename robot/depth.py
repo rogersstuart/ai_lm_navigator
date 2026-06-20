@@ -45,7 +45,8 @@ class NeuralDepth(DepthSource):
 
     def __init__(self,
                  model_id: str = "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf",
-                 device=None, scale="ground", cam_height: float = 1.576) -> None:
+                 device=None, scale="ground", cam_height: float = 1.576,
+                 max_range: float = 5.0) -> None:
         # `scale` recovers the unknown monocular metric scale:
         #   "ground" (default) -> per-frame from the floor + known camera height, the way a real
         #                         single-camera robot does it (see robot/scale.py). No constant.
@@ -55,6 +56,7 @@ class NeuralDepth(DepthSource):
         self.device = device
         self.scale = scale
         self.cam_height = cam_height
+        self.max_range = max_range      # for the C4 implausibly-far reflection cue (match the grid)
         self._last_scale = 2.1          # fallback until the floor is first seen
         self._pipe = None
 
