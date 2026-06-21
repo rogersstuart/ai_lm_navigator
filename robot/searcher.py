@@ -33,6 +33,7 @@ class Searcher:
         self._last_path_len = 0.0     # anti-stuck: forward-progress watchdog
         self._stall = 0
         self._unk_hist: list = []     # unknown-cell history: give up when exploration plateaus
+        self._blocked: list = []      # frontier goals navigation couldn't reach (avoid re-chasing)
 
     def _refresh_ranking(self):
         """Re-query the LLM ranker only when new landmark types have appeared (cheap)."""
@@ -55,7 +56,9 @@ class Searcher:
         return 0.3                                   # known but semantically irrelevant
 
     def _visited(self, xz, tol=0.7) -> bool:
-        return any(math.hypot(xz[0] - v[0], xz[1] - v[1]) < tol for v in self.visited)
+        if any(math.hypot(xz[0] - v[0], xz[1] - v[1]) < tol for v in self.visited):
+            return True
+        return any(math.hypot(xz[0] - b[0], xz[1] - b[1]) < 1.5 for b in self._blocked)  # unreachable nook
 
     def _viewpoint(self, landmark_xz, cur, blocked):
         """Nearest reachable standoff ~1.1 m from the landmark with clear line-of-sight to it
@@ -130,7 +133,12 @@ class Searcher:
             self.dbg["status"] = f"s{step} EXPLORE {kind}"
 
         if math.dist(cur, goto_xz) > self.nav.follower.arrive_m:
-            self.nav.navigate_to_pose(goto_xz, max_actions=40)
+            res = self.nav.navigate_to_pose(goto_xz, max_actions=20)   # bail fast if blocked
+            if self.dbg is not None:
+                self.dbg["nav"] = res.get("status")
+            if res.get("status") != "arrived":           # couldn't reach (e.g. behind a counter)
+                self._blocked.append(goto_xz)            # -> don't re-chase this nook
+                self.vlog(f"search: {res.get('status')} reaching {kind} -> blacklist")
         self.perceive(step)
         self.visited.append(goto_xz)
         if obj is not None:

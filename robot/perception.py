@@ -103,7 +103,8 @@ class VLMObjects(ObjectSource):
                 response_format={"type": "json_object"})
             parsed = json.loads(resp.choices[0].message.content or "{}")
             objs = parsed.get("objects", [])
-            surfaces = [s for s in parsed.get("surfaces", []) if isinstance(s, dict) and "box" in s]
+            surfaces = [s for s in parsed.get("surfaces", [])
+                        if isinstance(s, dict) and "box" in s and _is_reflective(s.get("kind", ""))]
         except Exception:
             return [], []
         h, w = frame.depth.shape
@@ -143,6 +144,16 @@ class VLMObjects(ObjectSource):
                                  _bearing(frame.pose, wx, wz), image_cx=cx, image_area=area,
                                  bearing_world=bw_deg, box=[x0, y0, x1, y1]))
         return out, surfaces
+
+
+def _is_reflective(kind) -> bool:
+    """Only wall GENUINELY reflective/transparent surfaces. A glossy countertop/table/floor is
+    already an obstacle (or floor) -- walling it at the surrounding-depth distance mis-places a
+    wall and traps the robot, so exclude those even if the VLM calls them reflective."""
+    k = str(kind).lower()
+    if any(x in k for x in ("counter", "table", "floor", "cabinet", "wall", "stove", "sink")):
+        return False
+    return any(x in k for x in ("mirror", "window", "glass", "reflect", "metal"))
 
 
 def surface_mask(surfaces, shape) -> np.ndarray:

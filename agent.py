@@ -147,7 +147,7 @@ def run_episode(c, args):
         return False
 
     dbg = {"status": "scanning", "goal": None,    # shared overlay/trace state
-           "frame": None, "dets": None, "surfaces": None}
+           "frame": None, "dets": None, "surfaces": None, "nav": None}
     if args.debug:
         from robot.debugview import compose
         recorder.debug_compose = lambda rgb: compose(
@@ -173,7 +173,7 @@ def run_episode(c, args):
         tv = memory.target_view(args.target)
         p = grid.prob()
         rec = {
-            "step": step, "state": dbg.get("status"),
+            "step": step, "state": dbg.get("status"), "nav": dbg.get("nav"),
             "goal": [round(dbg["goal"][0], 2), round(dbg["goal"][1], 2)] if dbg.get("goal") else None,
             "coverage": round(grid.coverage(), 3), "frontiers": len(grid.frontier_clusters()),
             "map": {"occ": int((p > grid.occ_thr).sum()), "free": int((p < grid.free_thr).sum()),
@@ -193,7 +193,7 @@ def run_episode(c, args):
         }
         if args.verbose:                          # rich per-step line on the console
             t, mp = rec["target"], rec["map"]
-            print(f"  [diag] s{step:2d} {rec['state']} | cov {rec['coverage']:.0%} "
+            print(f"  [diag] s{step:2d} {rec['state']} nav={rec['nav']} | cov {rec['coverage']:.0%} "
                   f"occ/free/unk {mp['occ']}/{mp['free']}/{mp['unknown']} frontiers {rec['frontiers']} "
                   f"surfaces {rec['surfaces']}")
             print(f"  [diag]   {args.target}: mem={t['in_memory']} vis={t['visible']} cx={t['cx']} "
