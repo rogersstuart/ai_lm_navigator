@@ -32,6 +32,7 @@ class Searcher:
         self.visited: list = []       # world (x,z) of goals already scanned (don't requeue)
         self._last_path_len = 0.0     # anti-stuck: forward-progress watchdog
         self._stall = 0
+        self._unk_hist: list = []     # unknown-cell history: give up when exploration plateaus
 
     def _refresh_ranking(self):
         """Re-query the LLM ranker only when new landmark types have appeared (cheap)."""
@@ -108,7 +109,7 @@ class Searcher:
                 continue
             travel = math.hypot(e["world_xz"][0] - cur[0], e["world_xz"][1] - cur[1]) + 0.5
             cands.append((w / travel, "landmark", self._viewpoint(e["world_xz"], cur, blocked), e))
-        for cxz, size in self.grid.frontier_clusters():        # frontier coverage
+        for cxz, size in self.grid.frontier_clusters(min_size=10):   # ignore tiny noise frontiers
             if not self._visited(cxz):
                 travel = math.hypot(cxz[0] - cur[0], cxz[1] - cur[1]) + 0.5
                 cands.append((size / travel, "frontier", cxz, None))
@@ -136,6 +137,17 @@ class Searcher:
             obj["searched"] = True
 
         self._scan(step)                                       # scan the vantage (may reveal target)
+
+        # Exploration termination: if we've stopped revealing new space over several ticks, the
+        # reachable area is mapped -> give up gracefully (an absent target ends 'exhausted').
+        p = self.grid.prob()
+        unk = int(((p >= self.grid.free_thr) & (p <= self.grid.occ_thr)).sum())
+        self._unk_hist.append(unk)
+        if len(self._unk_hist) > 6:
+            self._unk_hist.pop(0)
+            if self._unk_hist[0] - unk < 200:                  # < 200 cells revealed over 6 ticks
+                self.vlog("search: exploration plateaued -> exhausted")
+                return "exhausted"
 
         # Anti-stuck: if we haven't physically moved over several ticks, stop (don't loop forever).
         if self.recorder.path_len - self._last_path_len < 0.2:

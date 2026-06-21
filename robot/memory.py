@@ -56,19 +56,30 @@ class ObjectMemory:
         self.objects: list[dict] = []
         self.merge_radius = merge_radius        # detections within this of a known object merge
         self.alpha = alpha                      # EMA weight for smoothing a tracked position
+        self.bearing_gate = 10.0                # deg: same-label + same-direction -> same object
+        self.singleton_ttl = 3                  # prune a count-1 track unseen for > this many steps
+        self.max_objects = 150                  # hard cap (drop lowest-value tracks beyond this)
 
     def update(self, detections, step: int, pose=None) -> None:
         for e in self.objects:
             e["visible"] = False                # cleared; re-set for those seen this step
         for d in detections:
+            # Associate by LABEL + (world proximity OR bearing direction). Monocular depth scatters
+            # world_xz wildly, so distance-only matching fragments one chair into hundreds of
+            # tracks; same label in the same DIRECTION is the depth-robust "same object" test.
             best, best_d = None, 1e9
             for e in self.objects:
+                if not _compatible(e["label"], d.label):
+                    continue
                 dd = math.hypot(e["world_xz"][0] - d.world_xz[0], e["world_xz"][1] - d.world_xz[1])
+                if dd >= self.merge_radius and pose is not None and d.bearing_world is not None:
+                    exp = math.degrees(math.atan2(e["world_xz"][0] - pose.x,
+                                                  e["world_xz"][1] - pose.z))
+                    if abs((exp - d.bearing_world + 180) % 360 - 180) <= self.bearing_gate:
+                        dd = min(dd, 0.2)        # same label + same bearing -> treat as a match
                 if dd < best_d:
                     best, best_d = e, dd
-            # merge only if close AND label-compatible -- a tight-radius merge that ignored the
-            # label absorbed mug detections into nearby clutter (a microwave/pan), losing the mug.
-            if best is not None and best_d < self.merge_radius and _compatible(best["label"], d.label):
+            if best is not None and best_d < self.merge_radius:
                 obj = best
                 a = self.alpha
                 bx, bz = obj["world_xz"]
@@ -100,6 +111,15 @@ class ObjectMemory:
                     obj["world_xz"] = tri[0]
                     obj["triangulated"] = True
                     obj["pos_residual"] = tri[1]
+
+        # Prune transient phantoms (seen once, not re-confirmed within singleton_ttl) and cap the
+        # tracker size -- without this, noisy depth grows it to thousands of one-shot ghosts.
+        self.objects = [e for e in self.objects
+                        if e["count"] >= 2 or (step - e["last_seen"]) <= self.singleton_ttl]
+        if len(self.objects) > self.max_objects:           # keep the most-corroborated/recent
+            self.objects.sort(key=lambda e: (e.get("triangulated", False), e["count"], e["last_seen"]),
+                              reverse=True)
+            self.objects = self.objects[:self.max_objects]
 
     def _match(self, target_type: str):
         t = target_type.lower()

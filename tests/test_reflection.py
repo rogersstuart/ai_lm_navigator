@@ -11,8 +11,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from robot.depth import confidence_mask
 from robot.mapping import OccupancyGrid
-from robot.memory import _triangulate
-from robot.perception import surface_mask
+from robot.memory import ObjectMemory, _triangulate
+from robot.perception import Detection, surface_mask
 from robot.sensors import Intrinsics, Pose
 
 
@@ -69,6 +69,23 @@ def test_surface_wall_inserts_cells():
     assert cells.size > 0                                  # a wall is localized for the mirror
 
 
+def test_memory_bearing_merge_no_fragment():
+    m = ObjectMemory()
+    pose = Pose(x=0.0, z=0.0, yaw_deg=0.0, cam_height=1.0, pitch_deg=0.0)
+    for d in (2.0, 5.0, 3.5):                              # same chair, scattered DEPTH, same bearing
+        m.update([Detection("Chair", (0.0, d), d, 0.0, bearing_world=0.0)], 0, pose)
+    assert sum(1 for e in m.objects if e["label"].lower() == "chair") == 1   # one track, not three
+
+
+def test_memory_prunes_stale_singleton():
+    m = ObjectMemory()
+    pose = Pose(x=0.0, z=0.0, yaw_deg=0.0, cam_height=1.0, pitch_deg=0.0)
+    m.update([Detection("Bottle", (1.0, 1.0), 1.4, 0.0, bearing_world=20.0)], 0, pose)
+    assert any(e["label"] == "Bottle" for e in m.objects)
+    m.update([], 10, pose)                                 # unseen for 10 > ttl(3) -> pruned
+    assert not any(e["label"] == "Bottle" for e in m.objects)
+
+
 if __name__ == "__main__":
     test_mask_rejects_specular_far_keeps_texture()
     test_triangulate_converges()
@@ -76,4 +93,6 @@ if __name__ == "__main__":
     test_triangulate_flags_outlier_with_residual()
     test_surface_mask_rasterize()
     test_surface_wall_inserts_cells()
+    test_memory_bearing_merge_no_fragment()
+    test_memory_prunes_stale_singleton()
     print("OK: all reflection-robustness tests pass")
