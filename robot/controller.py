@@ -4,7 +4,7 @@ path, updating the map every step and replanning periodically.
 This is the "a lower-level system drives there" layer behind the LLM's high-level `goto`. It uses
 an ALIGNING/DRIVING state machine with HYSTERESIS so it commits to driving once roughly aimed and
 won't flip between turning and moving (which is what caused the left-right weaving). It chases a
-look-ahead "carrot" on a string-pulled path and turns by the EXACT bearing error (no fixed-step
+look-ahead waypoint on a string-pulled path and turns by the EXACT bearing error (no fixed-step
 overshoot). In sim the primitives are AI2-THOR MoveAhead/Rotate; on the Pi the same carrot+error
 maps to a pure-pursuit (v, w) command on a diff-drive base.
 """
@@ -40,13 +40,15 @@ class Follower:
         """Rotate to face a heading error EXACTLY (one turn, clamped) -- no fixed-step overshoot."""
         return self._step("RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45.0))
 
-    def goto(self, goal_world, max_actions: int = 80, log: bool = True) -> dict:
-        stuck, path, since_replan, state = 0, None, 99, "ALIGN"
+    def goto(self, goal_world, max_actions: int = 80, log: bool = True,
+             arrive_m: float | None = None) -> dict:
+        arrive_m = self.arrive_m if arrive_m is None else arrive_m
+        stuck, path, since_replan, state, wi = 0, None, 99, "ALIGN", 1
         for i in range(max_actions):
             f = self.sensor.read()
             cur = (f.pose.x, f.pose.z)
             dist = math.dist(cur, goal_world)
-            if dist <= self.arrive_m:
+            if dist <= arrive_m:
                 if log:
                     print(f"  goto: arrived ({dist:.2f} m) in {i} actions")
                 return {"status": "arrived", "actions": i, "dist": dist}
@@ -56,13 +58,23 @@ class Follower:
                 path = self.planner.plan(cur, goal_world)
                 self.last_path = path
                 since_replan = 0
+                wi = 1
             if not path or len(path) < 2:
                 if log:
                     print(f"  goto: no path (dist {dist:.2f} m) after {i} actions")
                 return {"status": "no_path", "actions": i, "dist": dist}
             since_replan += 1
 
-            wp = next((p for p in path[1:] if math.dist(cur, p) > self.look_ahead), path[-1])
+            # Move on to the next waypoint once near this one, but only if the way to it is CLEAR:
+            # skipping a close corner waypoint blindly steers straight through the corner.
+            if wi < len(path) - 1 and math.dist(cur, path[wi]) <= self.look_ahead:
+                blocked, _ = self.planner._layers()
+                while wi < len(path) - 1 and (
+                        math.dist(cur, path[wi]) <= self.move_step / 2
+                        or (math.dist(cur, path[wi]) <= self.look_ahead
+                            and self.planner._los(cur, path[wi + 1], blocked))):
+                    wi += 1
+            wp = path[wi]
             dx, dz = wp[0] - cur[0], wp[1] - cur[1]
             err = (math.degrees(math.atan2(dx, dz)) - f.pose.yaw_deg + 180.0) % 360.0 - 180.0
 
@@ -77,9 +89,9 @@ class Follower:
             e = self._step("MoveAhead")
             if not e.metadata["lastActionSuccess"]:
                 stuck += 1
-                path = None                           # the map just learned a wall -> replan
+                self.grid.mark_bump(f.pose)           # remember the contact, or we'd replan into it
+                path = None
                 state = "ALIGN"
-                self._step("RotateRight", degrees=45.0)
                 if stuck >= 6:
                     if log:
                         print(f"  goto: stuck after {i} actions (dist {dist:.2f} m)")

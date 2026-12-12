@@ -151,6 +151,14 @@ class OccupancyGrid:
         near = (fz - agz) ** 2 + (fx - agx) ** 2 < rc * rc
         self.observed.reshape(-1)[free_lin[near]] = True
 
+    def mark_bump(self, pose, reach_m: float = 0.3) -> None:
+        """Record a contact just ahead of the robot as an obstacle (a bump sensor: catches glass,
+        table edges and other things depth misses). Later views can still clear it."""
+        th = math.radians(pose.yaw_deg)
+        gx, gz = self.world_to_cell(pose.x + reach_m * math.sin(th), pose.z + reach_m * math.cos(th))
+        if 0 <= gx < self.n and 0 <= gz < self.n:
+            self.log[gz, gx] = max(self.log[gz, gx], 3.0)
+
     def _surface_wall(self, surface, depth, conf, intr, pose):
         """Linear cells for a reflective surface, placed at the distance of the surrounding REAL
         geometry (the mirror frame / wall has valid depth even where the reflective interior does
@@ -223,8 +231,12 @@ class OccupancyGrid:
         return fr
 
     def frontier_clusters(self, min_size: int = 4):
-        """Connected components of the frontier (free cells bordering unknown). Returns a list of
-        (centroid_world_xz, size) sorted largest-first -- size is an information-gain proxy."""
+        """Places to explore: the frontier (free cells bordering unknown) split into ~1 m pieces.
+        Returns (world_xz, size) sorted largest-first -- size is an information-gain proxy.
+
+        Each goal is an actual frontier cell. A whole component's centroid is NOT usable: after a
+        360 scan the frontier is one ring around the robot, whose centroid is the robot itself, so
+        'explore' drove nowhere."""
         if self.origin is None:
             return []
         fr = self._frontier_mask()
@@ -244,10 +256,20 @@ class OccupancyGrid:
                         if nb in cells and nb not in seen:
                             seen.add(nb)
                             stack.append(nb)
-            if len(comp) >= min_size:
-                gz = sum(r for r, _ in comp) / len(comp)
-                gx = sum(c for _, c in comp) / len(comp)
-                clusters.append((self.cell_to_world(int(round(gx)), int(round(gz))), len(comp)))
+            if len(comp) < min_size:
+                continue
+            tile = max(1, int(round(1.0 / self.res)))
+            r0, c0 = min(r for r, _ in comp), min(c for _, c in comp)
+            pieces: dict = {}
+            for r, c in comp:
+                pieces.setdefault(((r - r0) // tile, (c - c0) // tile), []).append((r, c))
+            for piece in pieces.values():
+                if len(piece) < min_size and len(pieces) > 1:
+                    continue                          # sliver at a tile edge
+                mr = sum(r for r, _ in piece) / len(piece)
+                mc = sum(c for _, c in piece) / len(piece)
+                gz, gx = min(piece, key=lambda rc: (rc[0] - mr) ** 2 + (rc[1] - mc) ** 2)
+                clusters.append((self.cell_to_world(gx, gz), len(piece)))
         clusters.sort(key=lambda x: -x[1])
         return clusters
 

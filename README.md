@@ -12,9 +12,9 @@ policy** — moved to a simulator built for embodied AI, where LLM navigation ac
   for LLM-agent navigation research. No API keys, no scene-license friction.
 - **Free Colab GPU**: AI2-THOR renders headlessly via `CloudRendering` (Vulkan) on Colab's
   free tier — the cheapest way to get real rendering without owning a GPU.
-- **Semantic-text observations**: the LLM reads a plain-language description built from
-  AI2-THOR's object metadata (not per-step images), so episodes cost pennies and the model
-  reasons over *meaning*, which is where it shines. (Vision can be added later as an ablation.)
+- **GPT sees what the robot sees**: each decision sends the camera frames plus a top-down map
+  built from depth, and GPT picks the next action (`robot/brain.py`). Planning, driving and
+  localization stay classical. (`navigator.py` is the original text-only v0.)
 
 ## Ported IP from v1
 
@@ -27,9 +27,9 @@ policy** — moved to a simulator built for embodied AI, where LLM navigation ac
 
 1. Open `run_colab.ipynb` in Google Colab. **Runtime → Change runtime type → GPU.**
 2. Run the install cell.
-3. Upload `navigator.py` (or `git clone` this repo).
+3. `git clone` this repo (the notebook has a cell for it).
 4. Set `OPENAI_API_KEY`.
-5. Run: `!python navigator.py --scene FloorPlan10 --target Mug`
+5. Run: `!python agent.py --scene FloorPlan10 --target Mug --debug --video run.mp4`
 
 Kitchen scenes `FloorPlan1`–`FloorPlan30` contain `Mug`, `Apple`, `Bread`, etc. The agent
 explores until the target is in view and within ~1.5 m (ObjectNav-style success).
@@ -44,5 +44,4 @@ the first run's logs. Paste errors back and we iterate.
 
 - Swap iTHOR scenes for **ProcTHOR-10k** (10k procedural houses) for generalization.
 - Add success/SPL metrics over many episodes.
-- Optional **vision** ablation (send the RGB frame) to compare against semantic-text.
 - Natural-language **instruction following** (VLN-style) to push where the LLM shines.

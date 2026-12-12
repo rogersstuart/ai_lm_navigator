@@ -125,13 +125,20 @@ def add_localize_arg(ap) -> None:
 
 def add_objects_arg(ap) -> None:
     ap.add_argument("--objects", choices=["thor", "vlm"], default="thor",
-                    help="object perception: thor=ground-truth oracle, vlm=OpenAI vision (real)")
+                    help="object perception for --brain ranker only (the vision brain does its own): "
+                         "thor=ground-truth oracle, vlm=OpenAI vision (real)")
 
 
-def make_object_source(name: str):
+def add_brain_arg(ap) -> None:
+    ap.add_argument("--brain", choices=["vision", "ranker"], default="vision",
+                    help="vision=GPT sees the camera frames + top-down map and picks every action; "
+                         "ranker=older text-only landmark ranking + scripted search")
+
+
+def make_object_source(name: str, model: str | None = None):
     """'thor' -> ground-truth oracle (sim stand-in); 'vlm' -> OpenAI vision recognition."""
     from robot.perception import ThorObjects, VLMObjects
-    return VLMObjects() if name == "vlm" else ThorObjects()
+    return VLMObjects(model=model) if name == "vlm" else ThorObjects()
 
 
 def make_localizer(controller, enabled: bool, noise: float = 0.03, vo: bool = False):
@@ -149,7 +156,9 @@ def make_localizer(controller, enabled: bool, noise: float = 0.03, vo: bool = Fa
     if vo:
         from robot.vo import VisualOdometry
         visodom = VisualOdometry()
-    return Localizer(odom, EKF(x, z, yaw), vo=visodom)
+    loc = Localizer(odom, EKF(x, z, yaw), vo=visodom)
+    loc.observe(x, z, yaw)       # start odometry HERE, or any motion before the first read is lost
+    return loc
 
 
 def common_parser(description: str) -> argparse.ArgumentParser:

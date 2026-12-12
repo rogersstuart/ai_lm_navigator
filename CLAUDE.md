@@ -43,7 +43,7 @@ do the install + ICD + assert the real GPU); always run those first on a new run
 **Immediate task — run it (in `run_colab.ipynb` on a paid A100 runtime):**
 ```bash
 # After notebook cells 1-2 confirm "NVIDIA A100" under Vulkan, and key is set:
-python navigator.py --scene FloorPlan10 --target Mug --max-steps 60
+python agent.py --scene FloorPlan10 --target Mug --max-steps 30 --debug --video run.mp4 --trace run.jsonl
 ```
 Watch the per-step `step | target | action | reasoning` log to see the LLM reason toward the
 target. Report results to the user.
@@ -54,6 +54,16 @@ fallback discussed was **ALFWorld** (CPU, no rendering) — only relevant if a p
 available.
 
 ## The code
+
+**Current agent: `agent.py` with `--brain vision` (default), in `robot/brain.py`.** Every decision
+sends GPT the camera frame(s) AND a top-down map built from depth (`robot/topdown.py`), and GPT picks
+the action (go_to an image point, explore a numbered edge, turn, ...). The stack below drives.
+The user decided this explicitly: **the deciding model must see frames** (the older text-only
+deciders worked poorly). `--brain ranker` is the older detector + text ranker, kept for comparison.
+`success` is confirmed by the simulator; `claimed` is only the robot's belief. Tests:
+`python tests/test_brain.py` runs the whole loop in a fake room, no GPU or API key.
+
+`navigator.py` below is the original v0: text-only, never sends an image. Reference only.
 
 - **`navigator.py`** — the whole agent + runner (~200 lines, no local deps beyond `ai2thor`,
   `openai`). Key pieces:
@@ -83,9 +93,9 @@ available.
 ## Key decisions & constraints (already settled — don't relitigate)
 
 - **Simulator: AI2-THOR / ProcTHOR** (free, interactive, the de-facto LLM-agent nav platform).
-- **Observations: semantic text, not pixels** (cost + where LLM shines). Vision is a *later*
-  ablation, not the default.
-- **Cost-sensitive ("cheap"):** prefer free/low-cost; text-only LLM calls keep episodes to pennies.
+- **Observations: camera frames + top-down depth map to the deciding model** (user decision,
+  Dec 2026; replaces the original "semantic text, not pixels").
+- **Cost-sensitive ("cheap"):** prefer free/low-cost; one multi-image LLM call per decision, not per motor step.
 - **LLM:** OpenAI, default `gpt-5.4-mini`, via `OPENAI_API_KEY`.
 
 ## Roadmap (after v0 runs)

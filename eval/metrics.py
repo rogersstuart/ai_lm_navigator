@@ -2,15 +2,16 @@
 
 Runs the full agent (agent.run_episode) across scenes x targets on a SINGLE reused controller and
 reports overall SR/SPL plus a per-target breakdown -- turning "it reached the mug once" into a
-real, reportable result. Use --objects thor for a cheap oracle baseline, or --objects vlm
---depth neural for the honest RGB-only perception; add --localize (--vo) to include odometry.
+real, reportable result. --depth neural uses honest monocular depth; add --localize (--vo) to
+include odometry drift. --brain ranker runs the older pipeline for comparison.
 
     python eval/metrics.py --scenes FloorPlan10,FloorPlan1 --targets Mug,Apple,Bread \
-        --objects vlm --depth neural --localize --max-steps 40
+        --depth neural --localize --max-steps 40
 
-SR = fraction of episodes that reached the target. SPL = success weighted by path efficiency
-(shortest_path / max(shortest_path, path_travelled)). Setup: run_colab.ipynb cells 1-2; key set.
-WARNING: with --objects vlm this makes many OpenAI vision calls per episode -- start small.
+SR = fraction of episodes where the SIMULATOR confirms the target is visible within 1.5 m (the
+robot merely claiming it is counted separately as a false claim). SPL = success weighted by path
+efficiency (shortest_path / max(shortest_path, path_travelled)). Setup: run_colab.ipynb cells 1-2;
+key set. WARNING: every decision is an OpenAI vision call -- start small.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from robot.runner import (add_depth_arg, add_localize_arg, add_objects_arg, build_controller,
+from robot.runner import (add_brain_arg, add_depth_arg, add_localize_arg, add_objects_arg, build_controller,
                           common_parser)
 from agent import run_episode
 
@@ -31,6 +32,7 @@ def main() -> None:
     ap.add_argument("--model", default=None, help="override OPENAI_MODEL")
     ap.add_argument("--scenes", default="FloorPlan10", help="comma-separated iTHOR scenes")
     ap.add_argument("--targets", default="Mug,Apple,Bread", help="comma-separated objectTypes")
+    add_brain_arg(ap)
     add_depth_arg(ap)
     add_objects_arg(ap)
     add_localize_arg(ap)
@@ -59,6 +61,7 @@ def main() -> None:
             rows.append(res)
             by_target[target].append(res)
             print(f"{scene:14s} {target:12s} | success={int(res['success'])} "
+                  f"claimed={int(res['claimed'])} ({res['reason']}) "
                   f"steps={res['steps']:2d} spl={res['spl']:.2f} "
                   f"path={res['path_len']:.1f}m short={res['shortest']}")
     c.stop()
@@ -75,7 +78,9 @@ def main() -> None:
         if n:
             print(f"{t:12s} n={n:2d}  SR={sr:.2f}  SPL={spl:.2f}")
     n, sr, spl = agg(rows)
-    print(f"\n=== OVERALL  n={n}  SR={sr:.2f}  SPL={spl:.2f} ===")
+    false_claims = sum(r["claimed"] and not r["success"] for r in rows)
+    print(f"\n=== OVERALL ({args.brain})  n={n}  SR={sr:.2f}  SPL={spl:.2f}  "
+          f"false claims={false_claims} ===")
 
 
 if __name__ == "__main__":

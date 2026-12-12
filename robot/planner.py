@@ -13,6 +13,8 @@ from __future__ import annotations
 import heapq
 import math
 
+import numpy as np
+
 _NEI = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
         (-1, -1, 1.41421), (-1, 1, 1.41421), (1, -1, 1.41421), (1, 1, 1.41421)]
 
@@ -40,6 +42,17 @@ class Planner:
             infl = nxt
         unknown = (p >= self.free_thresh) & (p <= self.occ_thresh)
         return infl, unknown
+
+    def _free_footprint(self, blocked, r, c) -> None:
+        """Unblock (in place) where the robot itself stands. Pose drift or stopping beside a wall
+        can leave it inside an obstacle's safety margin; with every neighbour blocked it could
+        never leave. Real obstacle cells stay blocked, except right under the robot."""
+        rad, n = self.rad_cells, self.grid.n
+        r0, r1, c0, c1 = max(0, r - rad), min(n, r + rad + 1), max(0, c - rad), min(n, c + rad + 1)
+        rr, cc = np.mgrid[r0:r1, c0:c1]
+        d2 = (rr - r) ** 2 + (cc - c) ** 2
+        occ = self.grid.prob()[r0:r1, c0:c1] > self.occ_thresh
+        blocked[r0:r1, c0:c1] &= ~((d2 <= 4) | ((d2 <= rad * rad) & ~occ))
 
     def _los(self, a_world, b_world, blocked) -> bool:
         """True if the straight segment a->b stays clear of blocked cells (line-of-sight)."""
@@ -82,6 +95,7 @@ class Planner:
         if not (0 <= sgx < n and 0 <= sgz < n):
             return None
         start, goal = (sgz, sgx), (ggz, ggx)
+        self._free_footprint(blocked, sgz, sgx)
 
         openq = [(0.0, start)]
         came = {start: None}

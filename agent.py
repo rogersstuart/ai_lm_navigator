@@ -1,16 +1,17 @@
 """Stage 4: the full object-goal navigation agent.
 
-The honest stack end-to-end: camera -> depth (neural) -> occupancy map; camera -> object
-perception (vision-LLM) -> object memory; EKF odometry for pose; and the LLM POLICY reasoning
-over memory + map to issue high-level goto/explore, which the planner + follower actually drive.
-This is the payoff: the LLM reasons its way to a target ("a mug lives by the coffee machine ->
-goto there"), instead of v0's spin-in-place flailing.
+Default (--brain vision): GPT is shown the camera frames plus a top-down map built from depth, and
+picks every action (robot/brain.py). The stack under it stays honest: depth (neural) -> occupancy
+map, A* + pure pursuit to drive, EKF odometry for pose.
 
-    # fully honest config (RGB-only perception + odometry):
-    python agent.py --scene FloorPlan10 --target Mug --depth neural --objects vlm \
-        --localize --smooth --fps 24 --video run.mp4
-    # fast oracle config to test the reasoning loop:
+    # honest sensing (monocular depth + drifting odometry):
+    python agent.py --scene FloorPlan10 --target Mug --depth neural --localize \
+        --debug --video run.mp4 --trace run.jsonl
+    # perfect depth and pose, to judge GPT's decisions on their own:
     python agent.py --scene FloorPlan10 --target Mug
+
+--brain ranker is the older pipeline (per-frame detector + text-only landmark ranking + scripted
+search), kept for comparison; --objects applies only to it.
 
 Setup: run_colab.ipynb cells 1-2; OPENAI_API_KEY set.
 """
@@ -22,6 +23,7 @@ import os
 
 import numpy as np
 
+from robot.brain import VisionAgent, VisionBrain
 from robot.controller import Follower
 from robot.mapping import OccupancyGrid
 from robot.memory import ObjectMemory
@@ -30,7 +32,7 @@ from robot.perception import surface_mask
 from robot.planner import Planner
 from robot.policy import LLMPolicy
 from robot.searcher import Searcher
-from robot.runner import (Recorder, add_depth_arg, add_localize_arg, add_objects_arg,
+from robot.runner import (Recorder, add_brain_arg, add_depth_arg, add_localize_arg, add_objects_arg,
                           build_controller, common_parser, make_depth_source, make_localizer,
                           make_object_source, save_video)
 from robot.sensors import ThorSensorSource
@@ -57,10 +59,34 @@ def _shortest_len(c, target, start):
     return math.dist(start, (op["x"], op["z"]))
 
 
+def _truly_reached(c, target) -> bool:
+    """Simulator referee (never shown to the robot): is a real target visible within 1.5 m?"""
+    return any(o["objectType"] == target and o["visible"] and o["distance"] < 1.5
+               for o in c.last_event.metadata["objects"])
+
+
+def _score(result, recorder, shortest):
+    """Add path length and SPL to a finished episode's result."""
+    path_len = recorder.path_len
+    spl = 0.0
+    if result["success"] and shortest:
+        spl = shortest / max(shortest, path_len) if path_len > 0 else 1.0
+    result.update(path_len=round(path_len, 2),
+                  shortest=round(shortest, 2) if shortest else None, spl=round(spl, 3))
+
+
+def _write_trace(path, trace, result):
+    import json
+    with open(path, "w") as fh:
+        fh.write("\n".join(json.dumps(r) for r in trace + [{"result": result}]) + "\n")
+    print(f"[trace] wrote {len(trace)} steps + result -> {path}")
+
+
 def run_episode(c, args):
     """Run one object-goal episode on controller `c` (reset to args.scene). Returns
-    (result, recorder); result has success/steps/reason/path_len/shortest/spl. Does NOT stop
-    the controller, so a metrics batch can reuse it across scenes."""
+    (result, recorder); result has claimed/success/steps/reason/path_len/shortest/spl, where
+    `claimed` is the robot's own belief and `success` is confirmed by the simulator. Does NOT
+    stop the controller, so a metrics batch can reuse it across scenes."""
     c.reset(args.scene)
     sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
                               localizer=make_localizer(c, args.localize, args.odom_noise, args.vo))
@@ -69,12 +95,32 @@ def run_episode(c, args):
     recorder = Recorder(smooth=args.smooth, substeps=args.substeps)
     follower = Follower(c, sensor, grid, planner, recorder=recorder)
     navigator = Navigator(follower, grid, recorder, sensor)
-    objects = make_object_source(args.objects)
     memory = ObjectMemory()
-    policy = LLMPolicy(model=args.model)
     ag0 = c.last_event.metadata["agent"]["position"]
     start = (ag0["x"], ag0["z"])
     shortest = _shortest_len(c, args.target, start)
+
+    dbg = {"status": "scanning", "goal": None,    # shared overlay/trace state
+           "frame": None, "dets": None, "surfaces": None, "nav": None}
+    if args.debug:
+        from robot.debugview import compose
+        recorder.debug_compose = lambda rgb: compose(
+            rgb, grid, memory, args.target, status=dbg["status"], goal=dbg["goal"],
+            path=getattr(follower, "last_path", None),
+            frame=dbg.get("frame"), dets=dbg.get("dets"), surfaces=dbg.get("surfaces"))
+
+    if args.brain == "vision":
+        agent = VisionAgent(c, sensor, grid, follower, memory, VisionBrain(model=args.model),
+                            args.target, recorder, dbg=dbg)
+        result = agent.run(args.max_steps)
+        result["success"] = result["claimed"] and _truly_reached(c, args.target)
+        _score(result, recorder, shortest)
+        if args.trace:
+            _write_trace(args.trace, agent.trace, result)
+        return result, recorder
+
+    objects = make_object_source(args.objects, args.model)
+    policy = LLMPolicy(model=args.model)
 
     def vlog(*a):
         if args.verbose:
@@ -146,15 +192,6 @@ def run_episode(c, args):
             perceive(step)
         return False
 
-    dbg = {"status": "scanning", "goal": None,    # shared overlay/trace state
-           "frame": None, "dets": None, "surfaces": None, "nav": None}
-    if args.debug:
-        from robot.debugview import compose
-        recorder.debug_compose = lambda rgb: compose(
-            rgb, grid, memory, args.target, status=dbg["status"], goal=dbg["goal"],
-            path=getattr(follower, "last_path", None),
-            frame=dbg.get("frame"), dets=dbg.get("dets"), surfaces=dbg.get("surfaces"))
-
     f = perceive(0)
     recorder.capture(c)
     for _ in range(12):                           # initial 360 scan: see what's around spawn
@@ -223,25 +260,18 @@ def run_episode(c, args):
             print(f"  -> search exhausted (coverage {grid.coverage():.0%}); {args.target} not found")
             break
 
-    path_len = recorder.path_len
-    if result["success"] and shortest:
-        spl = shortest / max(shortest, path_len) if path_len > 0 else 1.0
-    else:
-        spl = 0.0
-    result.update(path_len=round(path_len, 2),
-                  shortest=round(shortest, 2) if shortest else None, spl=round(spl, 3))
+    result["claimed"] = result["success"]
+    result["success"] = result["claimed"] and _truly_reached(c, args.target)
+    _score(result, recorder, shortest)
     if args.trace:
-        import json
-        trace.append({"result": result})
-        with open(args.trace, "w") as fh:
-            fh.write("\n".join(json.dumps(r) for r in trace) + "\n")
-        print(f"[trace] wrote {len(trace) - 1} steps + result -> {args.trace}")
+        _write_trace(args.trace, trace, result)
     return result, recorder
 
 
 def main() -> None:
     ap = common_parser("Stage 4: LLM object-goal navigation on the honest autonomy stack.")
     ap.add_argument("--model", default=None, help="override OPENAI_MODEL")
+    add_brain_arg(ap)
     add_depth_arg(ap)
     add_objects_arg(ap)
     add_localize_arg(ap)

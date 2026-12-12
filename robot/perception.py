@@ -39,6 +39,44 @@ def _bearing(pose, wx: float, wz: float) -> float:
     return (math.degrees(math.atan2(wx - pose.x, wz - pose.z)) - pose.yaw_deg + 180) % 360 - 180
 
 
+def localize_box(box, label: str, frame) -> Detection | None:
+    """Place a normalized [x0,y0,x1,y1] image box in the world. None if the box is malformed.
+
+    Uses foreground depth from TRUSTED pixels only (reflective pixels are rejected -> no phantom
+    range). The world position is only PROVISIONAL: ObjectMemory refines it by triangulating the
+    reliable bearing across views. Depth-free fallbacks: floor-support ray-cast (object on the
+    floor), else a nominal range along the bearing."""
+    try:
+        x0, y0, x1, y1 = (float(v) for v in box)
+    except (ValueError, TypeError):
+        return None
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+        return None
+    h, w = frame.depth.shape
+    u0, u1 = sorted((int(min(max(x0, 0), 1) * (w - 1)), int(min(max(x1, 0), 1) * (w - 1))))
+    v0, v1 = sorted((int(min(max(y0, 0), 1) * (h - 1)), int(min(max(y1, 0), 1) * (h - 1))))
+    uc, vc = (u0 + u1) / 2, (v0 + v1) / 2
+    region = frame.depth[v0:v1 + 1, u0:u1 + 1]
+    ok = (region > 0.1) & (region < 8.0) & np.isfinite(region)
+    if frame.conf is not None:
+        ok = ok & frame.conf[v0:v1 + 1, u0:u1 + 1].astype(bool)
+    bw_deg = frame.pose.yaw_deg + math.degrees(math.atan2(uc - frame.intr.cx, frame.intr.fx))
+    if ok.sum() >= 5:
+        wx, _, wz = pixel_to_world(uc, vc, float(np.percentile(region[ok], 20)),
+                                   frame.pose, frame.intr)
+    else:
+        fi = floor_intersection(uc, v1, frame.pose, frame.intr)
+        if fi is not None and math.hypot(fi[0] - frame.pose.x, fi[1] - frame.pose.z) < 8.0:
+            wx, wz = fi
+        else:                                          # nominal 2 m along the (reliable) bearing
+            bw = math.radians(bw_deg)
+            wx, wz = frame.pose.x + 2.0 * math.sin(bw), frame.pose.z + 2.0 * math.cos(bw)
+    return Detection(label, (wx, wz), math.hypot(wx - frame.pose.x, wz - frame.pose.z),
+                     _bearing(frame.pose, wx, wz), image_cx=uc / max(w - 1, 1),
+                     image_area=((u1 - u0 + 1) * (v1 - v0 + 1)) / float(w * h),
+                     bearing_world=bw_deg, box=[x0, y0, x1, y1])
+
+
 class ObjectSource:
     def detect(self, frame, target: str | None = None):
         """Returns (detections, surfaces): surfaces are reflective/transparent regions
@@ -71,6 +109,7 @@ class VLMObjects(ObjectSource):
         from openai import OpenAI
         self.model = model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
         self.client = client or OpenAI()
+        self._failures = 0
 
     def detect(self, frame, target: str | None = None):
         # Target-aware: the THOR object type (e.g. "Mug") may not match the object's APPEARANCE
@@ -105,44 +144,19 @@ class VLMObjects(ObjectSource):
             objs = parsed.get("objects", [])
             surfaces = [s for s in parsed.get("surfaces", [])
                         if isinstance(s, dict) and "box" in s and _is_reflective(s.get("kind", ""))]
-        except Exception:
+            self._failures = 0
+        except Exception as e:                # tolerate a blip, but never go silently blind
+            self._failures += 1
+            print(f"[vlm] detection FAILED ({self._failures} in a row): {e!r}")
+            if self._failures >= 3:
+                raise
             return [], []
-        h, w = frame.depth.shape
         out = []
         for o in objs:
-            try:
-                x0, y0, x1, y1 = (float(v) for v in o["box"])
-            except (KeyError, ValueError, TypeError):
-                continue
-            u0, u1 = sorted((int(min(max(x0, 0), 1) * (w - 1)), int(min(max(x1, 0), 1) * (w - 1))))
-            v0, v1 = sorted((int(min(max(y0, 0), 1) * (h - 1)), int(min(max(y1, 0), 1) * (h - 1))))
-            uc, vc = (u0 + u1) / 2, (v0 + v1) / 2
-            # Foreground depth from TRUSTED pixels only (reflective pixels are rejected -> no
-            # phantom range). The world position is only PROVISIONAL: ObjectMemory refines it by
-            # triangulating the reliable bearing across views. Depth-free fallbacks: floor-support
-            # ray-cast (object on the floor), else a nominal range along the bearing.
-            region = frame.depth[v0:v1 + 1, u0:u1 + 1]
-            ok = (region > 0.1) & (region < 8.0) & np.isfinite(region)
-            if frame.conf is not None:
-                ok = ok & frame.conf[v0:v1 + 1, u0:u1 + 1].astype(bool)
-            d_hint = float(np.percentile(region[ok], 20)) if ok.sum() >= 5 else None
-            if d_hint is not None:
-                wx, _, wz = pixel_to_world(uc, vc, d_hint, frame.pose, frame.intr)
-            else:
-                fi = floor_intersection(uc, v1, frame.pose, frame.intr)
-                if fi is not None and math.hypot(fi[0] - frame.pose.x, fi[1] - frame.pose.z) < 8.0:
-                    wx, wz = fi
-                else:                                  # nominal 2 m along the (reliable) bearing
-                    bw = math.radians(frame.pose.yaw_deg
-                                      + math.degrees(math.atan2(uc - frame.intr.cx, frame.intr.fx)))
-                    wx, wz = frame.pose.x + 2.0 * math.sin(bw), frame.pose.z + 2.0 * math.cos(bw)
-            cx = uc / max(w - 1, 1)
-            area = ((u1 - u0 + 1) * (v1 - v0 + 1)) / float(w * h)
-            bw_deg = frame.pose.yaw_deg + math.degrees(math.atan2(uc - frame.intr.cx, frame.intr.fx))
-            out.append(Detection(str(o.get("label", "?")), (wx, wz),
-                                 math.hypot(wx - frame.pose.x, wz - frame.pose.z),
-                                 _bearing(frame.pose, wx, wz), image_cx=cx, image_area=area,
-                                 bearing_world=bw_deg, box=[x0, y0, x1, y1]))
+            det = localize_box(o.get("box"), str(o.get("label", "?")), frame) \
+                if isinstance(o, dict) else None
+            if det is not None:
+                out.append(det)
         return out, surfaces
 
 
