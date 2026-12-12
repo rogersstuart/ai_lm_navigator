@@ -23,6 +23,21 @@ policy** — moved to a simulator built for embodied AI, where LLM navigation ac
 - self-managed **NOTES scratchpad** memory
 - the prompt/role design
 
+## How to run locally (no Colab, no GPU box)
+
+The same iTHOR rooms run in MuJoCo, including on ARM laptops, lit and rendered with a physically
+based renderer. In WSL or Linux:
+
+```bash
+./setup_local.sh FloorPlan10          # once: Python env + room (~0.5 GB of shared objects)
+export OPENAI_API_KEY=...
+~/.venvs/ai_lm_navigator/bin/python agent.py --scene FloorPlan10 --target Mug \
+    --debug --video run.mp4 --trace run.jsonl
+```
+
+More rooms: `python tools/get_mujoco_scenes.py kitchens`. Depth always comes from a depth model
+(Depth-Anything V2) looking at the camera image, never from the simulator.
+
 ## How to run (Colab)
 
 1. Open `run_colab.ipynb` in Google Colab. **Runtime → Change runtime type → GPU.**

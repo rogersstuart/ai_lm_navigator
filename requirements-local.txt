@@ -1,0 +1,14 @@
+# Local (no Colab, no AI2-THOR) setup: the same kitchens in MuJoCo. Installed by setup_local.sh.
+mujoco==4.1.0        # pinned: the Filament renderer API (mujoco.mjrf) is new and still moving
+PyOpenGL
+glfw
+openai>=1.40
+numpy
+pillow
+imageio
+imageio-ffmpeg
+torch                # depth model (CPU is fine: ~0.4 s per frame)
+transformers>=4.45
+opencv-python        # --vo
+zstandard            # tools/get_mujoco_scenes.py
+pyarrow

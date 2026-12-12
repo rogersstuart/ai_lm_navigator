@@ -43,7 +43,7 @@ def main() -> None:
     ap.add_argument("--frames", type=int, default=16)
     args = ap.parse_args()
 
-    c = build_controller(args.scene, args.width, args.height, depth=True)
+    c = build_controller(args.scene, args.width, args.height, depth=True, sim=args.sim)
     # scale=1.0 so we measure the RAW model output and report its true scale offset.
     oracle, neural = ThorDepth(), NeuralDepth(scale=1.0)
 

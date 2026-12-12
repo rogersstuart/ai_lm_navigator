@@ -259,9 +259,9 @@ class VisionAgent:
         moved = self.recorder.path_len - start
         p = self.sensor.read().pose
         dist, bearing = self._rel(goal, p)
-        if res["status"] in ("arrived", "no_path") and dist > 0.4 and abs(bearing) > 10:
+        if res["status"] != "stuck" and dist > 0.4 and abs(bearing) > 10:
             self.recorder.step(self.c, "RotateRight" if bearing > 0 else "RotateLeft",
-                               degrees=abs(bearing))  # end up LOOKING at what we drove to
+                               degrees=abs(bearing))  # end up LOOKING at where we are headed
         what = {"arrived": "arrived", "timeout": "still on the way",
                 "no_path": "that is as close as the map allows",
                 "stuck": "kept bumping into something"}[res["status"]]

@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
 
-from robot.scale import ground_plane_scale
+from robot.scale import ScaleTracker, ground_plane_scale
 
 H, FOV, N = 1.5, 90.0, 100        # camera height, FOV, image size
 _F = (N / 2) / math.tan(math.radians(FOV) / 2)
@@ -45,7 +45,26 @@ def test_none_when_no_floor_visible():
     assert ground_plane_scale(d, FOV, 0.0, H) is None
 
 
+def test_countertop_in_view_is_not_taken_for_the_floor():
+    """Regression: a counter filling most of the lower image used to double every distance."""
+    gt = 0.45
+    floor = _floor_depth(0.0)
+    d = np.where(np.arange(N)[:, None] < 72, 3.0, floor)          # far wall, then floor ...
+    d[60:, :70] = (floor * (H - 0.9) / H)[60:, :70]               # ... and a 0.9 m counter on the left
+    est = ground_plane_scale(d.astype(np.float32) / gt, FOV, 0.0, H)
+    assert est is not None and abs(est / gt - 1) < 0.1, est
+
+
+def test_tracker_ignores_counter_only_frames():
+    t = ScaleTracker(default=1.0)
+    for est in (0.45, 1.1, 0.44, None, 1.2, 0.46, 1.1):           # 1.1-1.2 = counter taken for floor
+        out = t.update(est)
+        assert 0.4 < out < 0.5, out
+
+
 if __name__ == "__main__":
+    test_countertop_in_view_is_not_taken_for_the_floor()
+    test_tracker_ignores_counter_only_frames()
     test_recovers_injected_scale_flat()
     test_recovers_injected_scale_tilted()
     test_none_when_no_floor_visible()

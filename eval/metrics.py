@@ -2,11 +2,10 @@
 
 Runs the full agent (agent.run_episode) across scenes x targets on a SINGLE reused controller and
 reports overall SR/SPL plus a per-target breakdown -- turning "it reached the mug once" into a
-real, reportable result. --depth neural uses honest monocular depth; add --localize (--vo) to
-include odometry drift. --brain ranker runs the older pipeline for comparison.
+real, reportable result. Add --localize (--vo) to include odometry drift. --brain ranker runs the older pipeline for comparison.
 
     python eval/metrics.py --scenes FloorPlan10,FloorPlan1 --targets Mug,Apple,Bread \
-        --depth neural --localize --max-steps 40
+        --localize --max-steps 40
 
 SR = fraction of episodes where the SIMULATOR confirms the target is visible within 1.5 m (the
 robot merely claiming it is counted separately as a false claim). SPL = success weighted by path
@@ -43,7 +42,8 @@ def main() -> None:
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     args.video = None                                   # no per-episode video in a batch
 
-    c = build_controller(scenes[0], args.width, args.height, depth=True)
+    c = build_controller(scenes[0], args.width, args.height, depth=args.depth == "thor",
+                         sim=args.sim)
     rows, by_target = [], defaultdict(list)
     for scene in scenes:
         for target in targets:

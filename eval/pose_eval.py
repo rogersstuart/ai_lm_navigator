@@ -30,7 +30,7 @@ def main() -> None:
     add_localize_arg(ap)
     args = ap.parse_args()
 
-    c = build_controller(args.scene, args.width, args.height)   # depth not needed here
+    c = build_controller(args.scene, args.width, args.height, sim=args.sim)   # depth not needed here
     ag = c.last_event.metadata["agent"]
     x0, z0, y0 = ag["position"]["x"], ag["position"]["z"], ag["rotation"]["y"]
     loc = Localizer(Odometry(dist_noise=args.odom_noise, ang_noise=args.odom_noise),

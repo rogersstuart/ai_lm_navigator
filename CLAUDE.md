@@ -63,6 +63,19 @@ deciders worked poorly). `--brain ranker` is the older detector + text ranker, k
 `success` is confirmed by the simulator; `claimed` is only the robot's belief. Tests:
 `python tests/test_brain.py` runs the whole loop in a fake room, no GPU or API key.
 
+**Hard rule from the user: no fake depth.** Any depth that reaches GPT (map, distances, remembered
+objects) comes from the depth model. `--brain vision` refuses `--depth thor`; simulator depth exists
+only for `eval/depth_eval.py`. Scale comes from the camera height (`robot/scale.py`): find the lowest
+level surface, over several frames. (Treating the lower image half as floor made kitchens ~2.3x too
+big.)
+
+**Runs locally, no Colab:** the user's laptop is ARM (Snapdragon X Elite, WSL2), which AI2-THOR does
+not support, so `robot/mujoco_sim.py` runs the same FloorPlan rooms in MuJoCo behind THOR's Controller
+interface (`--sim`, automatic on ARM). Setup: `./setup_local.sh`; Python env `~/.venvs/ai_lm_navigator`.
+`robot/mujoco_render.py` relights the rooms and renders with Filament on the Adreno GPU (Mesa d3d12)
+in a worker process, because Filament crashes on teardown/reload. More than ~24 shadow maps makes it
+drop every light silently. MuJoCo's classic renderer hangs on this GPU.
+
 `navigator.py` below is the original v0: text-only, never sends an image. Reference only.
 
 - **`navigator.py`** — the whole agent + runner (~200 lines, no local deps beyond `ai2thor`,

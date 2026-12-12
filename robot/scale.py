@@ -22,30 +22,58 @@ import numpy as np
 
 
 def ground_plane_scale(depth: np.ndarray, fov_deg: float, pitch_deg: float,
-                       cam_height: float, min_pts: int = 50):
-    """Estimate the metric scale that places predicted floor points at `cam_height` below the
-    camera. `depth` is the raw (up-to-scale) monocular depth. Returns the scale factor, or None
-    if too little floor is visible.
+                       cam_height: float, min_frac: float = 0.01):
+    """Estimate the metric scale that puts the FLOOR `cam_height` below the camera. `depth` is the
+    raw (up-to-scale) monocular depth. Returns the scale, or None if no level surface is visible.
 
-    Geometry (same camera->world basis as robot/mapping.py): a camera point at forward zc=depth,
-    down yc=(v-cy)/f*depth has world height = cam_height - s*(zc*sin p + yc*cos p). Forcing floor
-    points to height 0 gives s = cam_height / (zc*sin p + yc*cos p) per floor pixel; take the
-    robust median over the lower image, where the floor lives.
+    Every pixel's ray ends some distance BELOW the camera ("drop"). On a level surface the drop is
+    constant while the forward distance changes, and no level surface is lower than the floor, so
+    the floor is the level surface with the largest drop. (Assuming the lower half of the image is
+    floor, as this once did, counts countertops too and more than doubled every distance in a
+    kitchen.) If only a countertop is in view it is mistaken for the floor, so callers should
+    combine several frames -- see ScaleTracker.
     """
-    h, w = depth.shape
+    k = max(1, depth.shape[0] // 160)                # ~160 rows is plenty, and fast
+    d = depth[::k, ::k].astype(np.float64)
+    h = d.shape[0]
     f = (h / 2.0) / math.tan(math.radians(fov_deg) / 2.0)
-    cy = h / 2.0
     p = math.radians(pitch_deg)
-    vs = np.arange(h, dtype=np.float32)[:, None]
-    yc = (vs - cy) / f * depth                       # camera-down component (broadcasts over w)
-    denom = depth * math.sin(p) + yc * math.cos(p)   # >0 => ray strikes below the camera (floor)
+    v = ((np.arange(h) + 0.5 - h / 2.0) / f)[:, None]
+    drop = d * (math.sin(p) + v * math.cos(p))
+    fwd = d * (math.cos(p) - v * math.sin(p))
+    with np.errstate(invalid="ignore"):
+        slope = np.abs(np.gradient(drop, axis=0)) / np.maximum(np.abs(np.gradient(fwd, axis=0)), 1e-6)
+        side = np.abs(np.gradient(drop, axis=1))
+        level = (drop > 0.1) & (slope < 0.25) & (side < 0.02 * drop)
+    x = np.log(drop[level])
+    if x.size < min_frac * d.size:
+        return None
+    edges = np.arange(math.log(0.1), math.log(12.0), 0.05)
+    votes = np.convolve(np.histogram(x, edges)[0], np.ones(3), "same")
+    strong = np.flatnonzero(votes >= min_frac * d.size)
+    if not strong.size:
+        return None
+    b = strong[-1]                                   # lowest well-supported surface ...
+    while b > 0 and votes[b - 1] > votes[b]:
+        b -= 1                                       # ... at the peak of its votes
+    floor = x[np.abs(x - (edges[b] + 0.025)) < 0.1]
+    return float(cam_height / math.exp(np.median(floor)))
 
-    cand = (denom > 0.1) & np.isfinite(depth) & (depth > 0)
-    cand[: h // 2, :] = False                        # floor is in the lower image half
-    if cand.sum() < min_pts:
-        return None
-    s = cam_height / denom[cand]
-    s = s[(s > 0.2) & (s < 10.0)]                    # reject wild outliers (walls, objects)
-    if s.size < min_pts:
-        return None
-    return float(np.median(s))
+
+class ScaleTracker:
+    """Steady scale from noisy per-frame estimates. For one camera + one depth model the true scale
+    varies little, and mistakes are one-sided (a countertop taken for the floor reads too LARGE), so
+    the baseline is a low percentile of recent frames; a frame that agrees with it is used as is."""
+
+    def __init__(self, default: float, window: int = 20, pct: float = 30.0, band: float = 1.3):
+        self.value, self.window, self.pct, self.band = default, window, pct, band
+        self._recent: list = []
+
+    def update(self, estimate) -> float:
+        if estimate is not None:
+            self._recent = (self._recent + [estimate])[-self.window:]
+        if self._recent:
+            base = float(np.percentile(self._recent, self.pct, method="lower"))
+            near = estimate is not None and base / self.band < estimate < base * self.band
+            self.value = estimate if near else base
+        return self.value

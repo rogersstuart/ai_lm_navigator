@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from robot.scale import ScaleTracker, ground_plane_scale
+
 
 class DepthSource:
     """Returns a metric depth map (H, W) float32 in metres for an AI2-THOR event."""
@@ -57,8 +59,11 @@ class NeuralDepth(DepthSource):
         self.scale = scale
         self.cam_height = cam_height
         self.max_range = max_range      # for the C4 implausibly-far reflection cue (match the grid)
-        self._last_scale = 2.1          # fallback until the floor is first seen
+        # 0.5 is only used until a floor is first seen: the model was trained on narrower lenses,
+        # so with this 90 deg camera its raw distances come out roughly twice too long.
+        self._tracker = ScaleTracker(default=0.5)
         self._pipe = None
+        self._last = (None, None)       # (event, depth): the same frame is read several times
 
     def _ensure(self):
         if self._pipe is None:
@@ -73,6 +78,11 @@ class NeuralDepth(DepthSource):
         return self._pipe
 
     def depth(self, event) -> np.ndarray:
+        if self._last[0] is not event:
+            self._last = (event, self._predict(event))
+        return self._last[1]
+
+    def _predict(self, event) -> np.ndarray:
         from PIL import Image
         pipe = self._ensure()
         h, w = event.frame.shape[:2]
@@ -89,13 +99,9 @@ class NeuralDepth(DepthSource):
             return d * float(self.scale)
 
         # "ground": recover metric scale from the floor + known camera height, every frame.
-        from robot.scale import ground_plane_scale
         fov = float(event.metadata.get("fov", 90.0))
         pitch = float(event.metadata["agent"].get("cameraHorizon", 0.0))
-        s = ground_plane_scale(d, fov, pitch, self.cam_height)
-        if s is not None:                           # smooth; reuse last when no floor in view
-            self._last_scale = 0.5 * self._last_scale + 0.5 * s
-        return d * self._last_scale
+        return d * self._tracker.update(ground_plane_scale(d, fov, pitch, self.cam_height))
 
     def depth_and_conf(self, event):
         """Metric depth + a reflection/confidence TRUST mask (classical CV; no extra net)."""

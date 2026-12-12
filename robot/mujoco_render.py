@@ -1,0 +1,326 @@
+"""Realistic lighting + GPU rendering for the MuJoCo kitchens (Filament, physically based).
+
+The converted iTHOR scenes ship with ONE harsh directional light, no surface properties, and black
+nothing outside the windows. `relight` fixes the scene before it is compiled: a daylight sky, sun
+through the windows, ceiling lamps, ambient light from the sky, and metal/glass/wood/ceramic surface
+properties inferred from material names.
+
+`SceneCamera` renders in a separate process, one per kitchen: Filament crashes when its context is
+destroyed or a second scene is loaded, and this way that can neither break nor kill the robot.
+
+GPU: on WSL, Mesa's `d3d12` driver reaches the Windows GPU (verified on an Adreno X1-85). The
+renderer picks it automatically when /dev/dxg exists, unless GALLIUM_DRIVER is already set.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import pickle
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+AMBIENT, LAMP, SUN = 30000.0, 600000.0, 500000.0   # filament camera is exposed for daylight
+VISUAL_GROUP = 0                                     # the converter puts visible meshes in group 0
+
+# (name fragments, metallic, roughness) -- first match wins; names come from the THOR materials.
+_SURFACES = [
+    (("decal", "readout", "screen"), 0.0, 0.5),
+    (("glass", "window"), 0.0, 0.05),
+    (("mirror",), 1.0, 0.02),
+    (("chrome",), 1.0, 0.12),
+    (("brushed", "hammered", "metal", "aluminum", "iron", "brass", "steel"), 0.9, 0.35),
+    (("fridge_primary", "microwave_primary", "toaster_primary", "coffee_machine"), 0.1, 0.3),
+    (("porcelain", "plate", "mug", "cup", "bowl", "ceramic", "sink"), 0.0, 0.18),
+    (("granite", "marble", "countertop"), 0.0, 0.25),
+    (("wood",), 0.0, 0.5),
+    (("plastic", "soap", "light_switch"), 0.0, 0.4),
+    (("apple", "tomato"), 0.0, 0.3),
+    (("wall", "drywall", "ceiling", "paper", "mat", "fabric", "carpet"), 0.0, 0.9),
+]
+
+# Filament quality settings, read by MuJoCo from the model's custom fields.
+_NUMERIC = {"filament.ao.ssct": 1, "filament.ao.radius": 0.6, "filament.ao.bent_normals": 1,
+            "filament.bloom.enabled": 1, "filament.bloom.strength": 0.08,
+            "filament.shadows.map_size": 2048, "filament.haze.enabled": 0}
+_TEXT = {"filament.shadows.type": "soft", "filament.ao.type": "ground_truth",
+         "filament.ao.quality": "high", "filament.ao.upsampling": "high",
+         "filament.cg.tone_mapping": "aces"}
+
+
+def _surface(name: str):
+    n = name.lower()
+    for keys, metallic, roughness in _SURFACES:
+        if any(k in n for k in keys):
+            return metallic, roughness
+    return 0.0, 0.6
+
+
+def _windows(m, d):
+    """[(centre, inward unit normal)] of the window panes."""
+    import mujoco
+    out, centre = [], _room_centre(m, d)
+    for g in range(m.ngeom):
+        mat = m.geom_matid[g]
+        if m.geom_group[g] != VISUAL_GROUP or mat < 0 or m.mat_rgba[mat][3] > 0.35:
+            continue
+        half = m.geom_aabb[g][3:]
+        if np.sort(half)[1] < 0.25:                  # panes are big in two directions
+            continue
+        axis = np.zeros(3)
+        axis[int(np.argmin(half))] = 1.0
+        R = d.geom_xmat[g].reshape(3, 3)
+        pos = d.geom_xpos[g] + R @ m.geom_aabb[g][:3]
+        n = R @ axis
+        if abs(n[2]) > 0.5:                          # a glass table top is not a window
+            continue
+        n = n if n @ (centre - pos) > 0 else -n
+        out.append((pos, n / np.linalg.norm(n)))
+    return out
+
+
+def _room_centre(m, d):
+    for b in range(m.nbody):
+        if m.body(b).name.lower().startswith("floor"):
+            pts = [d.geom_xpos[g] for g in range(m.ngeom) if m.body_weldid[m.geom_bodyid[g]]
+                   == m.body_weldid[b] and m.geom_bodyid[g] >= b and m.geom_bodyid[g] <= b + 2]
+            if pts:
+                return np.mean(pts, axis=0) + [0, 0, 1.2]
+    return np.asarray(m.stat.center)
+
+
+def _lamp_spots(m, d, spacing=2.4):
+    """Ceiling lamp positions: a grid over the floor, kept where there is floor and a ceiling."""
+    import mujoco
+    group = np.array([g == VISUAL_GROUP for g in range(6)], dtype=np.uint8)
+    gid = np.zeros(1, np.int32)
+    c, e = m.stat.center, m.stat.extent
+    spots = []
+    for x in np.arange(c[0] - e / 2, c[0] + e / 2, spacing):
+        for y in np.arange(c[1] - e / 2, c[1] + e / 2, spacing):
+            p = np.array([x, y, 2.0])
+            up = mujoco.mj_ray(m, d, p, np.array([0, 0, 1.0]), group, 1, -1, gid)
+            down = mujoco.mj_ray(m, d, p, np.array([0, 0, -1.0]), group, 1, -1, gid)
+            if 0.2 < up < 3.0 and 0.9 < down < 2.2:
+                spots.append((x, y, 2.0 + up - 0.35))
+    return spots[:9]
+
+
+def _sky(size=64):
+    """Cube-map faces (size*6, size, 3) of a soft daytime sky over pale ground, +Z up."""
+    faces = []
+    v, u = (np.mgrid[0:size, 0:size] + 0.5) / size * 2 - 1
+    # right, left, up, down, front, back (MuJoCo skyboxes are Y-up cube maps)
+    for k in range(6):
+        if k == 2:
+            h = 1 / np.sqrt(1 + u * u + v * v)
+        elif k == 3:
+            h = -1 / np.sqrt(1 + u * u + v * v)
+        else:
+            h = -v / np.sqrt(1 + u * u + v * v)
+        t = np.clip(h, 0, 1)[..., None] ** 0.5
+        sky = np.array([225, 236, 248.]) * (1 - t) + np.array([120, 170, 230.]) * t
+        ground = np.array([150, 150, 138.])
+        w = np.clip(h * 8 + 0.5, 0, 1)[..., None]
+        faces.append(sky * w + ground * (1 - w))
+    return np.concatenate(faces).astype(np.uint8)
+
+
+def relight(spec):
+    """Edit an MjSpec in place: sky, sun, lamps, ambient light, surface properties, quality."""
+    import mujoco
+    m = spec.compile()
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    for light in list(spec.lights):
+        spec.delete(light)
+    for mat in spec.materials:
+        mat.metallic, mat.roughness = _surface(mat.name)
+    for k, v in _NUMERIC.items():
+        spec.add_numeric(name=k, data=[float(v)], size=1)
+    for k, v in _TEXT.items():
+        spec.add_text(name=k, data=v)
+    spec.visual.quality.offsamples = 4
+
+    sky = _sky()
+    # Indoors, ambient light is mostly daylight bounced off walls and floor: the same gradient, but
+    # nearly neutral, or the whole room turns blue.
+    grey = sky.mean(axis=2, keepdims=True)
+    bounce = np.clip((0.25 * sky + 0.75 * grey) * [1.04, 1.0, 0.95], 0, 255).astype(np.uint8)
+    for name, kind, sky in (("sky", mujoco.mjtTexture.mjTEXTURE_SKYBOX, sky),
+                            ("sky_light", mujoco.mjtTexture.mjTEXTURE_CUBE, bounce)):
+        tex = spec.add_texture(name=name, type=kind, width=sky.shape[1], height=sky.shape[0],
+                               nchannel=3, colorspace=mujoco.mjtColorSpace.mjCOLORSPACE_SRGB)
+        tex.data = sky.tobytes()
+    T = mujoco.mjtLightType
+    # Lamps are spots, not points: a shadowed point light costs 6 shadow maps, and beyond ~24 maps
+    # Filament silently drops EVERY light.
+    spec.worldbody.add_light(name="ambient", type=T.mjLIGHT_IMAGE, texture="sky_light",
+                             intensity=AMBIENT, castshadow=False)
+    for i, (x, y, z) in enumerate(_lamp_spots(m, d)):
+        spec.worldbody.add_light(name=f"lamp{i}", type=T.mjLIGHT_SPOT, pos=[x, y, z], dir=[0, 0, -1],
+                                 cutoff=86, softness=0.5, intensity=LAMP, range=9, bulbradius=0.12,
+                                 diffuse=[1.0, 0.93, 0.82], castshadow=True)
+    win = _windows(m, d)
+    if win:                                          # sun comes in through the windows, at an angle
+        n = np.sum([w[1] for w in win], axis=0)
+        n = n if np.linalg.norm(n) > 1e-3 else win[0][1]
+        n = n / np.linalg.norm(n)
+        a = math.radians(25)
+        az = np.array([n[0] * math.cos(a) - n[1] * math.sin(a), n[0] * math.sin(a) + n[1] * math.cos(a)])
+        el = math.radians(38)
+        ray = np.array([az[0] * math.cos(el), az[1] * math.cos(el), -math.sin(el)])
+        # A far, narrow spotlight: a directional light lit nothing here (MuJoCo 4.1 Filament).
+        # SUN is the brightness (lux) arriving at the window.
+        far = 14.0
+        mid = np.mean([w[0] for w in win], axis=0)
+        wide = max(np.linalg.norm(w[0] - mid) for w in win) + 1.5
+        spec.worldbody.add_light(name="sun", type=T.mjLIGHT_SPOT, pos=mid - far * ray, dir=ray,
+                                 cutoff=math.degrees(math.atan(wide / far)), softness=0.1,
+                                 intensity=SUN * far ** 2, range=40, bulbradius=0.06,
+                                 diffuse=[1.0, 0.94, 0.84], castshadow=True)
+    return spec
+
+
+
+
+def let_light_through_glass(model_scene, m):
+    """Transparent panes otherwise cast solid shadows, so no sun would enter the windows."""
+    import mujoco
+    for g in range(m.ngeom):
+        mat = m.geom_matid[g]
+        if mat >= 0 and m.mat_rgba[mat][3] < 0.9 and m.geom_group[g] == VISUAL_GROUP:
+            r = model_scene.get_renderable(mujoco.mjtObj.mjOBJ_GEOM, g)
+            if r is not None:
+                r.set_cast_shadow(False)
+
+
+class SceneCamera:
+    """Renders a kitchen from any viewpoint, in a worker process (see the module docstring).
+    `true_depth` is the simulator's perfect depth: it exists to score the depth model offline
+    (eval/depth_eval.py) and must never reach the robot or GPT."""
+
+    def __init__(self, width: int, height: int, fov: float) -> None:
+        self._size = (width, height, fov)
+        self._proc = None
+        self.gpu = None                              # name of the device actually rendering
+
+    def load(self, xml) -> None:
+        self.close()
+        env = dict(os.environ)
+        if os.path.exists("/dev/dxg"):
+            env.setdefault("GALLIUM_DRIVER", "d3d12")
+        self._log = tempfile.TemporaryFile()
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self._proc = subprocess.Popen([sys.executable, "-m", "robot.mujoco_render"], cwd=repo, env=env,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log)
+        self.gpu = self._ask((str(xml), *self._size))
+
+    def rgb(self, pos, forward, up) -> np.ndarray:
+        return self._ask(("rgb", pos, forward, up))
+
+    def true_depth(self, pos, forward, up) -> np.ndarray:
+        return self._ask(("true_depth", pos, forward, up))
+
+    def _ask(self, msg):
+        try:
+            pickle.dump(msg, self._proc.stdin)
+            self._proc.stdin.flush()
+            return pickle.load(self._proc.stdout)
+        except (EOFError, BrokenPipeError):
+            self._proc.wait()
+            self._log.seek(0)
+            tail = self._log.read().decode(errors="replace")[-1500:]
+            raise RuntimeError(f"the renderer process died (exit {self._proc.returncode}):\n{tail}")
+
+    def close(self) -> None:
+        if self._proc is not None:
+            self._proc.kill()                        # it holds no state worth saving
+            self._proc.wait()
+            self._proc.stdin.close()
+            self._proc.stdout.close()
+            self._log.close()
+            self._proc = None
+
+
+class _Filament:
+    """The actual renderer; lives only inside the worker process."""
+
+    NEAR, FAR = 0.05, 30.0
+
+    def __init__(self, xml: str, width: int, height: int, fov: float) -> None:
+        import mujoco
+        import mujoco.studio                         # noqa: F401  (registers the Filament module)
+        from mujoco import mjrf
+        from mujoco.rendering.filament.model_scene import ModelScene
+        from mujoco.rendering.filament.renderer import Renderer, View
+        self._rf, self._view_cls = mjrf, View
+        m = relight(mujoco.MjSpec.from_file(xml)).compile()
+        d = mujoco.MjData(m)
+        mujoco.mj_forward(m, d)
+        ctx = mjrf.Context(mjrf.ContextConfig(graphics_api=mjrf.GraphicsApi.GRAPHICS_API_OPENGL))
+        self._r = Renderer(ctx)
+        self._top = self.NEAR * math.tan(math.radians(fov) / 2)
+        self._rgb = np.zeros((height, width, 3), np.uint8)
+        self._depth = np.zeros((height, width), np.float32)
+        self._r.target("rgb", self._rgb)
+        self._scene = ModelScene(ctx, m, self._r.scene("room"))
+        let_light_through_glass(self._scene, m)
+        self._scene.update(d)
+
+    def _render(self, target, pos, forward, up, **kw):
+        cam = self._rf.Camera(pos=pos, forward=forward, up=up, frustum_bottom=-self._top,
+                              frustum_top=self._top, frustum_near=self.NEAR, frustum_far=self.FAR)
+        self._r.render([self._view_cls(scene="room", target=target, camera=cam, **kw)])
+
+    def rgb(self, pos, forward, up):
+        self._render("rgb", pos, forward, up)
+        return self._rgb
+
+    def true_depth(self, pos, forward, up):
+        self._r.target("depth", self._depth, self._rf.PixelFormat.PIXEL_FORMAT_R32F)
+        self._render("depth", pos, forward, up, draw_mode=self._rf.DrawMode.DRAW_MODE_DEPTH,
+                     post_processing=False, skybox=False, haze=False)
+        n, f = self.NEAR, self.FAR                   # undo the reversed-Z depth buffer -> metres
+        return n * f / (self._depth * (f - n) + n)
+
+
+def _device_name() -> str:
+    from OpenGL.GL import GL_RENDERER, glGetString
+    import glfw
+    glfw.init()
+    glfw.window_hint(glfw.VISIBLE, 0)
+    w = glfw.create_window(16, 16, "", None, None)
+    glfw.make_context_current(w)
+    name = (glGetString(GL_RENDERER) or b"unknown").decode()
+    glfw.destroy_window(w)
+    return name
+
+
+def _worker() -> None:
+    out = os.fdopen(os.dup(1), "wb")                 # keep the pipe for replies ...
+    os.dup2(2, 1)                                    # ... and send library chatter to the log
+    read = sys.stdin.buffer
+
+    def reply(x):
+        pickle.dump(x, out)
+        out.flush()
+
+    xml, w, h, fov = pickle.load(read)
+    name = _device_name()
+    cam = _Filament(xml, w, h, fov)
+    cam.rgb([0, 0, 1.5], [0, 1, 0], [0, 0, 1])       # compile shaders now, not on the first move
+    reply(name)
+    while True:
+        try:
+            what, *pose = pickle.load(read)
+        except EOFError:
+            os._exit(0)                              # skip the library's crashing teardown
+        reply(getattr(cam, what)(*pose))
+
+
+if __name__ == "__main__":
+    _worker()

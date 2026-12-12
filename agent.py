@@ -4,16 +4,17 @@ Default (--brain vision): GPT is shown the camera frames plus a top-down map bui
 picks every action (robot/brain.py). The stack under it stays honest: depth (neural) -> occupancy
 map, A* + pure pursuit to drive, EKF odometry for pose.
 
-    # honest sensing (monocular depth + drifting odometry):
-    python agent.py --scene FloorPlan10 --target Mug --depth neural --localize \
-        --debug --video run.mp4 --trace run.jsonl
-    # perfect depth and pose, to judge GPT's decisions on their own:
-    python agent.py --scene FloorPlan10 --target Mug
+    python agent.py --scene FloorPlan10 --target Mug --debug --video run.mp4 --trace run.jsonl
+    # add drifting odometry instead of the simulator's exact position:
+    python agent.py --scene FloorPlan10 --target Mug --localize
+
+Depth always comes from the depth model (--depth neural); simulator depth is refused for GPT.
+Runs in AI2-THOR, or locally in MuJoCo (--sim; automatic on ARM machines, see setup_local.sh).
 
 --brain ranker is the older pipeline (per-frame detector + text-only landmark ranking + scripted
 search), kept for comparison; --objects applies only to it.
 
-Setup: run_colab.ipynb cells 1-2; OPENAI_API_KEY set.
+Setup: setup_local.sh (local) or run_colab.ipynb cells 1-2; OPENAI_API_KEY set.
 """
 
 from __future__ import annotations
@@ -87,6 +88,9 @@ def run_episode(c, args):
     (result, recorder); result has claimed/success/steps/reason/path_len/shortest/spl, where
     `claimed` is the robot's own belief and `success` is confirmed by the simulator. Does NOT
     stop the controller, so a metrics batch can reuse it across scenes."""
+    if args.brain == "vision" and args.depth != "neural":
+        raise SystemExit("--brain vision needs --depth neural: the map and distances GPT is shown "
+                         "must come from the depth model, never from the simulator.")
     c.reset(args.scene)
     sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
                               localizer=make_localizer(c, args.localize, args.odom_noise, args.vo))
@@ -278,7 +282,8 @@ def main() -> None:
     args = ap.parse_args()
     if not os.getenv("OPENAI_API_KEY"):
         raise SystemExit("Set OPENAI_API_KEY first.")
-    c = build_controller(args.scene, args.width, args.height, depth=True)
+    c = build_controller(args.scene, args.width, args.height, depth=args.depth == "thor",
+                         sim=args.sim)
     result, recorder = run_episode(c, args)
     print(f"[agent] RESULT: {result}")
     c.stop()

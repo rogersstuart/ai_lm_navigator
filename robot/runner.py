@@ -8,9 +8,17 @@ import argparse
 import math
 
 
-def build_controller(scene: str, width: int, height: int, depth: bool = False, fov: int = 90):
-    """Build an AI2-THOR Controller, preferring headless CloudRendering (Colab/GPU box).
-    `depth=True` enables event.depth_frame (needed by the mapping stack)."""
+def build_controller(scene: str, width: int, height: int, depth: bool = False, fov: int = 90,
+                     sim: str = "auto"):
+    """Build the simulator: AI2-THOR (headless CloudRendering on Colab/GPU box) or the same rooms in
+    MuJoCo (local, see robot/mujoco_sim.py). `depth=True` exposes the simulator's TRUE depth as
+    event.depth_frame -- only for oracle runs and for scoring the depth model."""
+    if sim == "auto":                      # AI2-THOR ships no ARM build
+        import platform
+        sim = "mujoco" if platform.machine().lower() in ("aarch64", "arm64") else "thor"
+    if sim == "mujoco":
+        from robot.mujoco_sim import MujocoController
+        return MujocoController(scene, width, height, fieldOfView=fov, renderDepthImage=depth)
     from ai2thor.controller import Controller
     try:
         from ai2thor.platform import CloudRendering
@@ -108,8 +116,9 @@ def make_depth_source(name: str, scale="ground"):
 
 
 def add_depth_arg(ap) -> None:
-    ap.add_argument("--depth", choices=["thor", "neural"], default="thor",
-                    help="depth back-end: thor=ground-truth oracle, neural=Depth-Anything V2")
+    ap.add_argument("--depth", choices=["neural", "thor"], default="neural",
+                    help="neural=Depth-Anything V2 on the camera image; thor=the simulator's true "
+                         "depth (refused by --brain vision: GPT only gets depth from a model)")
     ap.add_argument("--depth-scale", default="ground",
                     help="--depth neural scale: 'ground' (camera-height floor recovery) or a float")
 
@@ -165,6 +174,8 @@ def common_parser(description: str) -> argparse.ArgumentParser:
     """Switches shared by every entry point. Scripts add their own extras on top."""
     ap = argparse.ArgumentParser(description=description)
     ap.add_argument("--scene", default="FloorPlan10", help="iTHOR scene (kitchens: FloorPlan1-30)")
+    ap.add_argument("--sim", choices=["auto", "thor", "mujoco"], default="auto",
+                    help="auto = mujoco on ARM machines (no AI2-THOR build there), else thor")
     ap.add_argument("--target", default="Mug", help="target objectType")
     ap.add_argument("--width", type=int, default=640)   # small objects need pixels (mug ~6px@300)
     ap.add_argument("--height", type=int, default=640)

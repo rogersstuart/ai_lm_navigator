@@ -34,7 +34,8 @@ def main() -> None:
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
-    c = build_controller(args.scene, args.width, args.height, depth=True)
+    c = build_controller(args.scene, args.width, args.height, depth=args.depth == "thor",
+                         sim=args.sim)
     sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
                               localizer=make_localizer(c, args.localize, args.odom_noise, args.vo))
     grid = OccupancyGrid()
