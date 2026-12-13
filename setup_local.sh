@@ -5,6 +5,8 @@ cd "$(dirname "$0")"
 VENV="${NAV_VENV:-$HOME/.venvs/ai_lm_navigator}"
 [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
 "$VENV/bin/pip" install -q --upgrade pip
+# Without an NVIDIA GPU, get the CPU build of torch: the default one drags in ~4 GB of CUDA libraries.
+command -v nvidia-smi >/dev/null || "$VENV/bin/pip" install -q torch --index-url https://download.pytorch.org/whl/cpu
 "$VENV/bin/pip" install -q -r requirements-local.txt
 "$VENV/bin/python" tools/get_mujoco_scenes.py "${@:-FloorPlan10}"
 echo
