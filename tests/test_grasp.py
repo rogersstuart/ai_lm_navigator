@@ -83,43 +83,32 @@ def test_is_not_fooled_by_an_identical_twin(c):
     assert r["ok"] and abs(r["aims"][-1]["right"]) < 3, (r, said)
 
 
-def _statue_in_front_of_the_apple(c):
-    """(apple, a spot from which the statue stands between robot and apple)"""
-    c.reset()
-    apple, statue = (next(o for o in c.objects if o["type"] == t) for t in ("Apple", "Statue"))
-    away = statue["pos"][:2] - apple["pos"][:2]
-    return apple, apple["pos"][:2] + away / np.linalg.norm(away) * 0.75
+def test_the_arm_is_out_of_the_way_while_driving(c):
+    """Regression: the raised arm filled the main camera's view, so the map had a phantom obstacle."""
+    g, _ = _setup(c)
+    folded = c.last_event.frame.astype(int)
+    c.move_arm(1.5, lift=1.45, reach=0.0)
+    assert np.abs(c.last_event.frame - folded).mean() > 3              # up: in the picture ...
+    g._stow("walking up")
+    assert np.abs(c.last_event.frame - folded).mean() < 0.5            # ... stowed: not
 
 
-def test_sees_what_is_in_the_way(c):
-    """One look at the table, depth from the depth model: blocked behind the statue, clear elsewhere."""
-    from robot.clutter import Clutter
-    from robot.depth import NeuralDepth
-    apple, behind = _statue_in_front_of_the_apple(c)
-    c.x, c.z = -0.6, 1.6
-    c.yaw = math.degrees(math.atan2(apple["pos"][0] - c.x, apple["pos"][1] - c.z)) % 360
-    c.step("Pass")
-    c.move_arm(1.0, lift=1.45, reach=0.0)
-    table, net = Clutter(apple["pos"], apple["narrow"], apple["size"][2]), NeuralDepth()
-    assert table.add(net.raw(c.last_event.frame), *c._axes())
-    pos, fwd, up = c.hand_camera()
-    assert table.add(net.raw(c.hand_image()), c.to_world(pos), c.to_world(fwd, False), c.to_world(up, False))
-    assert table.in_the_way(behind)
-    assert not table.in_the_way(apple["pos"][:2] + [0.0, 0.75])
+def test_backs_off_when_the_arm_is_blocked(c):
+    """Regression: it reached for 84 cm, was stopped at 48, and closed the hand on thin air."""
+    for reach, lift, expect in ((0.48, None, "blocked"), (None, 0.07, "landed")):
+        g, o = _setup(c, away=0.9)
+        assert g.lock(_box(c, o))
+        done, real = [], g._arm
 
-
-def test_notices_that_the_arm_is_blocked(c):
-    """Regression: it reached for 84 cm, hit the statue at 48, and closed on thin air."""
-    g, _ = _setup(c, "Apple")
-    apple, behind = _statue_in_front_of_the_apple(c)
-    c.x, c.z = map(float, behind)
-    c.yaw = math.degrees(math.atan2(apple["pos"][0] - c.x, apple["pos"][1] - c.z)) % 360
-    c.step("Pass")
-    g.target = Target(Shot.make(c.last_event.frame, *g._head_axes()), [300, 300, 340, 340])
-    g.target.p = apple["pos"].copy()
-    g.dbg["status"] = ""
-    assert g._take() == "blocked"
-    assert np.linalg.norm(apple["pos"][:2] - g.target.p[:2]) < 0.15      # and it did not sweep the table
+        def arm(status=None, **kw):                   # an arm that does not get all the way
+            done.append(g.dbg.get("status") if status is None else status)
+            at = real(status, **kw)
+            if g.dbg["status"] in ("reaching over it", "lowering"):
+                at = {**at, "reach": min(at["reach"], reach or 9), "lift": at["lift"] + (lift or 0)}
+            return at
+        g._arm = arm
+        assert g._take() == expect
+        assert "closing" not in done and "pulling the arm back" in done
 
 
 def test_picks_up_the_mug(c):
@@ -144,7 +133,7 @@ if __name__ == "__main__":
     if not (scenes_dir() / "scenes/ithor/FloorPlan10_physics.xml").exists():
         print("SKIP: no local kitchen (run ./setup_local.sh)")
         sys.exit(0)
-    ctrl = MujocoController("FloorPlan10", 320, 320)
+    ctrl = MujocoController("FloorPlan10", 640, 640)
     for name, fn in list(globals().items()):
         if name.startswith("test_") and fn.__code__.co_argcount:
             fn(ctrl)

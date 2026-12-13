@@ -419,6 +419,8 @@ class Session:
             outcome = dict(ok=False, title="The run broke off", detail=explain(e))
         self.c.on_motion = self.c.on_photo = None
         self.live.cut()
+        if not live:
+            self.live.jump(self.c)                    # it stood still meanwhile: show where things are now
         self.live_on = True
         if film:
             self._set(status="saving the video")

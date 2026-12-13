@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 
-from robot.arm import LIFT, OPENING, REACH
+from robot.arm import LIFT, OPENING, REACH, STOWED
 from robot.clutter import Clutter
 from robot.perception import localize_box
 from robot.track import Shot, Target
@@ -191,13 +191,20 @@ class Grabber:
         if raw is None:
             return
         self._turn_to_it(8.0)
-        self._arm("looking what stands around it", lift=TOP, reach=0.0, open=OPENING, seconds=0.5)
         if close:
             self.views = []
         else:
+            self._stow()                              # a raised arm is in the middle of the main camera's view
             self.views.append((raw(self.c.last_event.frame), *self._head_axes()))
+        self._arm("looking what stands around it", lift=TOP, reach=0.0, open=OPENING, seconds=0.8)
         self.views.append((raw(self.c.hand_image()), *self._hand_axes(), True))
         self._map_table()
+
+    def _stow(self, status=None) -> None:
+        """Fold the arm for driving. (Raised, it stood in front of the main camera, and the map got an
+        obstacle right ahead of the robot wherever it went.)"""
+        if self.c.arm()["lift"] > STOWED + 0.03 or status:
+            self._arm(status, lift=STOWED, reach=0.0, seconds=1.0)
 
     def _map_table(self) -> None:
         w, h = self.target.size
@@ -358,7 +365,7 @@ class Grabber:
     def _walk_up(self) -> bool:
         """Drive to a standing place within reach that has not been tried yet, measuring again on the
         way if the first look was from afar. False if there is none left to try."""
-        self._arm("walking up", lift=TOP, reach=0.0, seconds=0.6)
+        self._stow("walking up")
         far, stalled, looked = self._away() > 2.2, 0, 0
         for _ in range(24):
             before = self.recorder.path_len
@@ -384,6 +391,7 @@ class Grabber:
             if far and self._away() < 1.9:
                 far = False
                 self._measure_again()
+                self._stow("walking up")
             stalled = stalled + 1 if moved < 0.1 else 0
             if (res["status"] == "arrived" or stalled >= 2) and self._away() < 1.1 and self._fresh_place():
                 break
@@ -418,9 +426,11 @@ class Grabber:
         self.log("  no good place on this side; going round to another one")
         self.dbg.update(status="going round to another side of it", goal=spot)
         before = self.recorder.path_len
+        self._stow()
         self.follower.goto(spot, max_actions=60, log=False, arrive_m=0.25, floor=True)
         self.dead.append(spot)                        # been there (or as near as one gets)
         self._look_at_table()
+        self._stow()
         for v in (-70, 140, -70):                     # what is the floor like here?
             self.recorder.step(self.c, "RotateRight" if v > 0 else "RotateLeft", degrees=abs(v))
             grid.update(self.sensor.read())

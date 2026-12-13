@@ -78,7 +78,10 @@ can't slide over to an identical twin. `robot/clutter.py`: height map of the tab
 (depth-model picture scaled so that the target comes out at its measured distance), used to choose the
 side from which the arm has a clear strip, BEFORE walking; ~90% right per standing spot from one look.
 `robot/grasp.py` ties it together and goes round the table if a side is blocked. Lessons: check the arm's
-own encoders (it once hit a statue and closed on air), and partly hidden targets are the hard case.
+own encoders (it once hit a statue and closed on air), and partly hidden targets are the hard case. Stow the
+arm while driving: raised, it blocks the main camera and the map gets a phantom obstacle. Known gaps: the
+table map misses thin things (that statue); light things in the way get pushed over, not noticed; long things lying crosswise (ladles) mostly fail.
+Old vs new grabber on 115 fresh starts in 11 kitchens: 78% -> 85% (before the stowing fix).
 
 **Drills (`robot/drills.py`, also "Test gripper" / "Test driving" in the app)**: one subsystem at a time,
 no GPT, the simulator hands over the box and referees. `python -m robot.drills grab FloorPlan10 --starts 2`.

@@ -26,7 +26,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from robot.arm import (CAMERA_UP, GRIP_AHEAD, LIFT, OPENING, PALM_AT_REST, REACH, STAGES, add_arm)
+from robot.arm import (CAMERA_UP, GRIP_AHEAD, LIFT, OPENING, PALM_AT_REST, REACH, STAGES, STOWED,
+                       add_arm)
 from robot.mujoco_render import VISUAL_GROUP, SceneCamera, arrange
 
 RADIUS, BOTTOM, TOP = 0.2, 0.08, 1.6                 # the robot's body (m)
@@ -357,10 +358,10 @@ class MujocoController:
     # --- the arm ------------------------------------------------------------------------
     def _fold_arm(self):
         d = self.d
-        d.joint("lift").qpos = 0.7
+        d.joint("lift").qpos = STOWED
         for side in ("left", "right"):
             d.joint(side).qpos = OPENING / 2
-        self._arm_goal = {"lift": 0.7, "reach": PALM_AT_REST + GRIP_AHEAD, "open": OPENING}
+        self._arm_goal = {"lift": STOWED, "reach": PALM_AT_REST + GRIP_AHEAD, "open": OPENING}
         self._command_arm()
 
     def _command_arm(self):

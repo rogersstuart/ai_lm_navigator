@@ -78,6 +78,8 @@ main { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); m
   font-size: 12.5px; white-space: nowrap; transform: translate(12px, -28px); }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; }
 .legend > span { display: inline-flex; align-items: center; gap: 6px; }
+.legend .seg { color: var(--ink); }
+.legend .seg label { height: 26px; padding: 0 9px; }
 .dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; flex: none; }
 
 .status { min-height: 54px; display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); }
@@ -120,6 +122,7 @@ main { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); m
 .loghead h2 { font-size: 15px; font-weight: 600; }
 .loghead select { margin-left: auto; height: 30px; max-width: 280px; }
 #log { overflow-y: auto; padding: 12px 16px 28px; overscroll-behavior: contain; }
+#log a { color: var(--robot); }
 .empty { color: var(--soft); max-width: 44ch; margin: 12vh auto 0; text-align: center; }
 .note { font-size: 13px; color: var(--soft); padding: 2px 0 2px 14px; border-left: 2px solid var(--line); margin-left: 4px; overflow-wrap: anywhere; }
 .ask { border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; overflow: hidden; }
@@ -351,7 +354,7 @@ function setMode() {
     : m === "grab" ? [robot, DOT("border:3px solid var(--target)", "What to pick up"), DOT("background:#1f9d5566", "It can be seen from here")]
     : [h("span", {}, "A click places the"), h("div", {class: "seg"}, ...["goal", "robot"].map(v => {
         const i = h("input", {type: "radio", name: "click", value: v}); i.checked = clickSets === v; i.onchange = () => { clickSets = v; };
-        return h("label", {style: "height:26px;padding:0 9px;color:var(--ink)"}, i, v); })), DOT("background:var(--robot-fill)", "Robot (drag to aim)"), DOT("border:3px solid #1f9d55", "Goal")];
+        return h("label", {}, i, v); })), DOT("background:var(--robot-fill)", "Robot (drag to aim)"), DOT("border:3px solid #1f9d55", "Goal")];
   $("legend").replaceChildren(...keys);
   localStorage.mode = m;
   if (room && S?.phase === "ready") {
@@ -543,7 +546,7 @@ $("go").onclick = go;
 new ResizeObserver(draw).observe(canvas);
 
 /* ------------------------------------------------ live ------------------------------------------------- */
-const VIEWS = {camera: "Camera", depth: "Estimated depth", map: "Its own map", hand: "Gripper camera", table: "Around the target (red = in the arm's way)"};
+const VIEWS = {camera: "Camera", depth: "Estimated depth", map: "Its own map", hand: "Gripper camera", table: "Table (red = in the way)"};
 $("views").append(...Object.entries(VIEWS).map(([n, label]) => h("figure", {},
   h("div", {class: "pic"}, h("img", {alt: label, "data-view": n, hidden: ""})), h("figcaption", {}, label))));
 function showViews() {
@@ -681,9 +684,12 @@ $("runs").onchange = e => { showRun = e.target.value || null; showLog(); };
 async function showLog() {
   const id = showRun || S.run, live = id === S.run, version = live ? S.log_version : 0;
   if (!id) {
-    if (shown.id !== "none") {
-      $("log").replaceChildren(h("p", {class: "empty"}, "Every question the robot asks GPT will appear here, with the pictures it sent and the answer it got."));
-      $("totals").textContent = ""; shown = {id: "none", version: 0, items: []};
+    if (shown.id !== "none" || shown.mode !== mode()) {
+      $("logname").textContent = mode() === "find" ? "Prompt log" : "Test results";
+      $("log").replaceChildren(h("p", {class: "empty"}, mode() === "find"
+        ? "Every question the robot asks GPT will appear here, with the pictures it sent and the answer it got."
+        : "Each test will appear here: whether it worked, why not, and what the robot reported. GPT is not used, so tests cost nothing."));
+      $("totals").textContent = ""; shown = {id: "none", mode: mode(), version: 0, items: []};
     }
     return;
   }

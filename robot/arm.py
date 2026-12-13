@@ -12,6 +12,7 @@ from __future__ import annotations
 
 STAGES, STROKE = 3, 0.25                              # telescope: 3 moving stages of 0.25 m
 LIFT = (0.35, 1.45)                                   # hand height above the floor (m)
+STOWED = 0.70                                         # hand height for driving: out of the main camera's view
 OPENING = 0.12                                        # widest gap between the fingers (m)
 PALM_AT_REST = 0.07                                   # palm, forward of the robot's centre, folded
 GRIP_AHEAD = 0.065                                    # middle of the finger pads, ahead of the palm
