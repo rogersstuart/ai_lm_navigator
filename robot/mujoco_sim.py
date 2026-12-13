@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from robot.mujoco_render import VISUAL_GROUP, SceneCamera
+from robot.mujoco_render import VISUAL_GROUP, SceneCamera, arrange
 
 RADIUS, BOTTOM, TOP = 0.2, 0.08, 1.6                 # the robot's body (m)
 CAM_HEIGHT, BODY_HEIGHT = 1.576, 0.9                 # same as AI2-THOR's default agent
@@ -58,6 +58,7 @@ class MujocoController:
                 raise FileNotFoundError(f"{scene} is not downloaded ({xml}). Run:  "
                                         f"python tools/get_mujoco_scenes.py {scene}")
             spec = mujoco.MjSpec.from_file(str(xml))
+            arrange(spec, scene)
             body = spec.worldbody.add_body(name="robot")
             body.add_geom(name="robot", type=mujoco.mjtGeom.mjGEOM_CYLINDER, group=5,
                           size=[RADIUS, (TOP - BOTTOM) / 2, 0], contype=0, conaffinity=0)

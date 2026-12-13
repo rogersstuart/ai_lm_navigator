@@ -338,11 +338,12 @@ class VisionAgent:
         self.dbg.update(frame=last.frame, dets=last.dets, surfaces=last.surfaces)
 
     # --- acting ---------------------------------------------------------------
-    def _drive(self, goal, arrive_m) -> str:
-        """Drive toward a world point for a short stretch, then report back so GPT looks again."""
+    def _drive(self, goal, arrive_m, thing: bool = False) -> str:
+        """Drive toward a world point for a short stretch, then report back so GPT looks again.
+        For a `thing` (as opposed to a spot on the floor), drive to open floor beside it."""
         self.dbg["goal"] = goal
         start = self.recorder.path_len
-        res = self.follower.goto(goal, max_actions=12, log=False, arrive_m=arrive_m)
+        res = self.follower.goto(goal, max_actions=12, log=False, arrive_m=arrive_m, beside=thing)
         self.dbg["nav"] = res["status"]
         moved = self.recorder.path_len - start
         p = self.sensor.read().pose
@@ -353,7 +354,7 @@ class VisionAgent:
         what = {"arrived": "arrived", "timeout": "still on the way",
                 "no_path": "that is as close as the map allows",
                 "stuck": "kept bumping into something"}[res["status"]]
-        return f"{what}; moved {moved:.1f} m, {res['dist']:.1f} m from the goal"
+        return f"{what}; moved {moved:.1f} m, {dist:.1f} m from the goal"
 
     def _act(self, r) -> str:
         """Execute one decision. Returns a plain-language result for the next turn."""
@@ -372,11 +373,12 @@ class VisionAgent:
                                            and t.box[1] - 0.03 <= y <= t.box[3] + 0.03)
             if on_target:                             # one glance may measure a chair in FRONT of the
                 # target; the position triangulated from several views doesn't, so prefer it
-                return self._drive(self.memory.trusted_position(self.target) or det.world_xz, 1.1)
+                return self._drive(self.memory.trusted_position(self.target) or det.world_xz, 1.1,
+                                   thing=True)
             return self._drive(det.world_xz, 0.35)
         if a == "go_to_object":
             xz = self.memory.find(r["object"]) if r.get("object") else None
-            return self._drive(xz, 0.9) if xz else f"invalid: no remembered object {r.get('object')!r}"
+            return self._drive(xz, 0.9, thing=True) if xz else f"invalid: no remembered object {r.get('object')!r}"
         if a == "explore":
             n = r.get("frontier")
             if not (isinstance(n, int) and 1 <= n <= len(self.frontiers)):
@@ -431,13 +433,10 @@ class VisionAgent:
         self.recorder.frames.extend([self.recorder.debug_compose(v.frame.rgb)] * 4)
 
     def _close_in(self) -> str:
-        """The target is confirmed but out of reach: drive up to it."""
-        goal, out = self.memory.trusted_position(self.target) or self._target_view().target.world_xz, ""
-        for _ in range(3):
-            out = self._drive(goal, 0.8)
-            if self.dbg.get("nav") != "timeout":
-                break
-        return out
+        """The target is confirmed but out of reach: walk ONE leg toward it, then look again. Its
+        distance from a single glance can be well off, so it must be re-measured on the way."""
+        goal = self.memory.trusted_position(self.target) or self._target_view().target.world_xz
+        return self._drive(goal, 0.8, thing=True)
 
     def _check_target(self) -> str | None:
         """Zoom in on the claimed target and have it identified. None if it is the target, else

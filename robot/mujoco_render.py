@@ -129,6 +129,67 @@ def _sky(size=64):
     return np.concatenate(faces).astype(np.uint8)
 
 
+# Objects the original rooms hide (this mug is down in the sink, behind a cooking pot): put them where
+# a person would expect to see them. {room: {object: the thing to stand it next to}}
+PLACE_BESIDE = {"FloorPlan10": {"Mug": "CoffeeMachine"}}
+_BODY = {"Mug": "mug_", "CoffeeMachine": "coffeemaker_"}        # body-name prefixes in the scene files
+
+
+def arrange(spec, room: str) -> None:
+    """Apply PLACE_BESIDE to an MjSpec, in place: stand the object on the same surface as its
+    neighbour, clear of everything else. Both the renderer and the simulator must call this."""
+    import mujoco
+    todo = PLACE_BESIDE.get(room, {})
+    if not todo:
+        return
+    m = spec.compile()
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+
+    def find(kind):
+        """(body id, lowest corner, highest corner) from the real mesh points."""
+        b = next(b for b in range(m.nbody) if m.body_parentid[b] == 0
+                 and m.body(b).name.startswith(_BODY[kind]))
+        pts = []
+        for g in np.flatnonzero((m.geom_group == VISUAL_GROUP) & (m.body_rootid[m.geom_bodyid] == b)):
+            k = m.geom_dataid[g]
+            v = m.mesh_vert[m.mesh_vertadr[k]:m.mesh_vertadr[k] + m.mesh_vertnum[k]]
+            pts.append(v @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g])
+        pts = np.concatenate(pts)
+        return b, pts.min(0), pts.max(0)
+
+    group = np.array([k == VISUAL_GROUP for k in range(6)], np.uint8)
+    hit = np.zeros(1, np.int32)
+    for thing, neighbour in todo.items():
+        b, lo, hi = find(thing)
+        _, nlo, nhi = find(neighbour)
+        r = max(hi[0] - lo[0], hi[1] - lo[1]) / 2 + 0.03
+        footprint = [(u, v) for u in np.linspace(-r, r, 7) for v in np.linspace(-r, r, 7)]
+
+        def surface(x, y):
+            """Height of the first thing below (x, y), seen from above the neighbour."""
+            top = nhi[2] + 0.1
+            return top - mujoco.mj_ray(m, d, np.array([x, y, top]), np.array([0, 0, -1.0]),
+                                       group, 1, b, hit)
+
+        best = None
+        for dist in np.arange(0.1, 0.8, 0.03):       # nearest clear, flat patch of the same surface
+            for a in np.arange(0, 2 * math.pi, math.pi / 12):
+                x = (nlo[0] + nhi[0]) / 2 + dist * math.cos(a)
+                y = (nlo[1] + nhi[1]) / 2 + dist * math.sin(a)
+                z = surface(x, y)
+                if abs(z - nlo[2]) < 0.03 and all(abs(surface(x + u, y + v) - z) < 0.006
+                                                  for u, v in footprint):
+                    best = (x, y, z)
+                    break
+            if best:
+                break
+        if best is None:
+            raise RuntimeError(f"{room}: no room for the {thing} beside the {neighbour}")
+        shift = np.array(best) - [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2]]
+        spec.body(m.body(b).name).pos = m.body_pos[b] + shift
+
+
 def relight(spec):
     """Edit an MjSpec in place: sky, sun, lamps, ambient light, surface properties, quality."""
     import mujoco
@@ -263,7 +324,9 @@ class _Filament:
         from mujoco.rendering.filament.model_scene import ModelScene
         from mujoco.rendering.filament.renderer import Renderer, View
         self._rf, self._view_cls = mjrf, View
-        m = relight(mujoco.MjSpec.from_file(xml)).compile()
+        spec = mujoco.MjSpec.from_file(xml)
+        arrange(spec, os.path.basename(xml).replace("_physics.xml", ""))
+        m = relight(spec).compile()
         d = mujoco.MjData(m)
         mujoco.mj_forward(m, d)
         ctx = mjrf.Context(mjrf.ContextConfig(graphics_api=mjrf.GraphicsApi.GRAPHICS_API_OPENGL))

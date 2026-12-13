@@ -81,6 +81,61 @@ class Planner:
             i = j
         return out
 
+    def is_blocked(self, world) -> bool:
+        """Is this point on (or too close to) a known obstacle?"""
+        g = self.grid
+        if g.origin is None:
+            return False
+        c, r = g.world_to_cell(*world)
+        return 0 <= r < g.n and 0 <= c < g.n and bool(self._layers()[0][r, c])
+
+    def standing_spot(self, start_world, object_world, near: float = 0.45, far: float = 1.0):
+        """Where to stand to be next to an object: the cheapest-to-reach KNOWN open floor `near`..`far`
+        metres from it. If no known floor is that close yet, the known floor that gets closest
+        (then look again from there); None if the robot is already as close as it can get.
+
+        Planning to the object itself goes wrong: it sits on a counter (blocked), so the only
+        "route" is through unexplored space behind the wall, and the robot sets off round the
+        outside of the house. This never leaves floor the robot has actually seen."""
+        g = self.grid
+        if g.origin is None:
+            return None
+        blocked, unknown = self._layers()
+        c0, r0 = g.world_to_cell(*start_world)
+        oc, or_ = g.world_to_cell(*object_world)
+        if not (0 <= r0 < g.n and 0 <= c0 < g.n):
+            return None
+        self._free_footprint(blocked, r0, c0)
+        cost, heap = {(r0, c0): 0.0}, [(0.0, (r0, c0))]
+        best, best_score = None, math.inf
+        here = math.hypot(r0 - or_, c0 - oc) * g.res
+        nearest, nearest_score = None, here - 0.3     # must be a real improvement on staying put
+        while heap:
+            d, (r, c) = heapq.heappop(heap)
+            if d > cost[(r, c)]:
+                continue
+            if d * g.res >= best_score:               # everything from here on is farther away
+                break
+            away = math.hypot(r - or_, c - oc) * g.res
+            if near <= away <= far:
+                score = d * g.res + 2.0 * max(0.0, away - 0.7)    # short walk, but properly close
+                if score < best_score:
+                    best, best_score = (r, c), score
+            elif away > far and away + 0.3 * d * g.res < nearest_score:
+                nearest, nearest_score = (r, c), away + 0.3 * d * g.res
+            for dr, dc, base in _NEI:
+                nr, nc = r + dr, c + dc
+                # (the floor right around the robot is out of its own view, so allow unknown there)
+                if not (0 <= nr < g.n and 0 <= nc < g.n) or blocked[nr, nc] or (
+                        unknown[nr, nc] and math.hypot(nr - r0, nc - c0) * g.res > 1.8):
+                    continue
+                nd = d + base
+                if nd < cost.get((nr, nc), math.inf):
+                    cost[(nr, nc)] = nd
+                    heapq.heappush(heap, (nd, (nr, nc)))
+        best = best or nearest
+        return g.cell_to_world(best[1], best[0]) if best else None
+
     def plan(self, start_world, goal_world):
         """A* from start to goal (world (x,z)). Returns a string-pulled list of world waypoints
         ending at the goal, or at the nearest REACHABLE cell if the goal is blocked/unreachable;

@@ -41,21 +41,31 @@ class Follower:
         return self._step("RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45.0))
 
     def goto(self, goal_world, max_actions: int = 80, log: bool = True,
-             arrive_m: float | None = None) -> dict:
+             arrive_m: float | None = None, beside: bool = False) -> dict:
+        """Drive to a spot on the floor. With `beside`, or when the goal turns out to be ON an
+        obstacle (something on a counter), drive to open floor next to it instead; that standing
+        spot is re-chosen at every replan, because the first one is picked before the counter has
+        been properly seen."""
         arrive_m = self.arrive_m if arrive_m is None else arrive_m
         stuck, path, since_replan, state, wi = 0, None, 99, "ALIGN", 1
+        spot = None
         for i in range(max_actions):
             f = self.sensor.read()
             cur = (f.pose.x, f.pose.z)
             dist = math.dist(cur, goal_world)
-            if dist <= arrive_m:
+            if dist <= arrive_m or (spot is not None and math.dist(cur, spot) <= 0.25):
                 if log:
                     print(f"  goto: arrived ({dist:.2f} m) in {i} actions")
                 return {"status": "arrived", "actions": i, "dist": dist}
 
             # Replan only every few steps (chasing a per-step-jittering path makes it weave).
             if path is None or since_replan >= 4:
-                path = self.planner.plan(cur, goal_world)
+                spot = None
+                if beside or self.planner.is_blocked(goal_world):
+                    spot = self.planner.standing_spot(cur, goal_world)
+                    if spot is None:                  # never detour through the unknown for an object
+                        return {"status": "no_path", "actions": i, "dist": dist}
+                path = self.planner.plan(cur, spot or goal_world)
                 self.last_path = path
                 since_replan = 0
                 wi = 1

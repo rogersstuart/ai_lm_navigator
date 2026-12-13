@@ -50,7 +50,30 @@ def test_aborts_after_retries():
     assert res["status"] == "stuck" and f.calls == 3     # initial + 2 retries, then give up
 
 
+def test_object_on_a_counter_is_approached_from_the_floor_not_from_behind():
+    """Regression: the cup on a wall-side counter was 'reachable' only through unexplored space
+    behind the wall, so the robot turned away from it and drove into a corner."""
+    import math
+    from robot.mapping import OccupancyGrid
+    from robot.planner import Planner
+    g = OccupancyGrid(size_m=8.0, res_m=0.05)
+    g.origin = (0.0, 0.0)
+    def fill(x0, z0, x1, z1, v):
+        a, b = g.world_to_cell(x0, z0), g.world_to_cell(x1, z1)
+        g.log[a[1]:b[1], a[0]:b[0]] = v
+    fill(-2, -2, 1, 2, -3.0)                          # known open floor ...
+    fill(1, -2, 1.6, 2, 5.0)                          # ... a counter along the wall; unknown behind it
+    p, cup = Planner(g), (1.3, 0.0)
+    spot = p.standing_spot((-1.0, 1.0), cup)
+    assert spot[0] < 0.85 and 0.45 <= math.dist(spot, cup) <= 1.0, spot
+    assert all(x < 1.0 for x, _ in p.plan((-1.0, 1.0), spot))
+    far = p.standing_spot((-1.0, 1.0), (3.0, 0.0))    # misjudged as beyond the wall: still stay inside
+    assert far[0] < 1.0 and math.dist(far, (3.0, 0.0)) < math.dist((-1.0, 1.0), (3.0, 0.0))
+    assert p.standing_spot(far, (3.0, 0.0)) is None   # as close as it gets -> stop, look again
+
+
 if __name__ == "__main__":
+    test_object_on_a_counter_is_approached_from_the_floor_not_from_behind()
     test_recovers_then_arrives()
     test_aborts_after_retries()
     print("OK: all navigator tests pass")
