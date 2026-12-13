@@ -1,49 +1,55 @@
-"""The grabbing subsystem: "pick up what is in THIS box". It gets one box in one picture and does the
-rest alone -- no language model. The depth model shows what is around the target; its exact place is measured.
+"""The grabbing subsystem: "pick up what is in THIS box". One box in one picture comes in; everything else
+is decided here with standard robotics methods. No language model anywhere.
 
-    lock on to the box -> measure how far away the thing is, by moving the gripper camera up and down ->
-    map what stands around it, and choose the side from which the arm has a clear way (robot/clutter.py) ->
-    walk there, round the table if need be -> measure again from close by, on the same line of sight ->
-    reach over, lower, close, lift -> check the finger gap
+    measure   exact place of the thing: the box gives the line of sight, pictures from several known
+              positions of the gripper camera give the distance along it          robot/track.py
+    observe   a 3D map of what stands around it: the arm moves its camera sideways, two pictures give
+              true distances (stereo), the depth model fills in plain surfaces    robot/stereo.py, space.py
+    choose    every spot on the floor x every way to hold it: which are possible?  robot/stand.py
+              Go to the best. If it turns out not to work, the next best is already known.
+    look down from above the thing: its exact outline, which way it lies, how wide it is
+    move      a collision-free path for the arm (OMPL, RRT-Connect), the last bit in a straight line;
+              the arm feels if it is stopped                                       robot/motion.py
 
-Whoever calls it decides WHAT to grab; HOW is decided here. It reports failure honestly: could not
-measure it, can't reach it from any side, or closed on nothing.
+It reports failure honestly: could not measure it, no side is possible, or closed on nothing.
 """
 
 from __future__ import annotations
 
 import math
 
+import cv2
 import numpy as np
 
-from robot.arm import LIFT, OPENING, REACH, STOWED
-from robot.clutter import Clutter
+from robot import arm, motion, stereo
 from robot.perception import localize_box
+from robot.space import Space
+from robot.stand import MARGIN, Thing, grasps, room, search, to_map, to_robot, ways
 from robot.track import Shot, Target
 
-OVER = 0.16                                           # carry the hand this far above the grab height
-SPARE = 0.04                                          # how much wider than the thing the hand opens
-TOP = LIFT[1]                                         # hand height while walking: best view
+FRONT = 0.36                                          # the hand this far ahead for taking pictures
 
 
 class Grabber:
+    TRIES = 8                                         # standing places
+
     def __init__(self, c, sensor, follower, recorder, dbg=None, log=print) -> None:
         self.c, self.sensor, self.follower, self.recorder = c, sensor, follower, recorder
         self.dbg = dbg if dbg is not None else {}
         self.log = log
         self.target: Target | None = None
-        self.views: list = []                         # depth pictures of the table: (depth, pos, fwd, up)
-        self.clutter: Clutter | None = None
-        self.end_on = None                            # direction a long thing was seen from crosswise
-        self.strict = True                            # only stand where the arm's way looks clear
+        self.thing: Thing | None = None
+        self.space: Space | None = None
+        self.views: list = []                         # (depth, pos, fwd, up, own arm, trust or None)
+        self.outline = None                           # (angle, length, width) seen from above
+        self.tried: list = []                         # places that did not work
 
     # --- filming --------------------------------------------------------------------
     def _film(self) -> None:
         if self.recorder.debug_compose is None:
             return
         from PIL import Image, ImageDraw
-        hand, main = (Image.fromarray(p).resize((320, 320)) for p in
-                      (self.c.hand_image(), self.c.last_event.frame))
+        hand, main = (Image.fromarray(p).resize((320, 320)) for p in (self.c.hand_image(), self.c.last_event.frame))
         out = Image.fromarray(self.c.outside_image()).resize((640, 640)).crop((0, 130, 640, 450))
         im = Image.new("RGB", (640, 704), (15, 15, 15))
         im.paste(main, (0, 0))
@@ -55,30 +61,91 @@ class Grabber:
             d.text(xy, t, fill=(0, 255, 0))
         self.recorder.frames.append(np.asarray(im))
 
-    def _arm(self, status=None, **kw):
-        if status:
-            self.dbg["status"] = status
-        return self.c.move_arm(film=self._film if self.recorder.debug_compose else None, **kw)
-
-    # --- pictures with known camera positions -------------------------------------------
-    def _world(self, v, point=True):
-        """(right, forward, up) from the robot's centre -> map coordinates, by its own position."""
-        x, z, yaw = self.sensor.pose_now()
-        a = math.radians(yaw)
-        return np.array([v[0] * math.cos(a) + v[1] * math.sin(a) + x * point,
-                         -v[0] * math.sin(a) + v[1] * math.cos(a) + z * point, v[2]])
+    # --- where things are ----------------------------------------------------------------
+    def _at(self):
+        """(x, y, yaw) of the robot, by its own estimate."""
+        return tuple(float(v) for v in self.sensor.pose_now())
 
     def _hand_axes(self):
+        at = self._at()
         pos, fwd, up = self.c.hand_camera()
-        return self._world(pos), self._world(fwd, False), self._world(up, False)
+        return to_map(pos, at), to_map(fwd, at, False), to_map(up, at, False)
 
     def _head_axes(self):
-        return (self._world([0, 0, self.sensor.cam_height]), self._world([0, 1, 0], False),
+        at = self._at()
+        return (to_map(np.array([0, 0, self.sensor.cam_height]), at), to_map(np.array([0, 1.0, 0]), at, False),
                 np.array([0, 0, 1.0]))
 
+    def _away(self) -> float:
+        return math.dist(self._at()[:2], self.target.p[:2])
+
+    def _turn_to(self, point, tolerance=0.5) -> None:
+        x, y, yaw = self._at()
+        turn = (math.degrees(math.atan2(point[0] - x, point[1] - y)) - yaw + 180) % 360 - 180
+        self._turn(turn, tolerance)
+
+    def _turn(self, turn, tolerance=0.5) -> None:
+        if abs(turn) > tolerance:
+            self.recorder.step(self.c, "RotateRight" if turn > 0 else "RotateLeft", degrees=abs(turn))
+
+    # --- moving the arm ----------------------------------------------------------------------
+    def _run(self, path, times, status=None, **kw):
+        if status:
+            self.dbg["status"] = status
+        return self.c.move_arm(path, times, film=self._film if self.recorder.debug_compose else None, **kw)
+
+    def _here(self) -> Space:
+        """The map the arm plans in: around the target if that is near, else of what is in front of us."""
+        if self.space is not None and self._away() < 1.25:
+            return self.space
+        x, y, yaw = self._at()
+        ahead = to_map(np.array([0, 0.45, 0]), (x, y, yaw))
+        space, f = Space(ahead), self.sensor.read()
+        pos, fwd, up = self._head_axes()
+        space.add(f.depth, pos, fwd, up, mask=self._own_arm(pos, fwd, up, f.depth.shape))
+        return space
+
+    def _arm_to(self, q, gap=0.0, status=None, space=None) -> bool:
+        """Move to joints `q` by a collision-free path. False if there is none or it was stopped."""
+        now = self.c.arm()
+        space, at, wide = space or self._here(), self._at(), max(gap, now["open"])
+        way = motion.path(space, now["q"], q, at, gap=wide)
+        if way is None:
+            self.log(f"  no path for the arm (room where it is {room(space, now['q'], at, wide) * 100:.0f} cm, "
+                     f"where it should go {room(space, q, at, wide) * 100:.0f} cm)")
+            return False
+        path, times = motion.timed(way)
+        if self._run(path, times, status, open=gap, seconds=0.25, give=1.5)["stopped"] is None:
+            return True
+        self.log("  the arm touched something on the way")
+        return False
+
+    def _stow(self) -> None:
+        if np.abs(self.c.arm()["q"] - arm.STOWED).max() > 0.05 and not self._arm_to(arm.STOWED, status="folding the arm"):
+            # No free way on the map (it is not perfect): up first, then fold, feeling the way.
+            q = self.c.arm()["q"]
+            up = q.copy()
+            up[0] = arm.HIGH[0]
+            path, times = motion.timed(np.array([q, up, np.r_[up[0], arm.STOWED[1:]], arm.STOWED]), 0.7)
+            self._run(path, times, seconds=0.2, open=0.0)
+
+    # --- pictures --------------------------------------------------------------------------------
+    def _own_arm(self, pos, fwd, up, shape):
+        """Pixels of a picture in which the robot sees its own arm (known from the joints)."""
+        now = self.c.arm()
+        c, r = arm.balls(now["q"], now["open"])
+        R = np.stack([np.cross(fwd, up), -np.asarray(up), fwd])
+        q = (to_map(c, self._at()) - pos) @ R.T
+        mask = np.zeros(shape, np.uint8)
+        f = shape[1] / 2
+        for (x, y, z), radius in zip(q, r):
+            if z > 0.03:
+                cv2.circle(mask, (int(f * x / z + f), int(f * y / z + shape[0] / 2)), int(f * (radius + .012) / z) + 2, 1, -1)
+        return mask.astype(bool)
+
     def _shot(self, near: float, far: float) -> Shot:
-        """Gripper-camera picture, zoomed in as far as possible while the target stays in it wherever it
-        is between `near` and `far` on its line of sight."""
+        """Gripper-camera picture, zoomed in as far as possible while the target stays in it wherever it is
+        between `near` and `far` on its line of sight."""
         pos, fwd, up = self._hand_axes()
         right, seen = np.cross(fwd, up), []
         size = max(*self.target.box[2:] - self.target.box[:2]) / self.target.ref.f
@@ -94,12 +161,15 @@ class Grabber:
             half = float(np.clip((hi - lo).max() / 2, 0.08, 0.5))
             x, y = np.clip((lo + hi) / 2, half, 1 - half)
             win = (x - half, y - half, x + half, y + half)
+        return Shot.make(self._hand_picture(win), pos, fwd, up, win)
+
+    def _hand_picture(self, win=(0.0, 0.0, 1.0, 1.0)):
         pic = self.c.hand_image(win)
         if self.recorder.show:
             self.recorder.show(hand=pic)
-        return Shot.make(pic, pos, fwd, up, win)
+        return pic
 
-    # --- knowing exactly where it is -----------------------------------------------------
+    # --- 1. measure: exactly where is it? ------------------------------------------------------------
     def lock(self, box) -> bool:
         """`box` = [x0, y0, x1, y1] (0..1) in the fixed camera's CURRENT picture."""
         x0, y0, x1, y1 = box
@@ -109,35 +179,74 @@ class Grabber:
         pic = self.c.zoom_image(win)
         n = pic.shape[0] / (2 * half)
         ref = Shot.make(pic, *self._head_axes(), win)
-        t = self.target = Target(ref, [(x0 - win[0]) * n, (y0 - win[1]) * n,
-                                       (x1 - win[0]) * n, (y1 - win[1]) * n])
-        # Roughly how far? Only to know where to point and zoom the gripper camera.
-        det = localize_box(box, "target", self.sensor.read())
+        t = self.target = Target(ref, [(x0 - win[0]) * n, (y0 - win[1]) * n, (x1 - win[0]) * n, (y1 - win[1]) * n])
+        det = localize_box(box, "target", self.sensor.read())         # roughly how far, to point the camera
+        self._take_head_view()                        # (before the arm gets into the picture)
         flat = math.hypot(t.line[0], t.line[1])
         guess = float(np.clip(det.distance / flat, 0.6, 5.0)) if det is not None else None
-        tries = [(0.55 * guess, 1.8 * guess)] if guess else []
-        for near, far in (*tries, (0.6, 5.0)):
+        for near, far in ([(0.55 * guess, 1.8 * guess)] if guess else []) + [(0.6, 5.0)]:
             if self._measure(near, far):
                 t.slack = 0.03 + 0.05 * t.distance
-                return True
-        if guess is None:
-            return False
-        t.p, t.slack = t.at(guess), 0.35 * guess      # too plain or shiny from here: try from closer
-        t.unsure = True
-        self.log(f"  using the depth model's rough distance for now: {guess * flat:.1f} m")
+                break
+        else:
+            if guess is None:
+                return False
+            t.p, t.slack, t.unsure = t.at(guess), 0.35 * guess, True
+            self.log(f"  using the depth model's rough distance for now: {guess * flat:.1f} m")
+        self._know()
         return True
 
+    def _stations(self, distance: float) -> list:
+        """Joint poses from which to photograph the target, the hand in front of the robot. The first two look
+        the same way, one to the right of the other: a stereo pair. The others are higher and lower."""
+        t, at = self.target, self._at()
+        aim = to_robot(t.at(distance), at)
+        flat = math.hypot(t.line[0], t.line[1])
+        level = float(aim[2]) + max(math.hypot(aim[0], aim[1]) - FRONT, 0.1) * -t.line[2] / flat
+        out = []
+        for high in (float(np.clip(level + 0.10, 0.80, 1.28)), 1.05, 1.20):       # (if there is a shelf in the way)
+            for ahead in (FRONT, 0.24):
+                out = []
+                middle = aim - np.array([0.0, ahead, high - 0.06])
+                for k, (x, z) in enumerate(((-0.09, high - 0.06), (0.09, high - 0.06), (0.0, high + 0.08),
+                                            (0.0, high - 0.22), (0.0, high - 0.34))):
+                    grip = np.array([x, ahead, max(z, 0.62)])
+                    look = middle if k < 2 else aim - grip
+                    look = look / np.linalg.norm(look)
+                    s = arm.inverse(grip, look, np.array([look[1], -look[0], 0.0]) / math.hypot(look[0], look[1]))[0]
+                    s = s[~np.isnan(s[:, 0])]
+                    s = s[arm.self_clearance(s) > 0.01] if len(s) else s
+                    if len(s):
+                        last = out[-1] if out else self.c.arm()["q"]
+                        out.append(s[np.argmin(np.abs(s - last).max(1))])
+                    elif k < 2:
+                        break
+                else:
+                    if room(self._here(), np.array(out[:2]), at, 0.0).min() > 0.005:
+                        return out
+        return out
+
     def _measure(self, near: float, far: float, pushed: float = 0.0) -> bool:
-        """Photograph the target from several heights and work out its distance, which is somewhere in
-        `near`..`far` along the line of sight. `pushed`: it may have moved aside by so much."""
-        t = self.target
-        height = float(t.p[2]) if t.p is not None else 0.95
-        shots = []
-        for lift in self._camera_heights(height, (near + far) / 2):
-            self._arm("measuring: same thing, different camera heights", reach=0.0, open=OPENING, seconds=0.5,
-                      lift=lift)
-            shots.append(self._shot(near, far))
-        ok = t.recentre(shots, pushed) if pushed else t.measure(shots, near, far)
+        """Photograph the target from several places and work out its distance, which is somewhere in
+        `near`..`far` along the line of sight. `pushed`: it may have moved aside by so much. The first two
+        pictures also show, in stereo, what is around it."""
+        t, shots, pair = self.target, [], []
+        here = self._here()
+        for k, q in enumerate(self._stations(t.distance if t.p is not None else (near + far) / 2)):
+            if self._arm_to(q, 0.0, "measuring: pictures from several places", here):
+                shots.append(self._shot(near, far))
+                if k < 2:
+                    pair.append((self._hand_picture(), *self._hand_axes()))
+        seen = len(pair) == 2 and self._add_stereo(*pair)
+        if len(shots) < 3 and not seen:
+            self.log(f"  no room here to photograph it from several places ({len(shots)} worked)")
+            return False
+        ok = len(shots) >= 3 and (t.recentre(shots, pushed) if pushed else t.measure(shots, near, far))
+        if not ok and seen and not pushed:
+            d = self._stereo_distance(near, far)      # the second method: what does stereo see there?
+            if d is not None and (t.p is None or t.unsure or abs(d - t.distance) < t.slack):
+                t.p, t.unsure, ok = t.at(d + 0.25 * float((t.box[2] - t.box[0]) * d / t.ref.f)), False, True
+                self.log("  (by stereo)")
         if ok:
             w, h = t.size
             self.log(f"  measured: {self._away():.2f} m away, {t.p[2]:.3f} m high, about "
@@ -146,334 +255,354 @@ class Grabber:
             self.log(f"  could not measure it (match {t.quality:.2f})")
         return ok
 
-    def _camera_heights(self, height: float, distance: float) -> list[float]:
-        """Five heights of the hand from which to photograph the target (`height` = how high it is,
-        `distance` = roughly how far along the line of sight). They are chosen to look at it at about the
-        same downward angle as the original picture did: from steeper above, a cup looks different."""
-        t = self.target
-        flat = math.hypot(t.line[0], t.line[1])
-        away = (distance * flat if t.p is None else self._away()) - 0.12           # the camera is ahead
-        middle = height + away * -t.line[2] / flat
-        span = float(np.clip(0.2 * away, 0.16, 0.4))  # enough up and down to tell the distance
-        top = min(middle + span / 2, TOP)
-        low = max(top - span, height + 0.1, LIFT[0])
-        return [float(h) for h in np.linspace(min(max(top, low + span), TOP), min(low, TOP), 5)]
+    def _stereo_distance(self, near, far) -> float | None:
+        """Follow the line of sight through the newest stereo picture until it meets a surface."""
+        depth, pos, fwd, up, own, trust = self.views[-1]
+        R, f = np.stack([np.cross(fwd, up), -np.asarray(up), fwd]), depth.shape[1] / 2
+        for d in np.arange(near, far, 0.01):
+            x, y, z = R @ (self.target.at(d) - pos)
+            u, v = int(f * x / max(z, .05) + f), int(f * y / max(z, .05) + f)
+            if z < 0.15 or not (2 <= u < depth.shape[1] - 2 and 2 <= v < depth.shape[0] - 2) or own[v, u]:
+                continue
+            here = float(np.median(depth[v - 2:v + 3, u - 2:u + 3]))
+            if z >= here:
+                # It must be a surface met there, not the edge of something nearer the line slips behind.
+                return float(d) if z - here < 0.05 and trust[v, u] > 0.5 else None
+        return None
 
-    def _measure_again(self, pushed: float = 0.0) -> bool:
-        """From here, within what is already known. Keeps the old position if that was good enough."""
-        self._turn_to_it(2.0)
-        t = self.target
-        d = t.distance
-        if self._measure(max(d - t.slack, 0.2), d + t.slack, pushed):
-            t.slack = 0.03 + 0.02 * self._away()
-            return True
-        return t.slack <= 0.16 and not pushed
-
-    def _relative(self):
-        """(distance, degrees to the right) of the target from the robot's centre and nose."""
-        x, z, yaw = self.sensor.pose_now()
-        dx, dz = self.target.p[0] - x, self.target.p[1] - z
-        return math.hypot(dx, dz), (math.degrees(math.atan2(dx, dz)) - yaw + 180) % 360 - 180
-
-    def _away(self):
-        return self._relative()[0]
-
-    def _turn_to_it(self, tolerance=0.3) -> None:
-        turn = self._relative()[1]
-        if abs(turn) > tolerance:
-            self.recorder.step(self.c, "RotateRight" if turn > 0 else "RotateLeft", degrees=abs(turn))
-
-    # --- which side to grab it from ----------------------------------------------------------
-    def _look_at_table(self, close=False) -> None:
-        """Map what stands around the target, from the fixed and the gripper camera; `close`: afresh,
-        from the gripper camera only."""
+    def _add_stereo(self, left, right) -> bool:
+        """Two pictures (rgb, pos, fwd, up) taken side by side -> one depth picture of the surroundings."""
+        true = stereo.depth(left[0], right[0], left[1:], right[1:])
+        own = self._own_arm(*right[1:], true.shape) | self._own_arm(*left[1:], true.shape)
+        true[own] = np.nan                            # (the hand moves along with the camera)
         raw = getattr(self.sensor.depth_source, "raw", None)
-        if raw is None:
-            return
-        self._turn_to_it(8.0)
-        if close:
-            self.views = []
-        else:
-            self._stow()                              # a raised arm is in the middle of the main camera's view
-            self.views.append((raw(self.c.last_event.frame), *self._head_axes()))
-        self._arm("looking what stands around it", lift=TOP, reach=0.0, open=OPENING, seconds=0.8)
-        self.views.append((raw(self.c.hand_image()), *self._hand_axes(), True))
-        self._map_table()
+        both = stereo.merge(raw(left[0]), true) if raw is not None else None
+        if both is None:
+            return False
+        self.views.append((both[0], *left[1:], own, both[1]))
+        return True
 
-    def _stow(self, status=None) -> None:
-        """Fold the arm for driving. (Raised, it stood in front of the main camera, and the map got an
-        obstacle right ahead of the robot wherever it went.)"""
-        if self.c.arm()["lift"] > STOWED + 0.03 or status:
-            self._arm(status, lift=STOWED, reach=0.0, seconds=1.0)
+    def _know(self) -> None:
+        """Put together what is known about the thing from the measurement and the look from above."""
+        t = self.target
+        w, seen = (float(v) for v in t.size)
+        down = -float(t.line[2])                      # looking down on it, its top adds to the height seen
+        h = max(0.012, (seen - min(w, seen / max(down, .05)) * down) / math.sqrt(1 - down * down))
+        # (From the side a mug's handle makes it look wider than it has to be held. The look from above will
+        # tell; until then, don't rule it out.)
+        self.thing = Thing(t.p.copy(), min(w, arm.OPENING - 0.015), h)
+        if self.outline is not None:
+            self.thing.angle, self.thing.length, self.thing.width = self.outline
+        self._map()
 
-    def _map_table(self) -> None:
-        w, h = self.target.size
-        self.clutter = Clutter(self.target.p, float(w), float(h))
-        for v in self.views[-8:]:
-            self.clutter.add(*v)
-        self._sides = {}
+    # --- 2. observe: what stands around it? --------------------------------------------------------------
+    def _take_head_view(self) -> None:
+        raw = getattr(self.sensor.depth_source, "raw", None)
+        if raw is not None:
+            pos, fwd, up = self._head_axes()
+            frame = self.c.last_event.frame
+            self.views.append((raw(frame), pos, fwd, up, self._own_arm(pos, fwd, up, frame.shape[:2]), None))
+
+    def _scale(self, depth, pos, fwd, up, own) -> float | None:
+        """What to multiply a depth picture with. A depth network gets proportions right, not the scale; but
+        where the target and the table under it are is known exactly."""
+        t = self.thing
+        h, w = depth.shape
+        R, f = np.stack([np.cross(fwd, up), -np.asarray(up), fwd]), w / 2
+        a = np.linspace(0, 2 * math.pi, 40, endpoint=False)
+        ratios = []
+        if fwd[2] < -0.45:                            # looking down: the table around it
+            r = max(t.width, t.length or 0) / 2
+            for k in (0.04, 0.07, 0.10):
+                ring = np.stack([t.p[0] + (r + k) * np.cos(a), t.p[1] + (r + k) * np.sin(a), np.full(40, t.table)], 1)
+                ratios += self._ratios(depth, own, (ring - pos) @ R.T, f)
+        if len(ratios) < 20:                          # from afar: its front
+            q = R @ (t.p - pos)
+            n = max(2, int(0.25 * min(t.width, t.height) * f / max(q[2], .1)))
+            u, v = f * q[0] / q[2] + w / 2, f * q[1] / q[2] + h / 2
+            if q[2] < 0.15 or not (n < u < w - n and n < v < h - n):
+                return None
+            there = float(np.median(depth[int(v) - n:int(v) + n + 1, int(u) - n:int(u) + n + 1]))
+            return (q[2] - 0.3 * t.width) / max(there, .05)
+        return float(np.median(ratios))
+
+    @staticmethod
+    def _ratios(depth, own, q, f):
+        h, w = depth.shape
+        out = []
+        for x, y, z in q:
+            if z > 0.1:
+                u, v = int(f * x / z + w / 2), int(f * y / z + h / 2)
+                if 0 <= u < w and 0 <= v < h and not own[v, u] and depth[v, u] > 0.05:
+                    out.append(z / float(depth[v, u]))
+        return out
+
+    def _map(self) -> None:
+        """Fuse all pictures into the 3D map, scaled by what is known about the target NOW."""
+        self.space = Space(self.thing.p)
+        good = any(v[5] is not None for v in self.views)
+        for depth, pos, fwd, up, own, trust in self.views[-10:]:
+            if trust is not None:                     # stereo: true distances
+                self.space.add(depth, pos, fwd, up, mask=own, trust=trust)
+            elif not good:                            # depth model alone: squashes distances, a stopgap
+                k = self._scale(depth, pos, fwd, up, own)
+                if k is not None:
+                    self.space.add(depth * k, pos, fwd, up, mask=own)
+        self.space.around(self.thing)
         if self.recorder.show:
-            self.recorder.show(table=self.clutter.picture())
+            self.recorder.show(table=self.space.height_picture(self.thing.p[2] + 0.02))
 
-    def _side(self, at) -> float:
-        """How many metres of detour it is worth not to stand at `at` (see Planner.standing_spot)."""
-        if self.clutter is None:
-            return 0.0
-        dx, dz = at[0] - self.target.p[0], at[1] - self.target.p[1]
-        away = math.hypot(dx, dz)
-        if self.end_on is not None and abs(dx * self.end_on[0] + dz * self.end_on[1]) > 0.6 * away:
-            return math.inf if self.strict else 3.0   # from here it is still too wide for the hand
-        if away > 0.9:                                # farther off only the direction counts
-            turn = round(math.degrees(math.atan2(dx, dz)) / 12)
-            key, a = turn, math.radians(12 * turn)
-            at = (self.target.p[0] + 0.7 * math.sin(a), self.target.p[1] + 0.7 * math.cos(a))
-        else:
-            key = round(at[0] / 0.05), round(at[1] / 0.05)
-        if key not in self._sides:
-            unseen = self.clutter.strip(at)[1]
-            self._sides[key] = (math.inf if self.strict else 3.0) if self.clutter.in_the_way(at) else unseen
-        return self._sides[key]
+    # --- 3. choose: where to stand --------------------------------------------------------------------------
+    def _choose(self):
+        """All places it can be picked up from, as far as is known now, best first."""
+        grid, walk = self.follower.grid, self.follower.planner.distances(self._at()[:2])
 
-    # --- the job ---------------------------------------------------------------------------
+        def metres(x, y):
+            col, row = grid.world_to_cell(x, y)
+            return float(walk[row, col]) if 0 <= row < grid.n and 0 <= col < grid.n else math.inf
+        rough = self._away() > 1.3 or not any(v[5] is not None for v in self.views)
+        found = search(self.space, self.thing, metres, avoid=self.tried, margin=-0.04 if rough else MARGIN)
+        self.dbg["spots"] = [[x, y, v] for (x, y), v in found.spots.items()]
+        return found
+
+    def _go(self, at) -> None:
+        self._stow()
+        self.dbg.update(status="walking to the best side", goal=tuple(at[:2]))
+        self.follower.goto(tuple(at[:2]), max_actions=70, log=False, arrive_m=0.06, floor=True)
+
+    def _approach(self, at) -> None:
+        """Walk most of the way, then observe again: from nearer the map is far more exact."""
+        self._stow()
+        self.dbg.update(status="walking nearer for a better look", goal=tuple(at[:2]))
+        before = self.recorder.path_len
+        self.follower.goto(tuple(at[:2]), max_actions=40, log=False, arrive_m=0.75, floor=True)
+        if self.recorder.path_len - before < 0.2:
+            self.follower.goto(tuple(at[:2]), max_actions=40, log=False, arrive_m=0.3, floor=True)
+        self._turn_to(self.thing.p)
+        t = self.target
+        if self._measure(max(t.distance - t.slack, 0.2), t.distance + t.slack):
+            t.slack = min(t.slack, 0.03 + 0.04 * self._away())
+        self._know()
+
+    def _settle(self):
+        """Arrived, more or less. Which small turn or step from here makes the best of it? Does it, and
+        returns the ways to take hold of the thing from there."""
+        x, y, yaw = self._at()
+        ahead = math.degrees(math.atan2(self.thing.p[0] - x, self.thing.p[1] - y))
+        g, best = grasps(self.thing), None
+        for step in (0.0, 0.06, -0.08, 0.12, 0.18):
+            sx, sy = x + step * math.sin(math.radians(ahead)), y + step * math.cos(math.radians(ahead))
+            if math.dist((sx, sy), self.thing.p[:2]) < 0.28:
+                continue
+            for turn in (0.0, 30.0, -30.0, 60.0, -60.0):
+                found = ways(self.space, self.thing, g, (sx, sy, (ahead + turn) % 360), most=12)
+                if found:
+                    cost = found[0].cost + 0.8 * abs(step) + 0.002 * abs(turn) + 0.1 * (len(found) < 4)
+                    if best is None or cost < best[0]:
+                        best = (cost, step, turn)
+            if best and step == 0.0 and best[0] < 0.4:
+                break
+        if best is None:
+            return []
+        _, step, turn = best
+        if step:
+            self._turn_to(self.thing.p)
+            self._creep(step)
+        self._turn_to(self.thing.p)
+        self._turn(turn)
+        return ways(self.space, self.thing, g, self._at(), most=40)
+
+    def _creep(self, distance: float) -> None:
+        n = max(1, round(abs(distance) / 0.04))
+        for _ in range(n):
+            e = self.recorder.step(self.c, "MoveAhead" if distance > 0 else "MoveBack", moveMagnitude=abs(distance) / n)
+            if not e.metadata["lastActionSuccess"]:
+                break
+
+    # --- 4. look at it from above ------------------------------------------------------------------------------
+    def _look_down(self) -> bool:
+        """Bring the gripper camera over the target, as straight above as there is room for."""
+        t, at = self.thing, self._at()
+        best = None
+        for height in (0.34, 0.27, 0.42):
+            for tilt in (0.0, 0.3, 0.6, 0.9):
+                a = np.arange(0, 2 * math.pi, math.pi / 8)
+                level = np.stack([np.cos(a), np.sin(a), 0 * a], 1)
+                out = math.sin(tilt) * level - math.cos(tilt) * np.array([0, 0, 1.0])
+                close = np.stack([np.sin(a), -np.cos(a), 0 * a], 1)
+                above = np.cross(close, out)
+                eye = t.p - height * out              # the camera goes here, looking at the thing
+                grip = eye - arm.CAMERA_UP * above + (arm.TO_GRIP - arm.TO_PALM - 0.012) * out
+                q = arm.inverse(to_robot(grip, at), to_robot(out, at, False), to_robot(close, at, False))
+                i, k = np.nonzero(~np.isnan(q[..., 0]))
+                if not len(i):
+                    continue
+                free = room(self.space, q[i, k], at, 0.0)
+                for n in np.flatnonzero(free > MARGIN):
+                    cost = tilt + abs(height - 0.34) + 4 * max(0, 0.04 - free[n]) \
+                        + 0.03 * np.abs(q[i[n], k[n]] - self.c.arm()["q"]).max()
+                    if best is None or cost < best[0]:
+                        best = (cost, q[i[n], k[n]])
+        if best is None or not self._arm_to(best[1], 0.0, "looking at it from above"):
+            return False
+        self._trace_outline()
+        # and a stereo pair from up here: the true heights of everything around it
+        f = arm.forward(self.c.arm()["q"])
+        first = (self._hand_picture(), *self._hand_axes())
+        for aside in (0.07, -0.07):
+            s = arm.inverse(f["grip"] + aside * f["close"], f["out"], f["close"])[0]
+            s = s[~np.isnan(s[:, 0])]
+            if len(s) and self._arm_to(s[np.argmin(np.abs(s - self.c.arm()["q"]).max(1))]):
+                second = (self._hand_picture(), *self._hand_axes())
+                if self._add_stereo(*((first, second) if aside > 0 else (second, first))):
+                    break
+        self._know()
+        return True
+
+    def _trace_outline(self) -> None:
+        """Its outline on the table, cut out of the picture from above (GrabCut): how wide it is, which way it
+        lies, and where its middle really is."""
+        t = self.thing
+        pos, fwd, up = self._hand_axes()
+        right, v = np.cross(fwd, up), t.p - pos
+        z = v @ fwd
+        if fwd[2] > -0.7 or z < 0.1:
+            return
+        radius = max(t.width, t.length or 0, 0.05) / 2 + 0.07
+        x, y, half = 0.5 + v @ right / z / 2, 0.5 - v @ up / z / 2, float(np.clip(radius / z / 2, 0.08, 0.5))
+        x, y = (float(np.clip(c, half, 1 - half)) for c in (x, y))
+        win = (x - half, y - half, x + half, y + half)
+        pic = cv2.resize(self.c.hand_image(win), (200, 200), interpolation=cv2.INTER_AREA)
+        # every pixel's place on the level of the thing's middle
+        c = (np.arange(200) + 0.5) / 200
+        px, py = np.meshgrid(win[0] + c * 2 * half, win[1] + c * 2 * half)
+        ray = fwd + (2 * px - 1)[..., None] * right - (2 * py - 1)[..., None] * up
+        at = pos + ray * ((t.p[2] - pos[2]) / ray[..., 2])[..., None]
+        off = np.hypot(at[..., 0] - t.p[0], at[..., 1] - t.p[1])
+        r = max(t.width, 0.03) / 2
+        mask = np.full((200, 200), cv2.GC_PR_BGD, np.uint8)
+        mask[off < r + 0.015] = cv2.GC_PR_FGD
+        mask[off < min(0.3 * r, 0.010)] = cv2.GC_FGD
+        mask[off > max(r, (t.length or 0) / 2) + 0.06] = cv2.GC_BGD
+        try:
+            cv2.grabCut(pic[..., ::-1].copy(), mask, None, np.zeros((1, 65)), np.zeros((1, 65)), 6, cv2.GC_INIT_WITH_MASK)
+        except cv2.error:
+            return
+        fg = ((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD)).astype(np.uint8)
+        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        n, label, stats, centres = cv2.connectedComponentsWithStats(fg)
+        if n < 2:
+            return
+        k = 1 + int(np.argmin([off[label == i].min() * 100 - stats[i, 4] / 4000 for i in range(1, n)]))
+        p = at[label == k][:, :2]
+        turns = np.arange(0, math.pi, math.pi / 36)
+        across = p @ np.stack([np.cos(turns), np.sin(turns)])
+        lo, hi = np.percentile(across, 1.5, 0), np.percentile(across, 98.5, 0)
+        span = hi - lo
+        i = int(span.argmin())                        # narrowest across direction i, longest at right angles
+        j = (i + 18) % 36
+        width, length = float(span[i]), float(span[j])
+        mid = (lo[i] + hi[i]) / 2 * np.array([math.cos(turns[i]), math.sin(turns[i])]) \
+            + (lo[j] + hi[j]) / 2 * np.array([math.cos(turns[j]), math.sin(turns[j])])
+        moved = math.dist(mid, t.p[:2])
+        if not 0.35 * t.width < width < 1.7 * max(t.width, 0.02) or moved > 0.05:
+            self.log(f"  its outline from above is unclear ({width * 100:.0f} cm wide, {moved * 100:.0f} cm aside); ignoring it")
+            return
+        self.outline = (float(turns[j]), length, width)
+        self.target.move(mid)
+        self.log(f"  from above: {width * 100:.1f} x {length * 100:.1f} cm, middle {moved * 100:.1f} cm from where I thought")
+
+    # --- the job --------------------------------------------------------------------------------------------------
     def grab(self, box) -> dict:
         """Pick up what is in `box` (see lock). Returns {"grasped": bool, "why": str}."""
         self.dbg["status"] = "locking on to the box"
         if not self.lock(box):
             return self._result(False, "could not pin down its position")
-        if self.target.size[0] > OPENING + 0.02:      # too wide like this; maybe not seen from its end
-            self.end_on = self.target.line[:2] / np.linalg.norm(self.target.line[:2])
-            self.log(f"  {self.target.size[0] * 100:.0f} cm wide from here: going for one of its ends")
-        self._look_at_table()
-        self.dead: list = []                          # places walked to in search of a better side
-        self.tried = []                               # standing places that did not work
-        misses = blocked = 0
-        closest = math.inf
-        for side in range(self.SIDES):
-            if not self._walk_up():
+        misses, possible = 0, 0
+        for _ in range(self.TRIES):
+            found = self._choose()
+            possible = max(possible, len(found.options))
+            if not found.options:
                 break
-            if not self._measure_again():
-                self.log("  cannot make it out from here; trying another side")
-                self.tried.append(self._here())
+            best = found.options[0]
+            sides = {round(math.degrees(math.atan2(o.at[0] - self.thing.p[0], o.at[1] - self.thing.p[1])) / 45) % 8
+                     for o in found.options}
+            self.log(f"  {len(found.options)} of {len(found.spots)} places to stand would do, on {len(sides)} sides; "
+                     f"going to the best, {math.dist(best.at[:2], self._at()[:2]):.1f} m from here")
+            if math.dist(best.at[:2], self._at()[:2]) > 1.0 and self._away() > 1.6:
+                self._approach(best.at)               # partly; then look and choose again, from nearer
                 continue
-            # From close by the gripper camera sees best. Only clear evidence counts now: the arm can
-            # feel for itself if it is blocked, but leaving a good place costs a walk round the table.
-            self._look_at_table(close=True)
-            if self.strict and self.clutter and self.clutter.in_the_way(self._here(), sure=0.07):
-                self.log("  from here something stands in the arm's way; trying another side")
-                blocked += 1
-                self.tried.append(self._here())
+            self._go(best.at)
+            self.tried.append(tuple(best.at[:2]))     # whatever happens, not a second time
+            self._turn_to(self.thing.p)
+            self._take_head_view()
+            t = self.target
+            if self._measure(max(t.distance - t.slack, 0.2), t.distance + t.slack):
+                t.slack = 0.03 + 0.02 * self._away()
+            elif t.slack > 0.16:
+                self.log("  cannot make it out from here")
+                self.tried.append(self._at()[:2])
+                self._know()
                 continue
-            while misses < 3:
-                if not self._get_within_reach():
-                    closest = min(closest, self._away())
-                    break
-                if self.end_on is not None and self._side(self._here()) >= 3.0:
-                    return self._result(False, "too wide for the gripper from the sides it can get to "
-                                        f"(about {self.target.size[0] * 100:.0f} cm)")
-                got = self._take()
-                for aside in (0.022, -0.022):         # on its rim or handle? feel a little to either side
-                    if got == "landed":
-                        got = self._take(aside)
-                if got == "held":
-                    return self._result(True, f"picked up on attempt {misses + 1}")
-                if got == "blocked":
-                    blocked += 1
-                    break
-                misses += 1
-                if got == "landed":
-                    break
-                self.log("  closed on nothing; measuring again")
-                self._arm(lift=TOP, reach=0.0, open=OPENING, seconds=1.2)
-                if not self._measure_again(pushed=0.05):               # it may have been nudged
-                    break
+            self._know()
+            self._look_down()
+            options = self._settle()
+            if not options:
+                if self.outline is not None and self.thing.width + 0.008 > arm.OPENING:
+                    return self._result(False, f"too wide for the hand ({self.thing.width * 100:.0f} cm)")
+                self.log("  seen from close by, this side does not work")
+                self.tried.append(self._at()[:2])
+                continue
+            got = self._take(options)
+            if got == "held":
+                return self._result(True, f"picked up on attempt {misses + 1}")
+            misses += got == "missed"
             if misses >= 3:
                 break
-            self.tried.append(self._here())
+            if got == "missed":                       # it may have been nudged: find it again
+                self.outline = None
+                if not self._measure(0, 0, pushed=0.06):
+                    self.tried.append(self._at()[:2])
+                self._know()
+            else:
+                self.tried.append(self._at()[:2])
         return self._result(False, f"missed it {misses} times" if misses else
-                            "something is in the arm's way from every side it can stand" if blocked else
-                            f"could not get closer than {closest:.2f} m from any side" if closest < math.inf
-                            else "could not measure it up close")
-
-    SIDES = 5                                         # how many standing places to try
-
-    def _here(self):
-        return self.sensor.pose_now()[:2]
-
-    def _get_within_reach(self) -> bool:
-        """Straight at it, then sideways along the counter's edge. Measures again after moving a lot."""
-        away = self._away()
-        self._turn_to_it()
-        shift = away - float(np.clip(away, 0.42, REACH - 0.04))
-        if abs(shift) > 0.01:
-            moved = abs(self._creep(shift))
-            if self._away() > REACH - 0.04:
-                moved += self._slide_along()
-            if self._away() > REACH - 0.02:
-                self.log(f"  blocked {self._away():.2f} m from it")
-                return False
-            if moved > 0.12 and not self._measure_again():
-                return False
-            self._turn_to_it()
-        return self._away() <= REACH - 0.02
+                            "there is no side from which the arm could get at it" if not possible else
+                            f"tried {len(self.tried)} places, none worked")
 
     def _result(self, ok, why) -> dict:
         self.log(f"  grabber: {'GOT IT' if ok else 'failed'} -- {why}")
         return {"grasped": ok, "why": why}
 
-    def _creep(self, distance: float) -> float:
-        """Straight ahead (or back) in 5 cm steps until there, or until the bumper touches something."""
-        done, n = 0.0, max(1, round(abs(distance) / 0.05))
-        for _ in range(n):
-            e = self.recorder.step(self.c, "MoveAhead" if distance > 0 else "MoveBack",
-                                   moveMagnitude=abs(distance) / n)
-            if not e.metadata["lastActionSuccess"]:
-                if distance > 0:
-                    self.follower.grid.mark_bump(self.sensor.read().pose)
-                break
-            done += distance / n
-        return done
-
-    def _slide_along(self) -> float:
-        """Up against a counter at an angle: sidle along its edge for as long as that gets closer to
-        the target, then face it and close in again -- until square to it, or in reach."""
-        total = 0.0
-        for _ in range(6):
-            start = self._away()
-            for off in (45, -45, 70, -70, 88, -88):   # gentlest sideways direction that is open
-                self._turn_to_it()
-                self.recorder.step(self.c, "RotateRight" if off > 0 else "RotateLeft", degrees=abs(off))
-                last = self._away()
-                while last > REACH - 0.06:
-                    e = self.recorder.step(self.c, "MoveAhead", moveMagnitude=0.05)
-                    if not e.metadata["lastActionSuccess"]:
-                        break
-                    total += 0.05
-                    if self._away() > last - 0.004:   # no longer getting closer: square to it
-                        last = self._away()
-                        break
-                    last = self._away()
-                if start - last > 0.02:
-                    break
-            self._turn_to_it()
-            if last > REACH - 0.06:
-                total += self._creep(last - (REACH - 0.06))
-            if self._away() <= REACH - 0.04 or start - self._away() < 0.015:
-                break
-        self.log(f"  slid along the edge: now {self._away():.2f} m away")
-        return total
-
-    def _walk_up(self) -> bool:
-        """Drive to a standing place within reach that has not been tried yet, measuring again on the
-        way if the first look was from afar. False if there is none left to try."""
-        self._stow("walking up")
-        far, stalled, looked = self._away() > 2.2, 0, 0
-        for _ in range(24):
-            before = self.recorder.path_len
-            goal = (float(self.target.p[0]), float(self.target.p[1]))
-            self.dbg.update(status="walking up", goal=goal)
-            res = self.follower.goto(goal, max_actions=20, log=False, arrive_m=0.40, avoid=self.tried,
-                                     beside=(0.4, REACH - 0.06, 0.6), max_travel=0.5, spot_tol=0.1,
-                                     side=self._side)
-            moved = self.recorder.path_len - before
-            if res["status"] == "no_path" and moved < 0.1:
-                if self._away() < 0.95 and self._fresh_place() and self._side(self._here()) < math.inf:
-                    break                             # as near as the map knows how; maybe near enough
-                if looked < 4 and self._go_round():
-                    looked += 1
-                elif self.strict:                     # no clear side: try the least bad one
-                    self.log("  no side looks clear; trying the best there is")
-                    self.strict, self._sides = False, {}
-                else:                                 # feel the way: straight on until it touches
-                    self.log("  no way there on the map; creeping up to it")
-                    return self._away() < 3.0 and self._fresh_place()
+    def _take(self, options) -> str:
+        """Go through the ways to take hold until one has a free path. "held", "missed" or "blocked"."""
+        g, at = grasps(self.thing), self._at()
+        for o in options[:8]:
+            if not self._arm_to(o.q_before, o.gap, "reaching for it"):
                 continue
-            self._turn_to_it(2.0)
-            if far and self._away() < 1.9:
-                far = False
-                self._measure_again()
-                self._stow("walking up")
-            stalled = stalled + 1 if moved < 0.1 else 0
-            if (res["status"] == "arrived" or stalled >= 2) and self._away() < 1.1 and self._fresh_place():
-                break
-            if stalled >= 2:
-                return False
-        self.log(f"  walked up: {self._away():.2f} m away")
-        return True
-
-    def _fresh_place(self) -> bool:
-        return all(math.dist(self._here(), p) > 0.25 for p in self.tried)
-
-    def _go_round(self) -> bool:
-        """No good place on the floor seen so far. Choose the best side of the table all the same --
-        clear for the arm, reachable as far as anyone knows -- and walk round to it, discovering the
-        floor on the way. False if there is no such side (left)."""
-        grid, planner, at = self.follower.grid, self.follower.planner, self.target.p[:2]
-        walk, best = planner.distances(self._here()), None
-        for deg in range(0, 360, 10):
-            for away in (0.55, 0.7, REACH - 0.06):
-                spot = (float(at[0] + away * math.sin(math.radians(deg))),
-                        float(at[1] + away * math.cos(math.radians(deg))))
-                col, row = grid.world_to_cell(*spot)
-                if not (0 <= row < grid.n and 0 <= col < grid.n) or walk[row, col] > 25 \
-                        or any(math.dist(spot, p) < 0.4 for p in self.tried + self.dead):
-                    continue
-                cost = walk[row, col] + 2.0 * self._side(spot)
-                if cost < (best[0] if best else math.inf):
-                    best = (cost, spot)
-        if best is None:
-            return False
-        spot = best[1]
-        self.log("  no good place on this side; going round to another one")
-        self.dbg.update(status="going round to another side of it", goal=spot)
-        before = self.recorder.path_len
-        self._stow()
-        self.follower.goto(spot, max_actions=60, log=False, arrive_m=0.25, floor=True)
-        self.dead.append(spot)                        # been there (or as near as one gets)
-        self._look_at_table()
-        self._stow()
-        for v in (-70, 140, -70):                     # what is the floor like here?
-            self.recorder.step(self.c, "RotateRight" if v > 0 else "RotateLeft", degrees=abs(v))
-            grid.update(self.sensor.read())
-            grid.update(self.sensor.read())
-        return self.recorder.path_len - before > 0.2 or len(self.dead) < 4
-
-    def _take(self, aside: float = 0.0) -> str:
-        """Reach over it, lower, close, lift. "held", "missed", or, if the arm's own encoders say that it
-        did not get there, "blocked" (on the way out) or "landed" (came down on something). Closing the
-        hand then would only knock things over. `aside`: aim this many metres to the right of it."""
-        self._turn_to_it(0.1)
-        if aside:
-            self.recorder.step(self.c, "RotateRight" if aside > 0 else "RotateLeft",
-                               degrees=math.degrees(abs(aside) / self._away()))
-        height, away = float(self.target.p[2]), self._away()
-        width = float(self.target.size[0]) if self.end_on is None else 0.03       # (unknown from its end)
-        # No wider than needed: a wide open hand comes down on whatever stands next to it.
-        wide = OPENING if self.end_on is not None else float(np.clip(width + SPARE, 0.05, OPENING))
-        # Over the top and down -- but straight in at something tall, whose top the hand would hit.
-        over = OVER if self.target.size[1] < 0.17 else 0.0
-        self._arm("reaching over it" if over else "reaching straight in", lift=height + over, open=wide,
-                  reach=0.0, seconds=1.2)
-        at = self._arm(reach=away, seconds=1.5)
-        if at["reach"] > away - 0.03:
-            at = self._arm("lowering", lift=height, seconds=1.0)
-        short, high = at["reach"] < away - 0.03, at["lift"] > height + 0.025
-        if short or high:
-            self.log(f"  something is in the arm's way (stopped at {at['reach']:.2f} of {away:.2f} m)" if short
-                     else f"  the hand came down on something {100 * (at['lift'] - height):.0f} cm too high")
-            self._arm("pulling the arm back", lift=min(height + 0.35, TOP), seconds=0.8)
-            self._arm(reach=0.0, seconds=1.2)
-            return "blocked" if short else "landed"
-        self._arm("closing", open=0.0, seconds=0.8)
-        self._arm("lifting", lift=height + OVER, seconds=1.2)
-        gap = self._arm("pulling back", reach=0.25, seconds=1.5)["open"]
-        self.log(f"  fingers stopped {gap * 100:.1f} cm apart")
-        if gap < max(0.012, 0.4 * min(width, OPENING)):
-            if gap > 0.012:                           # caught an edge of it, or something else: put it back
-                self.log("  much thinner than what it should be: not a proper grip")
-                self._arm("putting it back", reach=away, seconds=1.2)
-                self._arm(lift=height, seconds=1.0)
+            grip, out, close = g.grip[o.grasp], g.out[o.grasp], g.close[o.grasp]
+            now = self.c.arm()["q"]
+            ahead = to_map(arm.forward(now)["grip"], at)
+            last = motion.straight(np.array([ahead, grip]), out, close, at, now)
+            if last is None:
+                continue
+            path, times = motion.timed(last, 0.6)
+            if self._run(path, times, "closing in", seconds=0.2, give=1.6)["stopped"] is not None:
+                self.log("  touched something on the way in; backing off")
+                back, times = motion.timed(np.array([self.c.arm()["q"], now]), 0.6)
+                self._run(back, times)
+                continue
+            self._run(None, None, "closing the hand", open=0.0, seconds=0.9)
+            here = self.c.arm()["q"]
+            up = motion.straight(np.array([grip, grip + [0, 0, 0.12]]), out, close, at, here)
+            if up is None:
+                up = np.array([here, np.r_[min(here[0] + 0.12, arm.HIGH[0]), here[1:]]])
+            path, times = motion.timed(up, 0.6)
+            gap = self._run(path, times, "lifting it", seconds=0.8)["open"]
+            self.log(f"  fingers stopped {gap * 100:.1f} cm apart")
+            if gap > max(0.006, 0.35 * min(self.thing.width, arm.OPENING)):
+                return "held"
+            self._run(None, None, open=arm.OPENING, seconds=0.5)
             return "missed"
-        if self._arm("holding it", seconds=1.0)["open"] < 0.5 * gap:
-            self.log("  it slipped out of the fingers")
-            return "missed"
-        return "held"
+        self.log("  found no free path for the arm from here")
+        return "blocked"

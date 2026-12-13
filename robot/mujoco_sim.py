@@ -26,8 +26,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from robot.arm import (CAMERA_UP, GRIP_AHEAD, LIFT, OPENING, PALM_AT_REST, REACH, STAGES, STOWED,
-                       add_arm)
+from robot import arm as scara
+from robot.arm import JOINTS, OPENING, STOWED, add_arm
 from robot.mujoco_render import VISUAL_GROUP, SceneCamera, arrange
 
 RADIUS, BOTTOM, TOP = 0.2, 0.08, 1.6                 # the robot's body (m)
@@ -237,7 +237,7 @@ class MujocoController:
             b = o["body"]
             out.append({"id": o["id"], "type": o["type"], "at": [float(v) for v in o["pos"]],
                         "can_grab": bool(self.m.body_dofnum[b] == 6 and o["size"][2] > 0.04
-                                         and o["narrow"] < OPENING - 0.015),
+                                         and o["narrow"] < OPENING - 0.012),
                         "in_sight": bool(len(near)) and seen >= max(2, len(near) // 8)})
         return out
 
@@ -357,20 +357,19 @@ class MujocoController:
 
     # --- the arm ------------------------------------------------------------------------
     def _fold_arm(self):
-        d = self.d
-        d.joint("lift").qpos = STOWED
+        for name, v in zip(JOINTS, STOWED):
+            self.d.joint(name).qpos = v
         for side in ("left", "right"):
-            d.joint(side).qpos = OPENING / 2
-        self._arm_goal = {"lift": STOWED, "reach": PALM_AT_REST + GRIP_AHEAD, "open": OPENING}
+            self.d.joint(side).qpos = 0.0
+        self._arm_goal = {"q": STOWED.copy(), "open": 0.0}
         self._command_arm()
 
-    def _command_arm(self):
-        g, act = self._arm_goal, self.d.actuator
-        act("lift").ctrl = g["lift"]
-        for k in range(STAGES):
-            act(f"slide{k + 1}").ctrl = (g["reach"] - PALM_AT_REST - GRIP_AHEAD) / STAGES
+    def _command_arm(self, speed=0.0):
+        act = self.d.actuator
+        for name, v in zip(JOINTS, self._arm_goal["q"] + scara.TRAIL * speed):
+            act(name).ctrl = v
         for side in ("left", "right"):
-            act(side).ctrl = g["open"] / 2
+            act(side).ctrl = self._arm_goal["open"] / 2
 
     def _place_base(self):
         a = math.radians(self.yaw) / 2
@@ -379,34 +378,49 @@ class MujocoController:
         self.d.mocap_quat[i] = (math.cos(a), 0, 0, -math.sin(a))       # yaw is clockwise
 
     def arm(self) -> dict:
-        """What the arm's own encoders read: hand height, reach of the grip centre from the robot's
-        centre, and the gap between the fingers (m)."""
+        """What the arm's own encoders read: the six joints (robot/arm.py) and the gap between the
+        fingers (m)."""
         q = self.d.joint
-        return {"lift": float(q("lift").qpos[0]),
-                "reach": PALM_AT_REST + GRIP_AHEAD + sum(float(q(f"slide{k + 1}").qpos[0])
-                                                         for k in range(STAGES)),
+        return {"q": np.array([float(q(n).qpos[0]) for n in JOINTS]),
                 "open": float(q("left").qpos[0] + q("right").qpos[0])}
 
-    def move_arm(self, seconds=1.5, film=None, **goal) -> dict:
-        """Drive the arm toward lift= / reach= / open= with real contact physics for `seconds`,
-        then report the encoders. `film()` is called ~8 times a second, `on_motion` ~30 times."""
-        for k, (lo, hi) in {"lift": LIFT, "reach": (PALM_AT_REST + GRIP_AHEAD, REACH),
-                            "open": (0.0, OPENING)}.items():
-            if k in goal:
-                self._arm_goal[k] = float(np.clip(goal[k], lo, hi))
+    def move_arm(self, path=None, times=None, open=None, seconds=0.0, film=None, give=None) -> dict:
+        """Follow a path of joint positions (n, 6), being at path[i] at times[i], with real contact
+        physics; then hold for `seconds` more. `open` = gap between the fingers to go to meanwhile.
+        `give`: stop as soon as the arm is pushed this far off its path (multiples of 0.1 rad / 3 cm)
+        -- that is how it feels an obstacle. Returns the encoders, and "stopped": how much of the path
+        was done if so, else None. `film()` is called ~8 times a second, `on_motion` ~30 times."""
+        if open is not None:
+            self._arm_goal["open"] = float(np.clip(open, 0.0, OPENING))
+        path = np.atleast_2d(self._arm_goal["q"] if path is None else path)
+        times = np.zeros(1) if times is None else np.asarray(times, float)
         self._place_base()
         self._command_arm()
-        n, every = int(seconds / self.m.opt.timestep), int(0.125 / self.m.opt.timestep)
-        live = max(1, round(1 / 30 / self.m.opt.timestep))
+        dt = self.m.opt.timestep
+        n, every, live = int((times[-1] + seconds) / dt), int(0.125 / dt), max(1, round(1 / 30 / dt))
+        scale, off, stopped = np.array([0.03, .1, .1, .1, .1, .1]), 0, None
         for i in range(n):
+            t = (i + 1) * dt
+            before = self._arm_goal["q"]
+            self._arm_goal["q"] = np.array([np.interp(t, times, path[:, k]) for k in range(6)]) \
+                if len(path) > 1 and t <= times[-1] else path[-1].copy()
+            self._command_arm((self._arm_goal["q"] - before) / dt if i else 0.0)
             self._mj.mj_step(self.m, self.d)
+            if give and i % 10 == 9:
+                lag = np.abs(self.arm()["q"] - self._arm_goal["q"]) / scale
+                off = off + 1 if lag.max() > give else 0
+                if off >= 5:                          # for a tenth of a second: not just a wobble
+                    stopped = min(1.0, t / max(times[-1], dt))
+                    self._arm_goal["q"] = self.arm()["q"]
+                    self._command_arm()
+                    break
             if film and i % every == every - 1:
                 film()
             if self.on_motion and i % live == live - 1:
-                self.on_motion(live * self.m.opt.timestep)
+                self.on_motion(live * dt)
         self._sync_objects()
         self._event(True)
-        return self.arm()
+        return {**self.arm(), "stopped": stopped}
 
     def _sync_objects(self):
         """Follow things that physics (or a reset) has moved."""
@@ -416,12 +430,10 @@ class MujocoController:
                 o["pos"], o["points"] = o["pos"] + shift, o["points"] + shift
                 o["home"] = self.d.xpos[o["body"]].copy()
 
-    def hand_camera(self, pitch=25.0):
-        """(position, forward, up) of the camera on the gripper, in robot terms: (right, forward, up)
-        axes at the robot's centre. It looks ahead and `pitch` degrees down, past the fingers."""
-        a, p = self.arm(), math.radians(pitch)
-        return (np.array([0, a["reach"] - GRIP_AHEAD + .012, a["lift"] + CAMERA_UP]),
-                np.array([0, math.cos(p), -math.sin(p)]), np.array([0, math.sin(p), math.cos(p)]))
+    def hand_camera(self):
+        """(position, forward, up) of the camera in the palm, in robot terms: (right, forward, up) axes at
+        the robot's centre. Worked out from the joints."""
+        return scara.camera(self.arm()["q"])
 
     def to_world(self, v, point=True):
         """(right, forward, up) from the robot -> simulator coordinates."""
@@ -471,9 +483,9 @@ class MujocoController:
         """Referee: is an object of one of `types` really in the gripper and off its surface?
         `only`: just the object with this id."""
         fingers = {self.m.geom("left").id, self.m.geom("right").id}
-        grip = self.to_world([0, self.arm()["reach"], self.arm()["lift"]])
+        grip = self.to_world(scara.forward(self.arm()["q"])["grip"])
         for o in self.objects:
-            if o["type"] not in types or (only and o["id"] != only) or np.linalg.norm(o["pos"] - grip) > 0.15:
+            if o["type"] not in types or (only and o["id"] != only) or np.linalg.norm(o["pos"] - grip) > 0.18:
                 continue
             touching, other = set(), False
             for k in range(self.d.ncon):
@@ -482,7 +494,7 @@ class MujocoController:
                 if len(mine) == 1:
                     rest = (g - set(mine)).pop()
                     touching |= {rest} & fingers
-                    other |= rest not in fingers
+                    other |= self.m.body_rootid[self.m.geom_bodyid[rest]] != self.m.body("base").id
             if touching == fingers and not other:
                 return True
         return False

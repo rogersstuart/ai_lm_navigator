@@ -12,3 +12,5 @@ transformers>=4.45
 opencv-python        # --vo
 zstandard            # tools/get_mujoco_scenes.py
 pyarrow
+ompl>=2.0            # arm paths (RRT-Connect, the planner MoveIt uses)
+scipy                # distance field of the 3D map

@@ -116,6 +116,11 @@ class Target:
         inside = (uv[..., 0] > 0) & (uv[..., 0] < w - 1) & (uv[..., 1] > 0) & (uv[..., 1] < h - 1)
         return self._sample(shot, uv) if inside.mean() > 0.9 else None
 
+    def move(self, xy) -> None:
+        """A better picture shows its middle to be at `xy` (on the floor plan): shift the line there."""
+        shift = np.array([xy[0] - self.p[0], xy[1] - self.p[1], 0.0])
+        self.ref, self.p = replace(self.ref, pos=self.ref.pos + shift), self.p + shift
+
     # --- distance ------------------------------------------------------------------
     def agreement(self, shots, point, grid=None, patch=None, ref=None) -> float:
         """-1..1: how well the original picture and `shots` agree that the thing is at `point`."""

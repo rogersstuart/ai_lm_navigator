@@ -49,24 +49,55 @@ def box_of(c, oid, rng=None):
     return [float(q) for q in box] if box.min() > 0 and box.max() < 1 else None
 
 
-def standing_spots(c, oid) -> list:
-    """Referee: the floor spots (x, z) from which the arm really can get at the object: within reach,
-    and with nothing as tall as the object in between. Empty = nobody could pick it up with this arm."""
-    from robot.arm import REACH
-    from robot.clutter import Clutter
+def true_space(c, oid):
+    """Referee: the 3D map the robot would have if it could see everything perfectly."""
+    from robot.mujoco_render import VISUAL_GROUP
+    from robot.space import Space
+    o, m, d = _object(c, oid), c.m, c.d
+    space = Space(o["pos"])
+    lo, hi = space.origin, space.origin + np.array(space.shape) * space.RES
+    mine = m.body_rootid[m.geom_bodyid] == m.body("base").id
+    rng = np.random.default_rng(0)
+    for g in np.flatnonzero((m.geom_group == VISUAL_GROUP) & ~mine & (c._geom_root != o["root"])):
+        if m.geom_type[g] != c._mj.mjtGeom.mjGEOM_MESH:
+            continue
+        k = m.geom_dataid[g]
+        v = m.mesh_vert[m.mesh_vertadr[k]:m.mesh_vertadr[k] + m.mesh_vertnum[k]] @ d.geom_xmat[g].reshape(3, 3).T \
+            + d.geom_xpos[g]
+        if (v.max(0) < lo).any() or (v.min(0) > hi).any():
+            continue
+        t = v[m.mesh_face[m.mesh_faceadr[k]:m.mesh_faceadr[k] + m.mesh_facenum[k]]]
+        t = t[((t.max(1) > lo) & (t.min(1) < hi)).all(1)]
+        area = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1) / 2
+        n = np.minimum((area / 0.009 ** 2).astype(int) + 1, 100000)
+        t = np.repeat(t, n, axis=0)
+        u, w = rng.random((2, len(t)))
+        u, w = np.where(u + w > 1, 1 - u, u)[:, None], np.where(u + w > 1, 1 - w, w)[:, None]
+        p = t[:, 0] + u * (t[:, 1] - t[:, 0]) + w * (t[:, 2] - t[:, 0])
+        i = np.floor((p - lo) / space.RES).astype(int)
+        i = i[((i >= 0) & (i < space.shape)).all(1)]
+        space.solid[i[:, 0], i[:, 1], i[:, 2]] = True
+    return space
+
+
+def true_thing(c, oid):
+    """Referee: the object's real place, size and direction."""
+    from robot.stand import Thing
     o = _object(c, oid)
-    free = np.array(sorted(c._free_cells())) * 0.1
-    away = np.linalg.norm(free - o["pos"][:2], axis=1)
-    spots = free[(away < REACH - 0.02) & (away > 0.4)]
-    if not len(spots) or not 0.35 < o["pos"][2] < 1.4:
-        return []
-    table = Clutter(o["pos"], o["narrow"], o["size"][2], taller=0.02)
-    table.seen[:] = True
-    for i in range(table.n):
-        for j in range(table.n):
-            at = o["pos"][:2] - table.HALF + (np.array([i, j]) + 0.5) * table.RES
-            table.votes[i, j] = 1 if c.top_at(*at, below=1.42, ignore=o["root"]) > table._limit else -1
-    return [tuple(map(float, s)) for s in spots if not table.in_the_way(s)]
+    flat = o["points"][:, :2] - o["points"][:, :2].mean(0)
+    turns = np.radians(np.arange(0, 180, 5))
+    spans = np.ptp(flat @ np.stack([np.cos(turns), np.sin(turns)]), axis=0)
+    k = int(spans.argmax())
+    return Thing(o["pos"].copy(), float(o["narrow"]), float(o["size"][2]), float(turns[k]), float(spans[k]))
+
+
+def possible(c, oid):
+    """Referee: every spot from which the arm really can pick the object up (a robot/stand.py Stance)."""
+    from robot.stand import search
+    free, space, thing = c._free_cells(), true_space(c, oid), true_thing(c, oid)
+    space.around(thing)
+    return search(space, thing,
+                  lambda x, y: 0.0 if (round(x / 0.1), round(y / 0.1)) in free else math.inf)
 
 
 def _robot(c, watch, log):
@@ -104,22 +135,30 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
     if watch:
         watch.agent.claim = {"box": box}
     g = Grabber(c, sensor, follower, rec, dbg=dbg, log=log)
-    aims, take, measure = [], g._take, g._measure
+    aims, take, measure, outline = [], g._take, g._measure, g._trace_outline
 
-    def watched_measure(*a, **k):                     # referee: how good was that?
+    def off():                                        # referee: how far from the truth?
+        return g.target.p - _object(c, oid)["pos"]
+
+    def watched_measure(*a, **k):
         ok = measure(*a, **k)
         if ok:
-            log(f"    (really off by {100 * np.linalg.norm(g.target.p - _object(c, oid)['pos']):.1f} cm)")
+            log(f"    (really off by {100 * np.linalg.norm(off()):.1f} cm)")
         return ok
-    g._measure = watched_measure
 
-    def watched_take(*a, **k):                        # referee: how far off is the aim, as it reaches out?
-        off = g.target.p - _object(c, oid)["pos"]
+    def watched_outline():
+        had = g.outline
+        outline()
+        if g.outline is not None and g.outline is not had:
+            log(f"    (really off by {100 * np.linalg.norm(off()):.1f} cm)")
+
+    def watched_take(*a, **k):
+        d = off()
         s, w = math.sin(math.radians(c.yaw)), math.cos(math.radians(c.yaw))
-        aims.append({"right": round(100 * (off[0] * w - off[1] * s), 1), "deep": round(100 * (off[0] * s + off[1] * w), 1),
-                     "high": round(100 * off[2], 1), "away": round(100 * g._away())})
+        aims.append({"right": round(100 * float(d[0] * w - d[1] * s), 1), "deep": round(100 * float(d[0] * s + d[1] * w), 1),
+                     "high": round(100 * float(d[2]), 1), "away": round(100 * g._away())})
         return take(*a, **k)
-    g._take = watched_take
+    g._take, g._measure, g._trace_outline = watched_take, watched_measure, watched_outline
     got = g.grab(box)
     out["aims"] = aims
     ok = c.held({kind}, only=oid)
@@ -167,7 +206,7 @@ def grab_plan(c, starts=2, only=None, seed=0):
     for t in c.targets():
         if not (t["can_grab"] and t["in_sight"]) or (only and t["type"] not in only):
             continue
-        if len(standing_spots(c, t["id"])) < 2:       # out of reach for this arm from everywhere
+        if len(possible(c, t["id"]).options) < 2:     # out of reach for this arm from everywhere
             continue
         spots = c.view_spots(t["id"], 1.2, 3.2)
         rng.shuffle(spots)

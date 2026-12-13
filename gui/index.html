@@ -351,7 +351,7 @@ function setMode() {
   const robot = DOT("background:var(--robot-fill)", m === "grab" ? "Robot (click where it should start)" : "Robot (click the floor to place, drag to aim)");
   const keys = all ? [DOT("background:#1f9d55", "Worked"), DOT("background:#d1402b", "Failed"), robot]
     : m === "find" ? [robot, DOT("border:3px solid var(--target)", "Target (only you see this)"), DOT("background:var(--pin)", "Places GPT wants to check")]
-    : m === "grab" ? [robot, DOT("border:3px solid var(--target)", "What to pick up"), DOT("background:#1f9d5566", "It can be seen from here")]
+    : m === "grab" ? [robot, DOT("border:3px solid var(--target)", "What to pick up"), DOT("background:#1f9d55", "Can stand here"), DOT("background:#d1402b", "Can't"), DOT("background:#f0a020", "Tried")]
     : [h("span", {}, "A click places the"), h("div", {class: "seg"}, ...["goal", "robot"].map(v => {
         const i = h("input", {type: "radio", name: "click", value: v}); i.checked = clickSets === v; i.onchange = () => { clickSets = v; };
         return h("label", {}, i, v); })), DOT("background:var(--robot-fill)", "Robot (drag to aim)"), DOT("border:3px solid #1f9d55", "Goal")];
@@ -414,6 +414,10 @@ function draw() {
     ctx.fillStyle = "#1f9d5555";
     const g = room.grid * s;
     for (const [i, j] of S.sight.cells) ctx.fillRect(X(i * room.grid) - g / 2, Y(j * room.grid) - g / 2, g + .5, g + .5);
+  }
+  if (busy || done) for (const [x, z, what] of S.spots || []) {                // every place it considered to stand
+    ctx.fillStyle = {good: "#1f9d55cc", blocked: "#d1402b88", tried: "#f0a020cc"}[what];
+    ctx.beginPath(); ctx.arc(X(x), Y(z), Math.max(2.2, .03 * s), 0, 7); ctx.fill();
   }
   const aim = busy || done ? S.aim : m === "grab" && !batch() ? thing()?.at : m === "drive" && !batch() ? dest : null;
   for (const r of S?.results || []) outcomeLine(r, m);

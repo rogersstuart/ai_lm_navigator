@@ -146,7 +146,7 @@ class Session:
         self.live_on = True
         self.room: dict | None = None
         self._s = {"phase": "idle", "message": "", "room": None, "robot": None, "pins": [], "trail": [],
-                   "status": "", "pics": {}, "sight": None, "results": [], "drill": None, "aim": None, "run": None, "outcome": None, "goal": None, "target": None}
+                   "status": "", "pics": {}, "sight": None, "spots": [], "results": [], "drill": None, "aim": None, "run": None, "outcome": None, "goal": None, "target": None}
         threading.Thread(target=self._work, daemon=True, name="simulator").start()
 
     @staticmethod
@@ -265,6 +265,7 @@ class Session:
         new = {"robot": [self.c.x, self.c.z, self.c.yaw]}
         if agent is not None:
             new["status"] = str(agent.dbg.get("status", ""))
+            new["spots"] = agent.dbg.get("spots") or []           # where it could stand to pick the thing up
             new["pins"] = [{"id": p.id, "what": p.what, "chance": round(p.chance), "open": p.open,
                             "kind": p.kind, "at": [float(v) for v in p.xz]} for p in getattr(agent, "pins", [])]
 
@@ -324,7 +325,7 @@ class Session:
         self.publish({"camera": self.c.last_event.frame})
 
     def fresh_start(self) -> None:
-        self._set(pins=[], trail=[], status="", message="")
+        self._set(pins=[], trail=[], spots=[], status="", message="")
         self._show_start()
 
     def _place(self, x, z, yaw) -> None:
