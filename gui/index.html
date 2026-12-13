@@ -1,0 +1,683 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot Navigator</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%232563eb'/><path d='M16 6l6 13-6-3-6 3z' fill='white'/></svg>">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#eef0f2, #15181b);
+  --panel: light-dark(#ffffff, #1e2226);
+  --sunk: light-dark(#f5f6f8, #171a1d);
+  --line: light-dark(#d5d9de, #343a41);
+  --ink: light-dark(#1b2026, #e8ebee);
+  --soft: light-dark(#59626d, #a0a9b4);
+  --robot: light-dark(#1d5fd6, #6ea3ff);
+  --robot-fill: #1d5fd6;
+  --target: #d81b78;
+  --target-ink: light-dark(#b8125f, #ff7ab8);
+  --pin: #ffc933;
+  --good: light-dark(#16753c, #62cf8c);
+  --bad: light-dark(#b3361c, #ff9a7d);
+  --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  display: grid; grid-template-rows: auto minmax(0, 1fr); }
+h1, h2, h3, p { margin: 0; }
+button, select, input { font: inherit; color: inherit; }
+button, select, input[type=number], input[type=password] { height: 34px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); padding: 0 10px; }
+select { padding-right: 4px; }
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--soft); }
+:is(button, select, input, summary, canvas, a):focus-visible { outline: 2px solid var(--robot); outline-offset: 2px; }
+:disabled { opacity: .5; cursor: default; }
+.soft { color: var(--soft); }
+.small { font-size: 12.5px; }
+
+/* ---- setup bar ---- */
+header { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 14px; padding: 10px 16px 12px; background: var(--panel);
+  border-bottom: 1px solid var(--line); }
+header h1 { font-size: 16px; font-weight: 600; align-self: center; margin-right: 8px; white-space: nowrap; }
+.field { display: grid; gap: 3px; }
+.field > span { font-size: 12px; color: var(--soft); }
+.field select { min-width: 132px; }
+#target { min-width: 210px; }
+.seg { display: flex; }
+.seg label { height: 34px; display: flex; align-items: center; padding: 0 12px; border: 1px solid var(--line); cursor: pointer; background: var(--panel); }
+.seg label:first-child { border-radius: 6px 0 0 6px; }
+.seg label:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg label:has(:checked) { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+.seg label:has(:focus-visible) { outline: 2px solid var(--robot); outline-offset: 2px; }
+#steps { width: 68px; }
+#go { min-width: 104px; font-weight: 600; background: var(--robot-fill); border-color: var(--robot-fill); color: #fff; }
+#go.stop { background: var(--panel); color: var(--bad); border-color: var(--bad); }
+#keybtn { margin-left: auto; }
+#keybtn.missing { border-color: var(--bad); color: var(--bad); }
+
+/* ---- two halves ---- */
+main { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); min-height: 0; }
+.left { display: grid; grid-template-rows: minmax(0, 1fr) auto auto; gap: 10px; padding: 12px 16px; min-height: 0; }
+.right { display: grid; grid-template-rows: auto minmax(0, 1fr); border-left: 1px solid var(--line); background: var(--panel); min-height: 0; position: relative; }
+
+.plan { position: relative; min-height: 220px; }
+#plan { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; border-radius: 6px; }
+#cover { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; gap: 4px; border-radius: 6px;
+  background: color-mix(in srgb, var(--bg) 88%, transparent); padding: 20px; }
+#random { position: absolute; top: 0; right: 0; height: 30px; font-size: 12.5px; }
+#tip { position: absolute; pointer-events: none; background: #14181cee; color: #fff; padding: 3px 8px; border-radius: 4px;
+  font-size: 12.5px; white-space: nowrap; transform: translate(12px, -28px); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; flex: none; }
+
+.status { min-height: 54px; display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); }
+.status b { font-weight: 600; }
+.status .busy { width: 10px; height: 10px; border-radius: 50%; background: var(--robot); flex: none; animation: pulse 1.2s ease-in-out infinite alternate; }
+.status.good { border-color: var(--good); } .status.good b { color: var(--good); }
+.status.bad { border-color: var(--bad); } .status.bad b { color: var(--bad); }
+.status a { margin-left: auto; white-space: nowrap; color: var(--robot); }
+@keyframes pulse { to { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { .busy { animation: none !important; } }
+
+.watch { display: grid; grid-template-columns: minmax(0, 1.62fr) minmax(0, 1fr); gap: 12px; }
+.cap2 { display: flex; align-items: center; gap: 10px; height: 26px; font-size: 12.5px; color: var(--soft); margin-bottom: 4px; white-space: nowrap; }
+.cap2 b { font-weight: 600; color: var(--ink); font-size: 13.5px; }
+#fps { font-variant-numeric: tabular-nums; }
+.cap2 .seg { margin-left: auto; color: var(--ink); }
+.cap2 .seg label { height: 26px; padding: 0 9px; }
+#live { width: 100%; aspect-ratio: 4 / 3; display: block; border-radius: 6px; background: #14181c; }
+.model { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-content: start; }
+.model figure { margin: 0; min-width: 0; }
+.model figcaption { font-size: 12px; line-height: 1.3; color: var(--soft); padding-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.model .pic { aspect-ratio: 1; background: var(--sunk); border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
+.model img { width: 100%; height: 100%; object-fit: contain; display: block; }
+
+/* ---- prompt log ---- */
+.loghead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.loghead h2 { font-size: 15px; font-weight: 600; }
+.loghead select { margin-left: auto; height: 30px; max-width: 280px; }
+#log { overflow-y: auto; padding: 12px 16px 28px; overscroll-behavior: contain; }
+.empty { color: var(--soft); max-width: 44ch; margin: 12vh auto 0; text-align: center; }
+.note { font-size: 13px; color: var(--soft); padding: 2px 0 2px 14px; border-left: 2px solid var(--line); margin-left: 4px; overflow-wrap: anywhere; }
+.ask { border: 1px solid var(--line); border-radius: 8px; margin: 12px 0; overflow: hidden; }
+.ask > h3 { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; font-size: 14px; font-weight: 600; padding: 9px 12px; background: var(--sunk); border-bottom: 1px solid var(--line); }
+.ask > h3 small { font-weight: 400; color: var(--soft); font-size: 12.5px; margin-left: auto; font-variant-numeric: tabular-nums; }
+.part { padding: 10px 12px; }
+.part + .part { border-top: 1px solid var(--line); }
+.who { font-size: 12.5px; color: var(--soft); margin-bottom: 6px; }
+.said { white-space: pre-wrap; overflow-wrap: anywhere; }
+.shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(138px, 1fr)); gap: 10px; margin-top: 10px; }
+.shot { border: 0; padding: 0; height: auto; background: none; text-align: left; display: block; width: 100%; }
+.shot .frame { position: relative; display: block; aspect-ratio: 1; background: var(--sunk); border-radius: 4px; overflow: hidden; }
+.shot img, .big img { width: 100%; height: 100%; display: block; object-fit: contain; }
+.frame svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.shot .cap { display: block; font-size: 12px; line-height: 1.35; color: var(--soft); margin-top: 4px; overflow-wrap: anywhere; }
+details { margin-top: 8px; }
+summary { cursor: pointer; color: var(--soft); font-size: 12.5px; width: fit-content; }
+pre { font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--sunk); border-radius: 4px; padding: 10px; margin: 6px 0 0; max-height: 420px; overflow: auto; }
+.answers { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 4px 10px; margin: 8px 0 0; align-items: baseline; }
+.answers .tag { width: 20px; height: 20px; border-radius: 50%; background: var(--pin); color: #2a2000; font-size: 12px; font-weight: 600; display: grid; place-items: center; align-self: center; }
+.answers .pct { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+.yes { color: var(--target-ink); font-weight: 600; }
+.err { color: var(--bad); }
+#jump { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); box-shadow: 0 2px 10px #0004; }
+
+dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--ink); padding: 18px; max-width: min(92vw, 460px); }
+dialog::backdrop { background: #0009; }
+dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
+.big .frame { position: relative; display: block; aspect-ratio: 1; }
+.big p { margin-top: 8px; }
+.row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+#keyform h2 { font-size: 16px; margin-bottom: 8px; }
+#keyform input { width: 100%; margin-top: 12px; }
+
+@media (max-width: 1000px) {
+  body { display: block; height: auto; }
+  main { display: block; }
+  .plan { height: 70vw; max-height: 560px; }
+  .watch { grid-template-columns: minmax(0, 1fr); }
+  .model { grid-template-columns: repeat(4, 1fr); }
+  .right { border-left: 0; border-top: 1px solid var(--line); }
+  #log { max-height: none; overflow: visible; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>Robot Navigator</h1>
+  <label class="field"><span>Map</span><select id="room"></select></label>
+  <label class="field"><span>Look for</span><select id="target" disabled></select></label>
+  <div class="field"><span id="goalname">When found</span>
+    <div class="seg" role="radiogroup" aria-labelledby="goalname">
+      <label><input type="radio" name="goal" value="identify" checked>Stop there</label>
+      <label><input type="radio" name="goal" value="grab">Pick it up</label>
+    </div></div>
+  <label class="field" title="The robot gives up after asking GPT this many times where to look"><span>Most looks</span><input id="steps" type="number" min="1" max="60" value="15"></label>
+  <button id="go" disabled>Start</button>
+  <button id="keybtn">API key</button>
+</header>
+
+<main>
+  <section class="left" aria-label="Map and robot">
+    <div style="display:grid;grid-template-rows:minmax(0,1fr) auto;gap:8px;min-height:0">
+      <div class="plan">
+        <canvas id="plan" tabindex="0" aria-label="Floor plan. Click the floor to place the robot, drag to aim it. Arrow keys move and turn it."></canvas>
+        <button id="random" disabled>Random start</button>
+        <div id="tip" hidden></div>
+        <div id="cover"><b id="covertitle">Choose a map to begin</b><span class="soft" id="covertext"></span></div>
+      </div>
+      <div class="legend small soft">
+        <span><i class="dot" style="background:var(--robot-fill)"></i>Robot (click the floor to place, drag to aim)</span>
+        <span><i class="dot" style="border:3px solid var(--target)"></i>Target (only you see this)</span>
+        <span><i class="dot" style="background:var(--pin)"></i>Places GPT wants to check</span>
+      </div>
+    </div>
+    <div class="status" id="status" role="status"></div>
+    <div class="watch">
+      <div>
+        <div class="cap2"><b>Live view</b><span id="fps"></span>
+          <div class="seg" role="radiogroup" aria-label="Live view from">
+            <label><input type="radio" name="view" value="eyes" checked>Robot's eyes</label>
+            <label><input type="radio" name="view" value="outside">From outside</label>
+          </div></div>
+        <canvas id="live" width="960" height="720" role="img" aria-label="Live view of the robot"></canvas>
+      </div>
+      <div>
+        <div class="cap2"><b>What the model sees</b></div>
+        <div class="model" id="views"></div>
+      </div>
+    </div>
+  </section>
+  <section class="right" aria-label="Prompt log">
+    <div class="loghead"><h2>Prompt log</h2><span class="soft small" id="totals"></span><select id="runs" aria-label="Show run"></select></div>
+    <div id="log"></div>
+    <button id="jump" hidden>Jump to latest</button>
+  </section>
+</main>
+
+<dialog id="keydlg"><form id="keyform" method="dialog">
+  <h2>OpenAI API key</h2>
+  <p>The robot sends its pictures and questions to OpenAI using your key. The key is kept in memory until you close the app; it is never saved or shown in the log.</p>
+  <input type="password" id="key" autocomplete="off" placeholder="sk-..." aria-label="OpenAI API key">
+  <div class="row"><button value="cancel" type="button" id="keycancel">Cancel</button><button value="ok" id="keyok">Use this key</button></div>
+</form></dialog>
+<dialog id="bigdlg" class="big"></dialog>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+function h(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k.startsWith("on") ? e[k] = v : k === "class" ? e.className = v : e.setAttribute(k, v);
+  e.append(...kids.filter(k => k != null));
+  return e;
+}
+function svg(tag, props = {}, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(props)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+const words = t => t.replace(/_/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
+const cap = t => t[0].toUpperCase() + t.slice(1);
+const roomName = r => r.replace(/^FloorPlan(\d+)$/, (_, n) => (n < 200 ? "Kitchen " + n : n < 300 ? "Living room " + (n - 200) : n < 400 ? "Bedroom " + (n - 300) : "Bathroom " + (n - 400)));
+async function get(url) { const r = await fetch(url); if (!r.ok) throw Error((await r.json().catch(() => ({}))).error || r.status); return r.json(); }
+async function post(url, data = {}) {
+  const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)});
+  if (!r.ok) throw Error((await r.json().catch(() => ({}))).error || r.status);
+}
+
+let S = null, room = null, start = null, planImg = null, floor = new Set(), problem = "";
+const goal = () => document.querySelector("[name=goal]:checked").value;
+const ready = () => S?.phase === "ready" && room;
+
+/* ------------------------------------------------ setup ------------------------------------------------ */
+async function loadRoom(name) {
+  problem = "";
+  room = start = planImg = null;
+  try { await post("/api/load", {room: name}); localStorage.room = name; } catch (e) { problem = e.message; }
+  await poll();
+}
+async function roomLoaded() {
+  const r = await get("/api/room");
+  if (!r || r.name !== S.room) return;
+  const img = new Image();
+  img.src = "/live/plan.jpg?room=" + encodeURIComponent(r.name);
+  await img.decode();
+  room = r; planImg = img; start = S.robot.slice();
+  floor = new Set(r.floor.map(c => c.join()));
+  fillTargets();
+  draw();
+}
+function fillTargets() {
+  const kinds = new Map();
+  for (const t of room.targets) {
+    const k = kinds.get(t.type) || {grab: false, seen: false};
+    k.grab ||= t.can_grab; k.seen ||= t.in_sight;
+    kinds.set(t.type, k);
+  }
+  const want = $("target").value || localStorage.target || "Mug";
+  const groups = [["Fits the gripper", true], ["Too big or too flat to pick up", false]].map(([label, grab]) => {
+    const g = h("optgroup", {label});
+    for (const [type, k] of [...kinds].filter(([, k]) => k.grab === grab).sort(([a], [b]) => words(a).localeCompare(words(b))))
+      g.append(h("option", {value: type, "data-grab": k.grab ? 1 : ""}, cap(words(type)) + (k.seen ? "" : " (shut away, out of sight)")));
+    return g;
+  });
+  $("target").replaceChildren(...groups);
+  $("target").value = kinds.has(want) ? want : [...kinds.keys()][0];
+  checkGrab();
+}
+function checkGrab() {
+  for (const o of $("target").options) o.disabled = goal() === "grab" && !o.dataset.grab;
+  if ($("target").selectedOptions[0]?.disabled) {
+    const first = [...$("target").options].find(o => !o.disabled);
+    if (first) $("target").value = first.value;
+  }
+}
+async function place() {
+  try { await post("/api/place", {x: start[0], z: start[1], yaw: start[2]}); problem = ""; } catch (e) { problem = e.message; }
+  poll();
+}
+async function go() {
+  if (S?.phase === "running") { $("go").disabled = true; $("go").textContent = "Stopping"; return post("/api/stop"); }
+  if (!S?.has_key) return $("keydlg").showModal();
+  problem = "";
+  try {
+    await post("/api/run", {target: $("target").value, goal: goal(), start, max_steps: +$("steps").value || 15});
+    showRun = null;
+  } catch (e) { problem = e.message; }
+  poll();
+}
+
+/* ---------------------------------------------- floor plan ---------------------------------------------- */
+const canvas = $("plan"), ctx = canvas.getContext("2d");
+let T = null;                                          // metres -> screen: {s, ox, oy}
+const X = x => T.ox + (x - room.box[0]) * T.s, Y = z => T.oy + (room.box[3] - z) * T.s;
+const world = (px, py) => [(px - T.ox) / T.s + room.box[0], room.box[3] - (py - T.oy) / T.s];
+function draw() {
+  const r = canvas.getBoundingClientRect(), d = devicePixelRatio || 1;
+  if (canvas.width !== Math.round(r.width * d) || canvas.height !== Math.round(r.height * d)) {
+    canvas.width = Math.round(r.width * d); canvas.height = Math.round(r.height * d);
+  }
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  ctx.clearRect(0, 0, r.width, r.height);
+  if (!room || !planImg) return;
+  const [x0, z0, x1, z1] = room.box, s = Math.min(r.width / (x1 - x0), r.height / (z1 - z0));
+  T = {s, ox: (r.width - (x1 - x0) * s) / 2, oy: (r.height - (z1 - z0) * s) / 2};
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(planImg, T.ox, T.oy, (x1 - x0) * s, (z1 - z0) * s);
+  const busy = S?.phase === "running", done = !!S?.outcome;
+  if (!busy && drag) {                                 // where it can stand
+    ctx.fillStyle = "#1d5fd633";
+    const g = room.grid * s;
+    for (const [i, j] of room.floor) ctx.fillRect(X(i * room.grid) - g / 2, Y(j * room.grid) - g / 2, g + .5, g + .5);
+  }
+  const type = (busy || done) && S.target ? S.target : $("target").value;
+  for (const t of room.targets) if ((room.same[type] || []).includes(t.type)) ring(X(t.at[0]), Y(t.at[1]), t.in_sight);
+  if (busy || done) {
+    const trail = busy && seen && S.trail.length ? [...S.trail, seen] : S.trail, now = busy && seen || S.robot;
+    if (trail.length > 1) {
+      for (const [w, c] of [[6, "#ffffffcc"], [3, "#1d5fd6"]]) {
+        ctx.beginPath(); ctx.lineWidth = w; ctx.strokeStyle = c; ctx.lineJoin = ctx.lineCap = "round";
+        trail.forEach(([x, z], i) => ctx[i ? "lineTo" : "moveTo"](X(x), Y(z)));
+        ctx.stroke();
+      }
+    }
+    for (const p of S.pins) pin(p);
+    if (now) robot(...now);
+  } else if (start) robot(...start);
+}
+function ring(x, y, solid) {
+  for (const [w, c] of [[7, "#ffffffdd"], [3.5, "#d81b78"]]) {
+    ctx.beginPath(); ctx.setLineDash(solid ? [] : [5, 4]); ctx.arc(x, y, 12, 0, 7); ctx.lineWidth = w; ctx.strokeStyle = c; ctx.stroke();
+  }
+  ctx.setLineDash([]);
+}
+function robot(x, z, yaw) {
+  const a = yaw * Math.PI / 180, px = X(x), py = Y(z), r = Math.max(.2 * T.s, 9);
+  ctx.save(); ctx.translate(px, py); ctx.rotate(a);
+  const g = ctx.createRadialGradient(0, 0, r, 0, 0, 1.6 * T.s);   // the 90 degrees its camera sees
+  g.addColorStop(0, "#1d5fd677"); g.addColorStop(1, "#1d5fd600");
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.arc(0, 0, 1.6 * T.s, -Math.PI * .75, -Math.PI * .25); ctx.fillStyle = g; ctx.fill();
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, 7); ctx.fillStyle = "#1d5fd6"; ctx.fill(); ctx.lineWidth = 2.5; ctx.strokeStyle = "#fff"; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, -r * .62); ctx.lineTo(r * .45, r * .42); ctx.lineTo(0, r * .15); ctx.lineTo(-r * .45, r * .42); ctx.closePath();
+  ctx.fillStyle = "#fff"; ctx.fill();
+  ctx.restore();
+}
+function pin(p) {
+  if (p.kind === "edge" && !p.open) return;
+  const x = X(p.at[0]), y = Y(p.at[1]), label = p.open && p.kind !== "edge" ? `${p.id}  ${p.chance}%` : `${p.id}`;
+  ctx.font = "600 12px 'Segoe UI', system-ui, sans-serif";
+  const w = ctx.measureText(label).width + 14;
+  ctx.globalAlpha = p.open ? 1 : .75;
+  ctx.beginPath(); ctx.roundRect(x - w / 2, y - 10, w, 20, 10);
+  ctx.fillStyle = p.open ? "#ffc933" : "#d9dce0"; ctx.fill(); ctx.lineWidth = 1.5; ctx.strokeStyle = "#2a2000"; ctx.stroke();
+  ctx.fillStyle = "#2a2000"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(label, x, y + .5);
+  ctx.globalAlpha = 1;
+}
+function nearestFloor(x, z, within = .5) {
+  let best = null, far = within;
+  for (const [i, j] of room.floor) {
+    const d = Math.hypot(i * room.grid - x, j * room.grid - z);
+    if (d < far) { far = d; best = [i * room.grid, j * room.grid]; }
+  }
+  return best && {at: best, off: far};
+}
+function thingAt(x, z) {
+  let best = null, far = .18;
+  for (const t of room.targets) { const d = Math.hypot(t.at[0] - x, t.at[1] - z); if (d < far) { far = d; best = t; } }
+  return best;
+}
+let drag = null;
+const at = e => { const r = canvas.getBoundingClientRect(); return world(e.clientX - r.left, e.clientY - r.top); };
+canvas.onpointerdown = e => {
+  if (!ready() || e.button) return;
+  const [x, z] = at(e), near = nearestFloor(x, z), thing = thingAt(x, z);
+  if (thing && (!near || near.off > .1)) {             // an object on a counter: make it the target
+    const o = [...$("target").options].find(o => o.value === thing.type);
+    if (o && !o.disabled) { $("target").value = thing.type; pickedTarget(); }
+    return;
+  }
+  if (!near) return;
+  S.outcome = null;
+  start = [...near.at, start?.[2] ?? 0];
+  drag = true;
+  canvas.setPointerCapture(e.pointerId);
+  draw();
+};
+canvas.onpointermove = e => {
+  if (!room || !T) return;
+  const [x, z] = at(e);
+  if (drag) {
+    if (Math.hypot(x - start[0], z - start[1]) > .25) start[2] = (Math.round(Math.atan2(x - start[0], z - start[1]) * 36 / Math.PI) * 5 + 360) % 360;
+    return draw();
+  }
+  const r = canvas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top, show = S?.phase === "running" || S?.outcome;
+  const p = show && S.pins.find(p => !(p.kind === "edge" && !p.open) && Math.hypot(X(p.at[0]) - px, Y(p.at[1]) - py) < 16);
+  const t = p ? null : thingAt(x, z);
+  $("tip").hidden = !p && !t;
+  if (p || t) {
+    $("tip").textContent = p ? `${p.what}${p.open ? "" : " (done)"}` : cap(words(t.type));
+    $("tip").style.left = px + "px"; $("tip").style.top = py + "px";
+  }
+  canvas.style.cursor = ready() ? (t ? "pointer" : nearestFloor(x, z) ? "crosshair" : "default") : "default";
+};
+canvas.onpointerup = canvas.onpointercancel = () => { if (drag) { drag = null; draw(); place(); } };
+canvas.onpointerleave = () => $("tip").hidden = true;
+let keyTimer;
+canvas.onkeydown = e => {
+  const turn = {ArrowLeft: -15, ArrowRight: 15}[e.key], move = {ArrowUp: .1, ArrowDown: -.1}[e.key];
+  if (!ready() || !(turn || move)) return;
+  e.preventDefault();
+  S.outcome = null;
+  if (turn) start[2] = (start[2] + turn + 360) % 360;
+  else {
+    const a = start[2] * Math.PI / 180, n = nearestFloor(start[0] + Math.sin(a) * move * 1.3, start[1] + Math.cos(a) * move * 1.3, .12);
+    if (n) start = [...n.at, start[2]];
+  }
+  draw();
+  clearTimeout(keyTimer); keyTimer = setTimeout(place, 250);
+};
+$("random").onclick = () => {
+  const open = room.floor.filter(([i, j]) => [-2, 0, 2].every(a => [-2, 0, 2].every(b => floor.has([i + a, j + b].join()))));
+  const [i, j] = (open.length ? open : room.floor)[Math.floor(Math.random() * (open.length || room.floor.length))];
+  start = [i * room.grid, j * room.grid, Math.floor(Math.random() * 24) * 15];
+  S.outcome = null;
+  draw(); place();
+};
+function pickedTarget() { localStorage.target = $("target").value; if (S?.outcome) { S.outcome = null; place(); } draw(); status(); }
+$("target").onchange = pickedTarget;
+$("room").onchange = e => loadRoom(e.target.value);
+for (const r of document.querySelectorAll("[name=goal]")) r.onchange = () => { checkGrab(); draw(); };
+$("go").onclick = go;
+new ResizeObserver(draw).observe(canvas);
+
+/* ------------------------------------------------ live ------------------------------------------------- */
+const VIEWS = {camera: "Camera", depth: "Estimated depth", map: "Its own map", hand: "Gripper camera"};
+$("views").append(...Object.entries(VIEWS).map(([n, label]) => h("figure", {},
+  h("div", {class: "pic"}, h("img", {alt: label, "data-view": n, hidden: ""})), h("figcaption", {}, label))));
+function showViews() {
+  for (const img of $("views").querySelectorAll("img")) {
+    const v = S.pics[img.dataset.view];
+    img.hidden = !v;
+    if (v && img.dataset.v !== String(v)) { img.dataset.v = v; img.src = `/live/${img.dataset.view}.jpg?v=${v}`; }
+  }
+}
+/* The live view arrives as a stream of [length][what it shows, when to show it][length][jpeg]. Frames come
+   early and wait in `reel`; this page keeps the time, so a hiccup on the other side is never seen. */
+let seen = null, beats = [], reel = [], lag = null;     // lag: this page's clock minus the app's
+async function watchLive() {
+  for (;;) {
+    try {
+      const r = (await fetch("/live/stream")).body.getReader();
+      let buf = new Uint8Array(0);
+      const need = async n => {
+        while (buf.length < n) {
+          const {value, done} = await r.read();
+          if (done) throw Error("ended");
+          const next = new Uint8Array(buf.length + value.length);
+          next.set(buf); next.set(value, buf.length); buf = next;
+        }
+      };
+      const take = async n => { await need(n); const out = buf.slice(0, n); buf = buf.subarray(n); return out; };
+      const size = async () => new DataView((await take(4)).buffer).getUint32(0);
+      for (;;) {
+        const about = JSON.parse(new TextDecoder().decode(await take(await size()))), jpeg = await take(await size());
+        if (!jpeg.length) continue;
+        const ahead = performance.now() / 1000 - about.now;
+        lag = lag === null ? ahead : Math.min(ahead, lag + .0002);              // the quickest delivery counts
+        reel.push({about, at: about.due, pic: createImageBitmap(new Blob([jpeg], {type: "image/jpeg"}))});
+        if (reel.length > 60) reel.shift();
+      }
+    } catch { await new Promise(r => setTimeout(r, 1000)); }
+  }
+}
+let showing = false;
+async function showLive() {
+  requestAnimationFrame(showLive);
+  const now = performance.now() / 1000 - lag + .004;
+  if (showing || !reel.length || reel[0].at > now) return;
+  showing = true;
+  while (reel.length > 1 && reel[1].at <= now) reel.shift();                  // too late to show them all
+  const {about, pic} = reel.shift();
+  try {
+    const p = await pic;
+    $("live").getContext("2d").drawImage(p, 0, 0, 960, 720); p.close();
+    seen = about.robot;
+    document.querySelector(`[name=view][value=${about.view}]`).checked = true;
+    beats.push(performance.now());
+    if (S?.phase === "running") draw();
+  } catch {}
+  showing = false;
+}
+setInterval(() => {                                      // frames in the last second, while it moves
+  const now = performance.now();
+  beats = beats.filter(t => now - t < 1000);
+  $("fps").textContent = S?.live_error ? "stopped: " + S.live_error : S?.phase === "running" && beats.length > 5 ? beats.length + " fps" : "";
+}, 500);
+for (const r of document.querySelectorAll("[name=view]")) r.onchange = () => post("/api/view", {view: r.value}).catch(() => {});
+function status() {
+  const el = $("status"), o = S?.outcome;
+  el.className = "status";
+  if (problem) { el.classList.add("bad"); el.replaceChildren(h("b", {}, "Can't do that"), h("span", {}, problem)); }
+  else if (S?.phase === "running") el.replaceChildren(h("i", {class: "busy"}), h("span", {}, S.waiting_for_gpt ? "Waiting for GPT's answer" : cap(S.status || "starting")));
+  else if (S?.phase === "loading") el.replaceChildren(h("i", {class: "busy"}), h("span", {}, "Loading the map"));
+  else if (o) {
+    if (o.ok !== null) el.classList.add(o.ok ? "good" : "bad");
+    el.replaceChildren(h("span", {}, h("b", {}, o.title), " ", o.detail), o.video ? h("a", {href: `/runs/${S.run}/video.mp4`, target: "_blank"}, "Watch the video") : "");
+  } else if (S?.message) { el.classList.add("bad"); el.replaceChildren(h("b", {}, "Problem"), h("span", {}, S.message)); }
+  else el.replaceChildren(h("span", {class: "soft"}, room ? `Ready to look for the ${words($("target").value)}. Press Start.` : "Choose a map."));
+}
+function controls() {
+  const busy = S.phase === "running", idle = S.phase === "ready" && !!room;
+  $("room").disabled = busy || S.phase === "loading";
+  for (const e of [$("target"), $("steps"), $("random"), ...document.querySelectorAll("[name=goal]")]) e.disabled = !idle;
+  if (!(busy && $("go").textContent === "Stopping")) { $("go").textContent = busy ? "Stop" : "Start"; $("go").disabled = !(busy || idle); }
+  $("go").classList.toggle("stop", busy);
+  $("keybtn").classList.toggle("missing", !S.has_key);
+  $("keybtn").textContent = S.has_key ? "API key set" : "Add API key";
+  const loading = S.phase === "loading" || (S.room && !room);
+  $("cover").hidden = !!room && !loading;
+  $("covertitle").textContent = loading ? "Loading the map" : S.phase === "error" ? "This map could not be loaded" : "Choose a map to begin";
+  $("covertext").textContent = loading ? "This takes about ten seconds." : S.phase === "error" ? S.message : "";
+}
+let timer, offline = false, polling = false;
+async function poll() {
+  if (polling) return;
+  polling = true;
+  clearTimeout(timer);
+  try {
+    const was = S;
+    S = await get("/api/state");
+    if (was && !was.outcome && S.outcome && was.phase !== "running" && S.phase === "ready" && was.run === S.run) S.outcome = null;   // dismissed by a new setup
+    if (offline) { offline = false; problem = ""; }
+    if (S.phase !== "loading" && S.room && room?.name !== S.room) await roomLoaded();
+    if (S.phase === "running" && was?.phase !== "running") { showRun = null; if (S.target) $("target").value = S.target; }
+    if (was?.phase === "running" && S.phase !== "running") listRuns();
+    controls(); showViews(); status(); draw();
+    await showLog();
+  } catch (e) {
+    offline = true; problem = "The app is not answering. Is its console window still open?";
+    status(); console.error(e);
+  }
+  polling = false;
+  timer = setTimeout(poll, S?.phase === "running" || S?.phase === "loading" ? 350 : 1200);
+}
+
+/* ---------------------------------------------- prompt log ---------------------------------------------- */
+let showRun = null, shown = {id: null, version: -1, items: []};
+const QUESTION = {survey: "Where should I look?", identify: "Is this really it?", robot_decision: "What should I do next?"};
+async function listRuns() {
+  const all = await get("/api/runs");
+  const cur = showRun || S?.run || "";
+  $("runs").replaceChildren(...all.map(r => h("option", {value: r.id},
+    `${cap(words(r.target))}, ${roomName(r.room).toLowerCase()}, ${new Date(r.started * 1000).toLocaleString([], {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"})}${r.outcome ? r.outcome.ok ? " ✓" : r.outcome.ok === null ? " (stopped)" : " ✗" : ""}`)));
+  $("runs").hidden = !all.length;
+  if (cur) $("runs").value = cur; else if (all.length && !showRun) { $("runs").prepend(h("option", {value: ""}, "Earlier runs")); $("runs").value = ""; }
+}
+$("runs").onchange = e => { showRun = e.target.value || null; showLog(); };
+async function showLog() {
+  const id = showRun || S.run, live = id === S.run, version = live ? S.log_version : 0;
+  if (!id) {
+    if (shown.id !== "none") {
+      $("log").replaceChildren(h("p", {class: "empty"}, "Every question the robot asks GPT will appear here, with the pictures it sent and the answer it got."));
+      $("totals").textContent = ""; shown = {id: "none", version: 0, items: []};
+    }
+    return;
+  }
+  if (shown.id === id && shown.version === version) return;
+  const d = await get(`/runs/${id}/log.json`), box = $("log");
+  const fresh = shown.id !== id, stick = fresh ? live : box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  if (fresh) {
+    box.replaceChildren(h("p", {class: "note"}, `${cap(words(d.target))} in ${roomName(d.room).toLowerCase()}, starting at (${d.start[0].toFixed(1)}, ${d.start[1].toFixed(1)}) facing ${Math.round(d.start[2])}°.${d.goal === "grab" ? " Pick it up when found." : ""}`));
+    shown = {id, items: []};
+    if (live) listRuns();
+  }
+  d.items.forEach((item, i) => {
+    const old = shown.items[i];
+    if (old && old.status === item.status) return;
+    const el = item.kind === "ask" ? askCard(item, id) : h("p", {class: "note"}, item.text.replace(/^-> /, ""));
+    old ? old.el.replaceWith(el) : box.append(el);
+    shown.items[i] = {status: item.status, el};
+  });
+  if (d.outcome && !shown.end) {
+    shown.end = true;
+    box.append(h("p", {class: "note"}, h("b", {class: d.outcome.ok ? "" : "err"}, d.outcome.title + ". "), d.outcome.detail + " ",
+      d.outcome.video ? h("a", {href: `/runs/${id}/video.mp4`, target: "_blank"}, "Watch the video") : ""));
+  }
+  shown.version = version;
+  const asks = d.items.filter(i => i.kind === "ask"), tokens = asks.reduce((n, a) => n + (a.tokens ? a.tokens.in + a.tokens.out : 0), 0);
+  $("totals").textContent = `${asks.length} question${asks.length === 1 ? "" : "s"}${tokens ? `, ${tokens.toLocaleString()} tokens` : ""}`;
+  if (stick) box.scrollTop = box.scrollHeight; else if (fresh) box.scrollTop = 0;
+  jump();
+}
+function jump() { const b = $("log"); $("jump").hidden = S?.phase !== "running" || (showRun && showRun !== S.run) || b.scrollHeight - b.scrollTop - b.clientHeight < 80; }
+$("log").onscroll = jump;
+$("jump").onclick = () => $("log").scrollTop = $("log").scrollHeight;
+
+const letter = i => String.fromCharCode(65 + i);
+const ok2 = p => Array.isArray(p) && p.length === 2, ok4 = b => Array.isArray(b) && b.length === 4;
+/* GPT's answer, drawn on picture `i`: pink box = the target, yellow letters = places to check */
+function marks(item, i) {
+  const r = item.reply, out = [];
+  if (!r) return out;
+  const view = item.question === "identify" ? 0 : +(/^VIEW (\d+)/.exec(item.images[i].caption || "") || [0, -1])[1];
+  const box = item.question === "identify" ? (i === 0 && r.is_target ? r.box : null) : r.target?.view === view ? r.target.box : null;
+  if (ok4(box)) out.push({box});
+  (r.points || []).forEach((p, k) => { if (p.view === view && ok2(p.point)) out.push({at: p.point, text: letter(k)}); });
+  if (r.view === view && ok2(r.point)) out.push({at: r.point, text: "→"});
+  return out;
+}
+function picture(item, i, run, big) {
+  const s = svg("svg", {viewBox: "0 0 100 100"}), k = big ? .4 : 1;
+  for (const m of marks(item, i)) {
+    if (m.box) {
+      const [x0, y0, x1, y1] = m.box.map(v => v * 100), pad = big ? .4 : 1.5;
+      for (const [w, c] of [[5 * k, "#fff"], [2.6 * k, "#d81b78"]])
+        s.append(svg("rect", {x: x0 - pad, y: y0 - pad, width: Math.max(0, x1 - x0) + 2 * pad, height: Math.max(0, y1 - y0) + 2 * pad, fill: "none", stroke: c, "stroke-width": w, rx: 1}));
+    } else {
+      const [x, y] = m.at.map(v => v * 100);
+      s.append(svg("circle", {cx: x, cy: y, r: 7 * k, fill: "#ffc933", stroke: "#2a2000", "stroke-width": k}),
+        svg("text", {x, y: y + 3.2 * k, "font-size": 9 * k, "font-weight": 600, "text-anchor": "middle", fill: "#2a2000", "font-family": "Segoe UI, system-ui"}, m.text));
+    }
+  }
+  return h("span", {class: "frame"}, h("img", {src: `/runs/${run}/${item.images[i].src}`, alt: item.images[i].caption || "Picture sent to GPT", loading: "lazy"}), s);
+}
+function enlarge(item, i, run) {
+  const d = $("bigdlg"), close = h("button", {onclick: () => d.close()}, "Close");
+  d.replaceChildren(picture(item, i, run, true), h("p", {}, item.images[i].caption || "The close-up GPT was asked about"), h("div", {class: "row"}, close));
+  d.onclick = e => { if (e.target === d) d.close(); };
+  d.showModal();
+}
+function askCard(item, run) {
+  const meta = item.status === "waiting" ? "waiting for GPT" : [item.seconds != null && `${item.seconds} s`, item.tokens && `${(item.tokens.in + item.tokens.out).toLocaleString()} tokens`, item.model].filter(Boolean).join(", ");
+  return h("article", {class: "ask"},
+    h("h3", {}, `${item.n}. ${QUESTION[item.question] || cap(words(item.question))}`, h("small", {}, meta)),
+    h("div", {class: "part"}, h("div", {class: "who"}, "Robot sent"), h("div", {class: "said"}, item.text),
+      h("div", {class: "shots"}, ...item.images.map((im, i) => h("button", {class: "shot", onclick: () => enlarge(item, i, run), title: "Enlarge"},
+        picture(item, i, run), h("span", {class: "cap"}, im.caption || "Close-up")))),
+      item.system ? h("details", {}, h("summary", {}, "Standing instructions (sent every time)"), h("pre", {}, item.system)) : null),
+    item.status === "waiting" ? null : h("div", {class: "part"}, h("div", {class: "who"}, "GPT answered"), ...answer(item)));
+}
+function answer(item) {
+  if (item.status === "failed") return [h("p", {class: "err"}, item.error)];
+  const r = item.reply, raw = h("details", {}, h("summary", {}, "Exact answer"), h("pre", {}, r ? JSON.stringify(r, null, 2) : item.raw || "(empty)"));
+  if (!r) return [h("p", {class: "err"}, "The answer was empty or cut off."), raw];
+  if (item.question === "identify")
+    return [h("p", {}, h("span", {class: r.is_target ? "yes" : ""}, r.is_target ? "Yes: " : "No: "), r.what || ""), h("p", {class: "soft"}, r.shape || ""), raw];
+  if (item.question !== "survey") return [h("p", {}, r.reasoning || ""), raw];
+  const out = [h("p", {}, r.scene || "")];
+  out.push(r.target ? h("p", {class: "yes"}, `Sees the target in view ${r.target.view}.`) : h("p", {}, "Does not see the target."));
+  if (r.points?.length) out.push(h("div", {class: "answers"}, ...r.points.flatMap((p, k) => [h("span", {class: "tag"}, letter(k)), h("span", {class: "pct"}, `${Math.round(p.chance)}%`), h("span", {}, p.what, p.kind === "opening" ? h("span", {class: "soft"}, " (way through)") : null)])));
+  if (r.pins?.length) out.push(h("p", {class: "soft small", style: "margin-top:8px"}, "Changed its mind about: " + r.pins.map(p => `place ${p.id}, now ${Math.round(p.chance)}%`).join("; ")));
+  return [...out, raw];
+}
+
+/* ------------------------------------------------ key -------------------------------------------------- */
+$("keybtn").onclick = () => { $("key").value = ""; $("keydlg").showModal(); };
+$("keycancel").onclick = () => { $("key").value = ""; $("keydlg").close(); };
+$("keyform").onsubmit = async () => {
+  const key = $("key").value.trim(); $("key").value = "";
+  if (key) { try { await post("/api/key", {key}); problem = ""; } catch (e) { problem = e.message; } poll(); }
+};
+
+/* ------------------------------------------------ begin ------------------------------------------------ */
+(async () => {
+  const rooms = await get("/api/rooms");
+  $("room").append(...rooms.map(r => h("option", {value: r}, roomName(r))));
+  watchLive(); showLive();
+  await poll();
+  await listRuns();
+  if (S.room || S.phase === "loading") $("room").value = S.room || $("room").value;
+  else { $("room").value = rooms.includes(localStorage.room) ? localStorage.room : rooms.includes("FloorPlan10") ? "FloorPlan10" : rooms[0]; loadRoom($("room").value); }
+})();
+</script>
+</body>
+</html>

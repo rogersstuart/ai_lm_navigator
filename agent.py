@@ -124,15 +124,21 @@ def _write_trace(path, trace, result):
     print(f"[trace] wrote {len(trace)} steps + result -> {path}")
 
 
-def run_episode(c, args):
-    """Run one object-goal episode on controller `c` (reset to args.scene). Returns
+def run_episode(c, args, watch=None):
+    """Run one object-goal episode on controller `c` (reset to args.scene). `watch` (the app, see
+    gui/session.py) gets to see it live: watch.client stands in for the OpenAI client, watch.log(text)
+    gets the robot's remarks, watch.agent is set, and watch.show(**pictures) is called with the
+    pictures the robot works from. Returns
     (result, recorder); result has claimed/success/steps/reason/path_len/shortest/spl, where
     `claimed` is the robot's own belief and `success` is confirmed by the simulator. Does NOT
     stop the controller, so a metrics batch can reuse it across scenes."""
     if args.brain != "ranker" and args.depth != "neural":
         raise SystemExit(f"--brain {args.brain} needs --depth neural: the map and distances GPT is shown "
                          "must come from the depth model, never from the simulator.")
-    c.reset(args.scene)
+    start_at = getattr(args, "start", None)
+    if start_at and not hasattr(c, "place"):
+        raise SystemExit("--start needs --sim mujoco.")
+    c.reset(args.scene, **({"start": start_at} if start_at else {}))
     sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
                               localizer=make_localizer(c, args.localize, args.odom_noise, args.vo))
     grid = OccupancyGrid()
@@ -161,18 +167,31 @@ def run_episode(c, args):
                            path=getattr(follower, "last_path", None),
                            frame=f, dets=dets, surfaces=surfaces)
         recorder.debug_compose = debug_frame
+    if watch:
+        from robot.debugview import depth_panel
+
+        def look(rgb):
+            """The same for the app's model view: picture, its depth and the map, from one instant."""
+            f = sensor.read()
+            grid.last_pose = f.pose
+            watch.show(camera=rgb, depth=np.asarray(depth_panel(f, grid, 320)), map=grid.to_image())
+        recorder.show, recorder.look, recorder.keep = watch.show, look, False
 
     if args.brain in ("vision", "poi"):
         Agent, Brain = (PoiAgent, PoiBrain) if args.brain == "poi" else (VisionAgent, VisionBrain)
-        agent = Agent(c, sensor, grid, follower, memory, Brain(model=args.model),
-                      args.target, recorder, dbg=dbg, identify_only=args.goal != "reach")
+        log = watch.log if watch else print
+        agent = Agent(c, sensor, grid, follower, memory,
+                      Brain(model=args.model, client=watch.client if watch else None),
+                      args.target, recorder, dbg=dbg, log=log, identify_only=args.goal != "reach")
+        if watch:
+            watch.agent = agent
         result = agent.run(args.max_steps)
         _judge(result, c, args.target, agent.claim)
         if args.goal == "grab" and result["claimed"]:
             if not hasattr(c, "move_arm"):
                 raise SystemExit("--goal grab needs --sim mujoco: only that simulator has the arm.")
             # GPT's part ends here: one box. The grabbing subsystem decides how.
-            got = Grabber(c, sensor, follower, recorder, dbg=dbg).grab(agent.claim["box"])
+            got = Grabber(c, sensor, follower, recorder, dbg=dbg, log=log).grab(agent.claim["box"])
             result.update(reason=got["why"], claimed=got["grasped"],
                           success=c.held(accepted_types(args.target)))         # referee: really held?
             agent.trace.append({"grasp": got})
@@ -336,6 +355,8 @@ def run_episode(c, args):
 def main() -> None:
     ap = common_parser("Stage 4: LLM object-goal navigation on the honest autonomy stack.")
     ap.add_argument("--model", default=None, help="override OPENAI_MODEL")
+    ap.add_argument("--start", default=None, metavar="X,Z,YAW", type=lambda s: tuple(map(float, s.split(","))),
+                    help="where the robot starts (m, m, degrees clockwise; MuJoCo only)")
     add_brain_arg(ap)
     add_goal_arg(ap)
     add_depth_arg(ap)

@@ -79,7 +79,10 @@ class Grabber:
             x = np.clip(0.5 + (v @ np.cross(fwd, up)) / z / 2, half, 1 - half)
             y = np.clip(0.5 - (v @ up) / z / 2, half, 1 - half)
             win = (x - half, y - half, x + half, y + half)
-        return Shot.make(self.c.hand_image(win), pos, fwd, up, win)
+        pic = self.c.hand_image(win)
+        if self.recorder.show:
+            self.recorder.show(hand=pic)
+        return Shot.make(pic, pos, fwd, up, win)
 
     def _close(self) -> float:
         """Close-up size that keeps the target a good ~150 pixels big at any distance."""

@@ -59,6 +59,9 @@ class Recorder:
         # If set to fn(rgb)->composite, emit ONE diagnostic composite per action (instead of the
         # raw sub-stepped frames). Set by --debug to record a debug reel. See robot/debugview.py.
         self.debug_compose = None
+        # The app: `show(**{name: rgb})` gets the pictures the robot works from, `look(rgb)` is called
+        # with every camera picture, and with keep=False no frames are kept here (it films by itself).
+        self.show, self.look, self.keep = None, None, True
 
     def _track(self, controller, e):
         p = controller.last_event.metadata["agent"]["position"]
@@ -69,9 +72,11 @@ class Recorder:
         return e
 
     def _emit(self, sub_frames, last_event):
+        if self.look is not None:
+            self.look(last_event.frame)
         if self.debug_compose is not None:
             self.frames.append(self.debug_compose(last_event.frame))   # one composite per action
-        else:
+        elif self.keep:
             self.frames.extend(sub_frames)
 
     def capture(self, controller):

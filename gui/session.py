@@ -1,0 +1,313 @@
+"""The app's engine room: ONE thread owns the simulator and does what the screen asks for, in order
+(load a room, show a starting spot, run the robot). The web server only drops requests in the queue
+and reads `snapshot()`.
+
+What a person sees here (floor plan, where the target is, the referee's verdict) goes to the screen
+only. The robot and GPT get exactly what `agent.py` gives them.
+"""
+
+from __future__ import annotations
+
+import io
+import math
+import os
+import queue
+import re
+import threading
+import time
+import traceback
+from argparse import Namespace
+
+import numpy as np
+from PIL import Image
+
+from gui.live import Film, LiveView
+from gui.runlog import RUNS, LoggedClient, RunLog, explain
+from robot.targets import accepted_types
+
+PX = 640
+
+
+class Stopped(Exception):
+    """The person pressed Stop."""
+
+
+def rooms_on_disk() -> list[str]:
+    from robot.mujoco_sim import scenes_dir
+    names = [p.name.removesuffix("_physics.xml") for p in
+             (scenes_dir() / "scenes" / "ithor").glob("*_physics.xml")]
+    return sorted(names, key=lambda n: (re.sub(r"\d+", "", n), int(re.sub(r"\D", "", n) or 0)))
+
+
+def _jpeg(rgb, quality=85) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(rgb)).convert("RGB").save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
+
+
+def _crop_map(img, margin=8):
+    """The explored part of the robot's (mostly unexplored, hence grey) map, as a sharp square."""
+    ys, xs = np.nonzero((img != 128).any(axis=2))
+    if not len(ys):
+        return img
+    cy, cx = (ys.min() + ys.max()) // 2, (xs.min() + xs.max()) // 2
+    r = max(ys.max() - ys.min(), xs.max() - xs.min()) // 2 + margin
+    p = np.pad(img, ((r, r), (r, r), (0, 0)), constant_values=128)[cy:cy + 2 * r, cx:cx + 2 * r]
+    k = max(1, 420 // p.shape[0])
+    return p.repeat(k, axis=0).repeat(k, axis=1)
+
+
+def verdict(result: dict, goal: str, target: str) -> dict:
+    """{"ok", "title", "detail"}: what happened, in plain words. The simulator is the referee."""
+    really, claimed, ok = result.get("really"), result["claimed"], result["success"]
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", target).lower()
+    looks = f"{result['steps']} look{'s' if result['steps'] != 1 else ''}"
+    if goal == "grab" and ("really" in result or claimed):
+        if claimed and ok:
+            return dict(ok=True, title=f"Picked up the {words}", detail="Confirmed: it is in the gripper.")
+        if claimed:
+            return dict(ok=False, title="It thinks it has it, but it doesn't",
+                        detail=f"Nothing that counts as a {words} is in the gripper.")
+        return dict(ok=False, title="Found it, but could not pick it up" if really in accepted_types(target)
+                    else f"Went for the wrong thing: {really}", detail=f"Reason: {result['reason']}.")
+    if claimed and ok:
+        also = "" if really in (None, target) else f" (a {really.lower()}, which counts)"
+        return dict(ok=True, title=f"Found the {words}", detail=f"Confirmed by the simulator{also}, after {looks}.")
+    if claimed:
+        return dict(ok=False, title="It pointed at the wrong thing",
+                    detail=f"It says this is the {words}; it is really: {really or 'nothing in particular'}.")
+    why = {"timeout": f"It used up its {looks} without finding it.",
+           "searched everywhere": f"It ran out of places to look, after {looks}."}
+    return dict(ok=False, title=f"Did not find the {words}", detail=why.get(result["reason"], result["reason"]))
+
+
+class _Watch:
+    """What run_episode talks to while the robot is working (see agent.run_episode)."""
+
+    def __init__(self, session, client, log: RunLog, grab: bool) -> None:
+        self.session, self.runlog, self.grab = session, log, grab
+        self.client = LoggedClient(client, log, self.stand_still)
+        self.agent, self.grabbing = None, False
+
+    def check_stop(self) -> None:
+        if self.session.stop_flag.is_set():
+            raise Stopped
+
+    def log(self, text) -> None:
+        print(text)
+        self.runlog.note(text)
+
+    def show(self, **pics) -> None:
+        self.check_stop()
+        if "map" in pics:
+            pics["map"] = _crop_map(pics["map"])
+        self.session.publish(pics, self.agent)
+
+    def moved(self, seconds=None) -> None:
+        """The controller reports a motion: play it, and wait for the one before."""
+        live = self.session.live
+        if self.grab and self.agent and self.agent.claim and not self.grabbing:
+            self.grabbing = True                      # the arm is best seen from outside
+            live.choose("outside")
+        live.move(self.session.c, seconds, self.check_stop)
+
+    def stand_still(self) -> None:
+        """Before a sharp photo or a question to GPT: let the robot get there first."""
+        self.session.live.drain(self.check_stop)
+        self.check_stop()
+
+
+class Session:
+    def __init__(self, client_factory=None, runs=RUNS) -> None:
+        """`client_factory(key)` -> OpenAI-like client (tests pass a scripted one)."""
+        self.live = LiveView()
+        self.make_client = client_factory or self._openai
+        self.needs_key = client_factory is None
+        self.key = os.getenv("OPENAI_API_KEY") or None            # memory only: never saved or logged
+        self.runs = runs
+        self.c = None
+        self.stop_flag = threading.Event()
+        self._todo: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._pics: dict[str, bytes] = {}
+        self._count = 0
+        self.log: RunLog | None = None
+        self.watch: _Watch | None = None
+        self.room: dict | None = None
+        self._s = {"phase": "idle", "message": "", "room": None, "robot": None, "pins": [], "trail": [],
+                   "status": "", "pics": {}, "run": None, "outcome": None, "goal": None, "target": None}
+        threading.Thread(target=self._work, daemon=True, name="simulator").start()
+
+    @staticmethod
+    def _openai(key):
+        from openai import OpenAI
+        return OpenAI(api_key=key, max_retries=4)
+
+    # --- called by the web server -------------------------------------------------------
+    def snapshot(self) -> dict:
+        log = self.log
+        waiting = bool(log and log.data["items"] and log.data["items"][-1].get("status") == "waiting")
+        with self._lock:
+            return {**self._s, "waiting_for_gpt": waiting, "live_error": self.live.error, "has_key": bool(self.key) or not self.needs_key,
+                    "log_version": log.version if log else 0}
+
+    def picture(self, name) -> bytes | None:
+        with self._lock:
+            return self._pics.get(name)
+
+    def ask_load(self, room: str) -> None:
+        if room not in rooms_on_disk():
+            raise ValueError(f"{room} is not on this computer")
+        self._claim("loading", f"Loading {room}")
+        self._todo.put((self._load, (room,)))
+
+    def ask_place(self, x, z, yaw) -> None:
+        with self._lock:
+            if self._s["phase"] != "ready":
+                raise ValueError("wait until the robot is idle")
+        self._todo.put((self._place, (float(x), float(z), float(yaw))))
+
+    def ask_run(self, target: str, goal: str, start, max_steps=15, model=None) -> None:
+        if not (self.key or not self.needs_key):
+            raise ValueError("an OpenAI API key is needed")
+        if goal not in ("identify", "grab"):
+            raise ValueError("unknown goal")
+        if not self.room or target not in {t["type"] for t in self.room["targets"]}:
+            raise ValueError(f"there is no {target} in this room")
+        start = tuple(float(v) for v in start)
+        if len(start) != 3 or not all(map(math.isfinite, start)):
+            raise ValueError("bad start position")
+        steps = min(max(int(max_steps), 1), 60)
+        self._claim("running", "Starting")
+        self.stop_flag.clear()
+        self._todo.put((self._run, (target, goal, start, steps, model or None)))
+
+    def stop(self) -> None:
+        self.stop_flag.set()
+
+    def close(self) -> None:
+        self.stop_flag.set()
+        self.live.close()
+        if self.c is not None:
+            self.c.camera.close()
+
+    # --- shared state ---------------------------------------------------------------------
+    def _claim(self, phase, message) -> None:
+        with self._lock:
+            if self._s["phase"] in ("loading", "running"):
+                raise ValueError("the robot is busy")
+            self._s.update(phase=phase, message=message)
+
+    def _set(self, **kw) -> None:
+        with self._lock:
+            self._s.update(kw)
+
+    def publish(self, pics: dict, agent=None) -> None:
+        """New pictures + where everything is, in one go, so the screen never mixes moments; shown when
+        the live view has played the motion that led here."""
+        jpg = {k: _jpeg(v) for k, v in pics.items()}
+        new = {"robot": [self.c.x, self.c.z, self.c.yaw]}
+        if agent is not None:
+            new["status"] = str(agent.dbg.get("status", ""))
+            new["pins"] = [{"id": p.id, "what": p.what, "chance": round(p.chance), "open": p.open,
+                            "kind": p.kind, "at": [float(v) for v in p.xz]} for p in getattr(agent, "pins", [])]
+
+        def apply():
+            with self._lock:
+                s = self._s
+                self._pics.update(jpg)
+                self._count += 1                      # never reused, so no browser shows an old one
+                s["pics"] = {**s["pics"], **{k: self._count for k in jpg}}
+                s.update(new)
+                if agent is not None and (not s["trail"] or math.dist(s["trail"][-1], new["robot"][:2]) > 0.05):
+                    s["trail"] = s["trail"] + [new["robot"][:2]]
+        self.live.at_arrival(apply)
+
+    # --- the simulator thread ---------------------------------------------------------------
+    def _work(self) -> None:
+        while True:
+            job, args = self._todo.get()
+            if job == self._place and not self._todo.empty():
+                continue                              # a newer request is already waiting
+            try:
+                job(*args)
+            except Exception as e:                    # keep the app alive; say what went wrong
+                traceback.print_exc()
+                self._set(phase="ready" if self.room else "error", message=explain(e))
+
+    def _load(self, room) -> None:
+        from robot.mujoco_sim import GRID, MujocoController
+        from robot.mujoco_sim import scenes_dir
+        self.room = None
+        self._set(room=None, robot=None, pins=[], trail=[], outcome=None, status="", pics={})
+        self.live.load(scenes_dir() / "scenes" / "ithor" / f"{room}_physics.xml")      # side by side
+        try:
+            if self.c is None:
+                self.c = MujocoController(room, PX, PX)
+                self.c.camera.before = self.live.let_through
+            else:
+                self.c.reset(room)
+        except Exception:
+            if self.c is not None:
+                self.c.camera.close()
+            self.c = None                             # half-loaded: start afresh next time
+            raise
+        plan, box = self.c.floor_plan()
+        self.room = {"name": room, "box": box, "grid": GRID, "floor": sorted(self.c._free_cells()),
+                     "targets": self.c.targets()}
+        self.room["same"] = {t["type"]: sorted(accepted_types(t["type"])) for t in self.room["targets"]}
+        with self._lock:
+            self._pics["plan"] = _jpeg(plan, 90)
+        self.live.wait_loaded()
+        self._show_start()
+        self._set(phase="ready", room=room, message="")
+
+    def _show_start(self) -> None:
+        self.live.choose("eyes")
+        self.live.jump(self.c)
+        self.publish({"camera": self.c.last_event.frame})
+
+    def _place(self, x, z, yaw) -> None:
+        self.c.reset(start=(x, z, yaw))
+        self._set(pins=[], trail=[], outcome=None, status="", message="", pics={})
+        self._show_start()
+
+    def _run(self, target, goal, start, max_steps, model) -> None:
+        import agent as robot_agent
+        log = RunLog(self.runs, room=self.room["name"], target=target, goal=goal, start=list(start))
+        self.log = log
+        self._set(run=log.id, outcome=None, pins=[], trail=[], goal=goal, target=target, pics={},
+                  status="getting ready", message="")
+        film = None
+        try:
+            film = Film(log.dir / "video.mp4")
+            self.live.sinks.append(film.add)
+            self.c.reset(start=start)
+            self._show_start()
+            watch = self.watch = _Watch(self, self.make_client(self.key), log, goal == "grab")
+            self.live.awake = True
+            self.c.on_motion, self.c.on_photo = watch.moved, watch.stand_still
+            args = Namespace(scene=self.room["name"], target=target, goal=goal, start=start, brain="poi",
+                             model=model, max_steps=max_steps, depth="neural", depth_scale="ground",
+                             localize=False, odom_noise=0.03, vo=False, smooth=False, substeps=1,
+                             debug=False, verbose=False, trace=None)
+            result, _ = robot_agent.run_episode(self.c, args, watch)
+            self.live.drain(watch.check_stop)
+            outcome = verdict(result, goal, target)
+        except Stopped:
+            outcome = dict(ok=None, title="Stopped", detail="You stopped this run.")
+        except Exception as e:
+            traceback.print_exc()
+            outcome = dict(ok=False, title="The run broke off", detail=explain(e))
+        self.c.on_motion = self.c.on_photo = None
+        self.live.cut()
+        if film:
+            self._set(status="saving the video")
+            try:
+                time.sleep(0.2)                       # the last frame is still on its way
+                self.live.sinks.remove(film.add)
+                outcome["video"] = film.close()
+            except Exception:                         # a lost video must not hide the result
+                traceback.print_exc()
+        log.finish(outcome)
+        self._set(phase="ready", outcome=outcome, status="")

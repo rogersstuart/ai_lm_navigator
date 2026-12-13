@@ -77,6 +77,24 @@ heights, no GPT, no depth model; ~2 cm), `robot/grasp.py` walks up, refines, sli
 until square, and grabs. The hand tolerates ~2 cm sideways, ~3 cm in depth/height. Once measured, the
 position is trusted: matches that disagree are refused, since the object isn't moving.
 
+**The app (`app.py`, `gui/`, `Robot Navigator.bat`)**: the user's graphical front end -- choose map, start
+and target, watch live, read the prompt log. Plain standard-library web server on localhost + one HTML
+page, no build step. `gui/session.py`: one thread owns the simulator; `agent.run_episode(c, args, watch)`
+streams to it. `gui/runlog.py`: `LoggedClient` wraps the OpenAI client, so the log is exactly what was
+sent. Floor plan, target markers and verdicts are for the person only and must never reach robot or GPT.
+The API key stays in memory. `tests/test_app.py` runs it all with a scripted GPT. All model-view panels
+must show the same moment.
+
+**Live view (`gui/live.py`), user rules: at least 24 fps in motion, highest render quality (never turn
+quality down for speed), and the robot must not look faster than it could be.** A second renderer plays
+each step as sub-steps at SPEED/TURN on a fixed clock, a few frames ahead; the simulator waits for it.
+It is for people only; "What the model sees" shows the pictures the robot and GPT work from.
+
+**NPU (`robot/npu.py`, `tools/setup_npu.py`, `tools/npu_worker.py`)**: the same depth model on the
+Snapdragon NPU, ~60 ms instead of ~430 ms, <1% different. WSL can't reach the NPU, so a private Windows
+Python runs it, talking through a pipe; falls back to the CPU (`NAV_NPU=0` forces that). Save the model
+from a live session, not with `ort.ModelCompiler`: that file runs 3x slower.
+
 **Camera: fixed, zoom only (user decision).** Pan/tilt was tried and dropped as too complicated: to
 look elsewhere the robot turns its body. GPT's `zoom` points at something in a picture and gets a sharp
 close-up of it (a crop from a high-resolution camera). Synonyms count (`robot/targets.py`: a cup is a

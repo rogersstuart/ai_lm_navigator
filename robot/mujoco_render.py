@@ -14,6 +14,7 @@ renderer picks it automatically when /dev/dxg exists, unless GALLIUM_DRIVER is a
 
 from __future__ import annotations
 
+import io
 import math
 import os
 import pickle
@@ -137,10 +138,29 @@ PLACE_BESIDE = {"FloorPlan10": {"Mug": "CoffeeMachine"}}
 _BODY = {"Mug": "mug_", "CoffeeMachine": "coffeemaker_"}        # body-name prefixes in the scene files
 
 
-def arrange(spec, room: str) -> None:
-    """Apply PLACE_BESIDE to an MjSpec, in place: stand the object on the same surface as its
-    neighbour, clear of everything else. Both the renderer and the simulator must call this."""
+def _level(spec) -> None:
+    """Put the floor at height 0 (FloorPlan3's is 22 cm up, so the robot found no floor there)."""
     import mujoco
+    m = spec.compile()
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    group = np.array([k == VISUAL_GROUP for k in range(6)], np.uint8)
+    hit, c, r = np.zeros(1, np.int32), m.stat.center, m.stat.extent
+    z = [1.9 - mujoco.mj_ray(m, d, np.array([x, y, 1.9]), np.array([0, 0, -1.0]), group, 1, -1, hit)
+         for x in np.arange(c[0] - r, c[0] + r, 0.3) for y in np.arange(c[1] - r, c[1] + r, 0.3)]
+    z = [h for h in z if abs(h) < 0.5]
+    floor = float(np.median(z)) if z else 0.0
+    if abs(floor) > 0.03:
+        for thing in [*spec.worldbody.bodies, *spec.worldbody.geoms]:
+            thing.pos = np.asarray(thing.pos) - [0, 0, floor]
+
+
+def arrange(spec, room: str) -> None:
+    """Level the floor and apply PLACE_BESIDE to an MjSpec, in place: stand the object on the same
+    surface as its neighbour, clear of everything else. Both the renderer and the simulator must call
+    this."""
+    import mujoco
+    _level(spec)
     todo = PLACE_BESIDE.get(room, {})
     if not todo:
         return
@@ -270,6 +290,7 @@ class SceneCamera:
         self._size = (width, height, fov)
         self._proc = None
         self.gpu = None                              # name of the device actually rendering
+        self.before = lambda: None                   # called before each picture (the app's live view)
 
     def load(self, xml) -> None:
         self.close()
@@ -283,12 +304,24 @@ class SceneCamera:
         self.gpu = self._ask((str(xml), *self._size))
 
     def rgb(self, pos, forward, up) -> np.ndarray:
+        self.before()
         return self._ask(("rgb", pos, forward, up))
 
     def rgb_part(self, pos, forward, up, window) -> np.ndarray:
         """Only the part `window` = (x0, y0, x1, y1) (0..1) of the rgb picture, at full resolution:
         what cropping a much higher-resolution photo would give."""
+        self.before()
         return self._ask(("rgb_part", pos, forward, up, window))
+
+    def overhead(self, centre, half, cut) -> np.ndarray:
+        """Straight-down picture without perspective, `2 * half` metres square, of everything below
+        the height `cut`. For people (the app's floor plan): no robot could take it."""
+        return self._ask(("overhead", centre, half, cut))
+
+    def stream(self, pos, forward, up, fov, state) -> bytes | None:
+        """For moving pictures: order a frame and get the PREVIOUS one, as JPEG (None the first time).
+        Same quality as `rgb`; it only never waits for the picture just ordered."""
+        return self._ask(("stream", pos, forward, up, fov, state))
 
     def set_state(self, qpos, mocap_pos, mocap_quat) -> None:
         """Show the robot, its arm and any moved objects where the simulator has them now."""
@@ -367,6 +400,45 @@ class _Filament:
     def rgb_part(self, pos, forward, up, window):
         self._render("rgb", pos, forward, up, window)
         return self._rgb
+
+    def stream(self, pos, forward, up, fov, state):
+        if not hasattr(self, "_reel"):
+            self._reel = [np.zeros_like(self._rgb) for _ in range(2)]
+            for k, buf in enumerate(self._reel):
+                self._r.target(f"reel{k}", buf)
+            self._frames = []
+        self.set_state(*state)
+        k = len(self._frames) and 1 - self._frames[-1][0]
+        rf, read = self._rf, self._r._reads[f"reel{k}"]
+        top = self.NEAR * math.tan(math.radians(fov) / 2)
+        view = self._view_cls(scene="room", target="")                # its defaults = what `rgb` uses
+        q = rf.RenderRequest()
+        q.scene, q.target = self._r.scene("room"), read.target
+        q.camera = rf.Camera(pos=pos, forward=forward, up=up, frustum_bottom=-top, frustum_top=top,
+                             frustum_center=0, frustum_near=self.NEAR, frustum_far=self.FAR)
+        q.viewport.left = q.viewport.bottom = 0
+        q.viewport.width, q.viewport.height = read.size
+        for name in ("draw_mode", "post_processing", "reflections", "shadows", "skybox", "haze", "headlight",
+                     "headlight_color", "headlight_intensity"):
+            setattr(q, name, getattr(view, name))
+        self._frames.append((k, self._r.context.render([q], [read.request])))
+        if len(self._frames) < 2:
+            return None
+        k, frame = self._frames.pop(0)
+        self._r.context.wait_for_frame(frame)
+        from PIL import Image
+        out = io.BytesIO()
+        Image.fromarray(self._reel[k]).save(out, "JPEG", quality=93, subsampling=0)
+        return out.getvalue()
+
+    def overhead(self, centre, half, cut, size=1400):
+        plan = np.zeros((size, size, 3), np.uint8)
+        self._r.target("plan", plan)
+        cam = self._rf.Camera(pos=[centre[0], centre[1], cut], forward=[0, 0, -1], up=[0, 1, 0],
+                              orthographic=True, frustum_bottom=-half, frustum_top=half,
+                              frustum_center=0, frustum_near=0.01, frustum_far=self.FAR)
+        self._r.render([self._view_cls(scene="room", target="plan", camera=cam)])
+        return plan
 
     def true_depth(self, pos, forward, up):
         self._r.target("depth", self._depth, self._rf.PixelFormat.PIXEL_FORMAT_R32F)

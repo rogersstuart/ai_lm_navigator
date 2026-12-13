@@ -67,6 +67,14 @@ class NeuralDepth(DepthSource):
 
     def _ensure(self):
         if self._pipe is None:
+            from robot import npu
+            if self.device is None and self.model_id == npu.MODEL and npu.available():
+                try:
+                    self._pipe = _on_npu(npu.shared())
+                    print(f"[NeuralDepth] {self.model_id} on the NPU")
+                    return self._pipe
+                except (OSError, RuntimeError) as e:
+                    print(f"[NeuralDepth] NPU not usable ({e}); using the CPU")
             import torch
             from transformers import pipeline
             if self.device is not None:
@@ -108,6 +116,21 @@ class NeuralDepth(DepthSource):
         d = self.depth(event)
         conf = confidence_mask(np.asarray(event.frame), d, max_range=self.max_range)
         return d, conf
+
+
+def _on_npu(helper):
+    """Same steps as the transformers pipeline, with the network itself on the NPU (robot/npu.py)."""
+    import torch
+    from PIL import Image
+    side = 518
+
+    def run(image):
+        small = np.asarray(image.convert("RGB").resize((side, side), Image.BICUBIC))
+        d = torch.from_numpy(helper.depth(small))[None, None]
+        size = (image.height, image.width)
+        return {"predicted_depth": torch.nn.functional.interpolate(d, size=size, mode="bicubic",
+                                                                   align_corners=False)[0, 0].numpy()}
+    return run
 
 
 # --- reflection / confidence mask (classical cues; see plan Part 1) ----------------------------

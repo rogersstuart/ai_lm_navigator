@@ -23,6 +23,15 @@ policy** — moved to a simulator built for embodied AI, where LLM navigation ac
 - self-managed **NOTES scratchpad** memory
 - the prompt/role design
 
+## The app
+
+Double-click **`Robot Navigator.bat`** (Windows; needs the local setup below once), or run
+`~/.venvs/ai_lm_navigator/bin/python app.py`. Pick a map and a target, click the floor plan to place the
+robot (drag to aim it), press Start. The prompt log on the right shows every question sent to GPT with
+its pictures, and every answer. Runs are kept in `runs/` (log, pictures, video).
+
+The app asks for your OpenAI API key and forgets it when closed; if `OPENAI_API_KEY` is set, it uses that.
+
 ## How to run locally (no Colab, no GPU box)
 
 The same iTHOR rooms run in MuJoCo, including on ARM laptops, lit and rendered with a physically
@@ -35,7 +44,10 @@ export OPENAI_API_KEY=...
     --debug --video run.mp4 --trace run.jsonl
 ```
 
-Add `--goal grab` to have it pick the target up with its arm.
+Add `--goal grab` to have it pick the target up with its arm, `--start X,Z,YAW` to choose where it starts.
+
+On a Snapdragon X laptop, `python tools/setup_npu.py` (once) moves the depth model to the NPU: about 7x
+faster, same results. It needs ~320 MB on the Windows side.
 
 More rooms: `python tools/get_mujoco_scenes.py kitchens`. Depth always comes from a depth model
 (Depth-Anything V2) looking at the camera image, never from the simulator.

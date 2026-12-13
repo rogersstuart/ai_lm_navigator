@@ -34,6 +34,16 @@ CAM_HEIGHT, BODY_HEIGHT = 1.576, 0.9                 # same as AI2-THOR's defaul
 VISIBLE_M = 1.5                                      # THOR's visibilityDistance
 GRID = 0.1                                           # free-space grid for spawn + shortest paths
 
+# Parts of the building and furniture, as opposed to things someone would ask a robot to find.
+_STRUCTURE = re.compile(r"standard|wall|ceiling|floor|door|window|knob|cabinet|drawer|light|faucet|tap$|"
+                        r"mesh|splash|panel|treatment|platform|counter|shelving|\d", re.I)
+
+
+def _narrowest(pts) -> float:
+    """Smallest width of a thing seen from any side: what fingers closing on it must span."""
+    a = np.radians(np.arange(0, 180, 10))
+    return float(np.ptp(pts[:, :2] @ np.stack([np.cos(a), np.sin(a)]), axis=0).min())
+
 
 def scenes_dir() -> Path:
     return Path(os.getenv("NAV_SCENES", "~/.cache/ai_lm_navigator/molmospaces")).expanduser()
@@ -46,10 +56,14 @@ class MujocoController:
         self.fov, self.want_depth, self.start_seed = fieldOfView, renderDepthImage, start_seed
         self.scene = None
         self._outside = None
+        # The app's live view: fn(seconds=None) after each motion; fn() before a sharp photo, which a
+        # robot takes standing still.
+        self.on_motion = self.on_photo = None
         self.reset(scene)
 
     # --- loading ----------------------------------------------------------------
-    def reset(self, scene=None, start_seed=None):
+    def reset(self, scene=None, start_seed=None, start=None):
+        """`start` = (x, z, yaw) puts the robot there instead of at a seeded random spot."""
         import mujoco
         self._mj = mujoco
         if start_seed is not None:
@@ -77,7 +91,10 @@ class MujocoController:
         self._fold_arm()
         self._mj.mj_forward(self.m, self.d)
         self._sync_objects()
-        self.x, self.z, self.yaw = self._spawn()
+        if start is None:
+            self.x, self.z, self.yaw = self._spawn()
+        else:
+            self.place(*start)
         self.horizon = 0.0
         return self._event(True)
 
@@ -111,11 +128,12 @@ class MujocoController:
             if not geoms.size:
                 continue
             lo, hi = (centre - half)[geoms].min(0), (centre + half)[geoms].max(0)
-            pts = [(lo + hi) / 2]                    # sample surface points for the visibility test
+            pts, mesh = [(lo + hi) / 2], []          # sample surface points for the visibility test
             for g in geoms:
                 if m.geom_type[g] == self._mj.mjtGeom.mjGEOM_MESH:
                     k = m.geom_dataid[g]
                     v = m.mesh_vert[m.mesh_vertadr[k]:m.mesh_vertadr[k] + m.mesh_vertnum[k]]
+                    mesh.append(v @ d.geom_xmat[g].reshape(3, 3).T)
                     v = v[rng.choice(len(v), min(len(v), 12), replace=False)]
                     pts.extend(v @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g])
             # Structural parts are named like "Sink_f2ecbf04"; drop the hash. Unnamed meshes: skip.
@@ -123,7 +141,9 @@ class MujocoController:
             if kind.lower().startswith("mesh"):
                 continue
             self.objects.append({"body": b, "home": d.xpos[b].copy(), "id": name, "type": kind, "root": root[b],
-                                 "size": hi - lo, "pos": (lo + hi) / 2, "points": np.array(pts)[:60]})
+                                 "size": hi - lo, "pos": (lo + hi) / 2, "points": np.array(pts)[:60],
+                                 "narrow": _narrowest(np.concatenate(mesh)) if len(geoms) == len(mesh)
+                                 else float(min((hi - lo)[:2]))})
 
     # --- collisions and free space ------------------------------------------------
     def _clear(self, x, z) -> bool:
@@ -178,6 +198,54 @@ class MujocoController:
         i, j = rng.choice(sorted(roomy or free))
         return i * GRID, j * GRID, float(rng.choice((0, 90, 180, 270)))
 
+    def place(self, x, z, yaw):
+        """Stand the robot at (x, z) facing `yaw`, if there is reachable floor there."""
+        if (round(x / GRID), round(z / GRID)) not in self._free_cells() or not self._clear(x, z):
+            raise ValueError(f"the robot cannot stand at ({x:.2f}, {z:.2f})")
+        self.x, self.z, self.yaw = float(x), float(z), float(yaw) % 360
+
+    # --- for people choosing a room, a start and a target (never shown to robot or GPT) ----
+    def floor_plan(self, cut=1.45):
+        """(picture from straight above with everything higher than `cut` sliced off,
+        (x0, z0, x1, z1) it covers). Pixels map linearly to metres."""
+        pts = np.array([[i * GRID, j * GRID] for i, j in self._free_cells()]
+                       + [o["pos"][:2] for o in self.objects if o["size"].max() < 2.5])
+        lo, hi = pts.min(0) - 0.45, pts.max(0) + 0.45
+        mid, half = (lo + hi) / 2, float((hi - lo).max() / 2)
+        away = self.d.mocap_pos.copy() + [0, 0, -50.0]               # the robot is drawn by the app
+        self.camera.set_state(self.d.qpos.copy(), away, self.d.mocap_quat.copy())
+        pic = self.camera.overhead(mid, half, cut)
+        self._show()
+        n = pic.shape[0]
+        u0, v0 = ((lo - (mid - half)) / (2 * half) * n).round().astype(int)
+        u1, v1 = ((hi - (mid - half)) / (2 * half) * n).round().astype(int)
+        return pic[n - v1:n - v0, u0:u1], (*map(float, lo), *map(float, hi))
+
+    def targets(self):
+        """[{type, at, can_grab, in_sight}] of things worth searching for. `in_sight` = it can be
+        seen from a fair share of the floor near it, i.e. it isn't shut away in a cupboard."""
+        free = np.array(sorted(self._free_cells())) * GRID
+        rng, out = np.random.default_rng(0), []
+        for o in self.objects:
+            if _STRUCTURE.search(o["type"]) or o["size"].max() > 2.5:
+                continue
+            away = np.linalg.norm(free - o["pos"][:2], axis=1)
+            near = free[(away > 0.7) & (away < 3.0)]
+            near = near[rng.permutation(len(near))[:24]]
+            seen = sum(self._in_line(o, np.array([x, z, CAM_HEIGHT])) for x, z in near)
+            b = o["body"]
+            out.append({"type": o["type"], "at": [float(v) for v in o["pos"]],
+                        "can_grab": bool(self.m.body_dofnum[b] == 6 and o["size"][2] > 0.04
+                                         and o["narrow"] < OPENING - 0.015),
+                        "in_sight": bool(len(near)) and seen >= max(2, len(near) // 8)})
+        return out
+
+    def _in_line(self, o, eye) -> bool:
+        """Could the camera at `eye`, turned toward the object, see it?"""
+        to = o["pos"] - eye
+        yaw = math.atan2(to[0], to[1])
+        return self._sees(o, eye, np.array([math.sin(yaw), math.cos(yaw), 0.0]), np.array([0, 0, 1.0]))
+
     def _path_to(self, pos):
         """Shortest walkable path [(x, z)] from here to the free cell nearest to `pos`."""
         free = self._free_cells()
@@ -226,7 +294,10 @@ class MujocoController:
                 if ok else None
         elif action != "Pass":
             raise ValueError(f"MujocoController does not support the action {action!r}")
-        return self._event(ok, ret)
+        e = self._event(ok, ret)
+        if self.on_motion and ok and action.startswith(("Rotate", "Move")):
+            self.on_motion()
+        return e
 
     def _axes(self):
         a, p = math.radians(self.yaw), math.radians(self.horizon)
@@ -236,6 +307,8 @@ class MujocoController:
 
     def zoom_image(self, window) -> np.ndarray:
         """A sharp close-up of part of the current picture; the camera itself doesn't move."""
+        if self.on_photo:
+            self.on_photo()
         return self.camera.rgb_part(*self._axes(), window)
 
     def _sees(self, o, eye, fwd, up) -> bool:
@@ -292,7 +365,7 @@ class MujocoController:
 
     def move_arm(self, seconds=1.5, film=None, **goal) -> dict:
         """Drive the arm toward lift= / reach= / open= with real contact physics for `seconds`,
-        then report the encoders. `film()` is called ~8 times a second."""
+        then report the encoders. `film()` is called ~8 times a second, `on_motion` ~30 times."""
         for k, (lo, hi) in {"lift": LIFT, "reach": (PALM_AT_REST + GRIP_AHEAD, REACH),
                             "open": (0.0, OPENING)}.items():
             if k in goal:
@@ -300,10 +373,13 @@ class MujocoController:
         self._place_base()
         self._command_arm()
         n, every = int(seconds / self.m.opt.timestep), int(0.125 / self.m.opt.timestep)
+        live = max(1, round(1 / 30 / self.m.opt.timestep))
         for i in range(n):
             self._mj.mj_step(self.m, self.d)
             if film and i % every == every - 1:
                 film()
+            if self.on_motion and i % live == live - 1:
+                self.on_motion(live * self.m.opt.timestep)
         self._sync_objects()
         self._event(True)
         return self.arm()
@@ -331,17 +407,18 @@ class MujocoController:
 
     def hand_image(self, window=(0.0, 0.0, 1.0, 1.0)) -> np.ndarray:
         """Gripper-camera picture, or a sharp close-up of part of it."""
+        if self.on_photo:
+            self.on_photo()
         pos, fwd, up = self.hand_camera()
         self._show()
         return self.camera.rgb_part(self.to_world(pos), self.to_world(fwd, False),
                                     self.to_world(up, False), window)
 
-    def outside_image(self) -> np.ndarray:
-        """Third-person view of the robot for the video (no robot could take this picture)."""
-        self._show()
+    def outside_view(self):
+        """(position, forward, up) of an onlooker's camera that has a clear view of the robot."""
         look = self.to_world([0, 0.45, 1.0])
         if self._outside and np.linalg.norm(self._outside[0] - look) < 0.3:
-            return self.camera.rgb(*self._outside[1])          # hold the shot while the arm works
+            return self._outside[1]                            # hold the shot while the arm works
         group = np.array([g == VISUAL_GROUP for g in range(6)], np.uint8)
         hit, best = np.zeros(1, np.int32), None
         for v in ([1.0, -.5, 1.75], [-1.0, -.5, 1.75], [.8, .1, 1.8], [-.8, .1, 1.8], [.5, -1.0, 1.9]):
@@ -354,7 +431,12 @@ class MujocoController:
         right = np.cross(fwd, [0, 0, 1.0])
         up = np.cross(right / np.linalg.norm(right), fwd)
         self._outside = (look, (best[1], fwd, up))
-        return self.camera.rgb(*self._outside[1])
+        return self._outside[1]
+
+    def outside_image(self) -> np.ndarray:
+        """Third-person view of the robot for the video (no robot could take this picture)."""
+        self._show()
+        return self.camera.rgb(*self.outside_view())
 
     def _show(self):
         self._place_base()

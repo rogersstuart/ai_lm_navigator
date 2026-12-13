@@ -90,13 +90,16 @@ def _mask_panel(rgb, frame, size):
     return img
 
 
+def depth_panel(frame, grid, size):
+    if frame is not None and getattr(frame, "depth", None) is not None:
+        return Image.fromarray(_colorize_depth(frame.depth, grid.near_field * 1.5)).resize((size, size))
+    return Image.new("RGB", (size, size), (30, 30, 30))
+
+
 def compose(rgb, grid, memory, target_type, status="", goal=None, path=None,
             frame=None, dets=None, surfaces=None, size=320):
     cam = _cam_panel(rgb, target_type, dets, surfaces, size)
-    if frame is not None and getattr(frame, "depth", None) is not None:
-        dep = Image.fromarray(_colorize_depth(frame.depth, grid.near_field * 1.5)).resize((size, size))
-    else:
-        dep = Image.new("RGB", (size, size), (30, 30, 30))
+    dep = depth_panel(frame, grid, size)
     ImageDraw.Draw(dep).text((4, 4), "depth", fill=(0, 255, 0))
     msk = _mask_panel(rgb, frame, size)
     mp = _map_panel(grid, memory, target_type, goal, path, size)
