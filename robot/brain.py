@@ -124,6 +124,25 @@ class VisionBrain:
         return reply
 
 
+    def identify(self, target: str, crop) -> dict:
+        """Second look before declaring success: name what is in a zoomed-in crop, THEN judge it.
+        Asked without the search context, so the wish to have found it can't colour the answer."""
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text":
+                 "Look at the object in the middle of this zoomed-in photo. First describe its shape "
+                 "(opening, handle, neck, proportions) and say what it most likely is. Then decide: "
+                 f"is it a {target}? Similar-looking things do not count (a vase, bottle, bowl or "
+                 "jar is not a mug). If it is cut off or too unclear to tell, answer false."},
+                {"type": "image_url", "image_url": {
+                    "url": f"data:image/jpeg;base64,{_jpeg_b64(crop)}", "detail": "high"}}]}],
+            response_format={"type": "json_schema", "json_schema": {
+                "name": "identify", "strict": True,
+                "schema": _obj(shape=_STR, what=_STR, is_target={"type": "boolean"})}})
+        return json.loads(resp.choices[0].message.content or "{}")
+
+
 @dataclass
 class View:
     frame: object
@@ -326,6 +345,38 @@ class VisionAgent:
         xz = self.memory.trusted_position(self.target) or v.target.world_xz
         return math.dist(xz, (v.frame.pose.x, v.frame.pose.z))
 
+    def _film_decision(self, r) -> None:
+        """Debug video: hold on the picture GPT decided from, with the boxes it drew."""
+        if self.recorder.debug_compose is None:
+            return
+        i = r.get("view")
+        seen = [k for k, v in enumerate(self.views) if v.target is not None]
+        v = self.views[seen[0] if seen else i if isinstance(i, int) and 0 <= i < len(self.views) else -1]
+        self.dbg.update(frame=v.frame, dets=v.dets, surfaces=v.surfaces)
+        self.recorder.frames.extend([self.recorder.debug_compose(v.frame.rgb)] * 4)
+
+    def _check_target(self) -> str | None:
+        """Zoom in on the claimed target and have it identified. None if it is the target, else
+        the reason it was rejected (which is also written into GPT's notes)."""
+        v = self.views[-1]
+        h, w = v.frame.rgb.shape[:2]
+        x0, y0, x1, y1 = v.target.box
+        half = max(x1 - x0, y1 - y0, 0.12)           # generous margin: GPT's boxes are approximate
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        crop = v.frame.rgb[int(max(0, cy - half) * h):int(min(1, cy + half) * h),
+                           int(max(0, cx - half) * w):int(min(1, cx + half) * w)]
+        if crop.size == 0:
+            return "its box is outside the image"
+        k = max(1, round(512 / max(crop.shape[:2])))
+        r = self.brain.identify(self.target, crop.repeat(k, axis=0).repeat(k, axis=1))
+        self.log(f"          second look: {r.get('what')} -> {'yes' if r.get('is_target') else 'NO'}")
+        if r.get("is_target"):
+            return None
+        self.memory.forget(self.target)
+        v.target = None
+        self.brain.notes += f" CORRECTION: the thing I took for the {self.target} is {r.get('what')}."
+        return f"a zoomed-in look says it is: {r.get('what')}"
+
     def run(self, max_steps: int) -> dict:
         self.dbg["status"] = "looking around"
         self.recorder.capture(self.c)
@@ -339,12 +390,17 @@ class VisionAgent:
             self.dbg["status"] = f"s{step} {a} {args}"
             self.log(f"step {step:2d} | {a} {args} | target {'SEEN' if seen else '-'}"
                      f"{f' ~{dist:.1f} m' if dist is not None else ''} | {r.get('reasoning', '')[:160]}")
+            self._film_decision(r)
             end = None
             if a == "done":
-                if dist is not None and dist <= self.REACH_M:
-                    result, end = "accepted", "reached"
-                elif self._rejected_done >= 2:        # depth can be wrong; don't argue forever
-                    result, end = "accepted (model insisted)", "reached"
+                # After two refusals on distance alone, believe GPT: depth can be wrong too.
+                if dist is not None and (dist <= self.REACH_M or self._rejected_done >= 2):
+                    wrong = self._check_target()
+                    if wrong is None:
+                        result, end = "accepted", "reached"
+                    else:
+                        result = f"rejected: {wrong}. Not the target; keep searching elsewhere"
+                        self._look()
                 else:
                     self._rejected_done += 1
                     result = ("rejected: the target is not in your current forward view; face it"

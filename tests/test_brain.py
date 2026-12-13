@@ -98,9 +98,13 @@ class FakeClient:
 
     def __init__(self, policy):
         self.requests, self.policy = [], policy
+        self.looks, self.identify = 0, {"shape": "", "what": "the target", "is_target": True}
         self.chat = NS(completions=NS(create=self._create))
 
     def _create(self, **req):
+        if req["response_format"]["json_schema"]["name"] == "identify":
+            self.looks += 1
+            return NS(choices=[NS(message=NS(content=json.dumps(self.identify)))])
         self.requests.append(req)
         return NS(choices=[NS(message=NS(content=json.dumps(self.policy(req))))])
 
@@ -166,6 +170,22 @@ def test_done_is_checked_and_bad_input_is_survivable():
     assert res == {"claimed": False, "steps": 8, "reason": "gave_up"}
     assert a.trace[0]["result"].startswith("rejected")
     assert all(t["result"].startswith("invalid") for t in a.trace[1:6])
+
+
+def test_lookalike_is_rejected_by_the_second_look():
+    """Regression: real GPT declared a white vase to be the mug and the run ended as a success."""
+    def policy(req):
+        n = len(client.requests)
+        return _reply(target={"view": 0, "box": [.4, .6, .6, .9]}, action="done") if n in (2, 3) \
+            else _reply(action="turn", degrees=180) if n == 1 else _reply(action="give_up")
+    _, a, client = _agent(policy)
+    client.identify = {"shape": "narrow neck", "what": "a vase", "is_target": False}
+    a.REACH_M = 99
+    res = a.run(8)
+    assert not res["claimed"] and client.looks == 2
+    assert "vase" in a.trace[1]["result"] and a.memory.find("Fridge") is None
+    sent = client.requests[2]["messages"][1]["content"][0]["text"]
+    assert "CORRECTION" in sent and "vase" in sent    # GPT is told, so it can look elsewhere
 
 
 def test_api_failure_is_loud():

@@ -108,10 +108,18 @@ def run_episode(c, args):
            "frame": None, "dets": None, "surfaces": None, "nav": None}
     if args.debug:
         from robot.debugview import compose
-        recorder.debug_compose = lambda rgb: compose(
-            rgb, grid, memory, args.target, status=dbg["status"], goal=dbg["goal"],
-            path=getattr(follower, "last_path", None),
-            frame=dbg.get("frame"), dets=dbg.get("dets"), surfaces=dbg.get("surfaces"))
+
+        def debug_frame(rgb):
+            """Every panel must show the SAME instant as `rgb`. Boxes exist only for frames that
+            were analysed, so any other frame gets its own depth + trust mask and no boxes."""
+            f, dets, surfaces = dbg["frame"], dbg["dets"], dbg["surfaces"]
+            if f is None or f.rgb is not rgb:
+                f, dets, surfaces = sensor.read(), None, None
+            grid.last_pose = f.pose                # robot marker: where this picture was taken
+            return compose(rgb, grid, memory, args.target, status=dbg["status"], goal=dbg["goal"],
+                           path=getattr(follower, "last_path", None),
+                           frame=f, dets=dets, surfaces=surfaces)
+        recorder.debug_compose = debug_frame
 
     if args.brain == "vision":
         agent = VisionAgent(c, sensor, grid, follower, memory, VisionBrain(model=args.model),
