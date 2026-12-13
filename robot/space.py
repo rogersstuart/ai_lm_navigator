@@ -29,6 +29,8 @@ class Space:
         self.weight = np.zeros(self.shape, np.float32)
         self._voxels = (self.origin + (np.indices(self.shape).reshape(3, -1).T + 0.5) * self.RES).astype(np.float32)
         self.solid = np.zeros(self.shape, bool)       # occupied for sure, from elsewhere
+        self.hidden = np.zeros(self.shape, bool)      # behind a surface in some picture
+        self.shadows = False                          # treat what is hidden (and never seen) as occupied?
         self.bumps = np.zeros((0, 3))                 # where the arm was stopped by something
         self.ignore: list = []                        # [(x, y, radius, z0, z1)]: see `around`
         self._field = self._known = None
@@ -54,6 +56,7 @@ class Space:
         gap = np.full(len(z), -np.inf)
         gap[seen] = depth[v[seen], u[seen]] - z[seen]
         near = gap > -self.BAND                       # further behind a surface nothing is known
+        self.hidden.reshape(-1)[seen & ~near] = True
         k = np.flatnonzero(near)
         w_new = weight / np.maximum(z[k], 0.4) ** 2   # close pictures are more exact
         if trust is not None:
@@ -94,6 +97,8 @@ class Space:
 
     def occupied(self) -> np.ndarray:
         occ = (self.weight > 0) & (self.sum < 0.05 * self.weight) | self.solid
+        if self.shadows:                              # the inside of a coffee machine, say
+            occ |= self.hidden & (self.weight == 0)
         for x, y, r, z0, z1 in self.ignore:
             i = self._voxels.reshape(*self.shape, 3)
             occ &= ~((np.hypot(i[..., 0] - x, i[..., 1] - y) < r) & (i[..., 2] > z0) & (i[..., 2] < z1))

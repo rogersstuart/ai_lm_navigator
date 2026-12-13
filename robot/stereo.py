@@ -79,4 +79,5 @@ def merge(net, true, reach=45.0):
         weight += share * cv2.GaussianBlur(w, (0, 0), size)
     out = 1 / np.maximum(inv * (total + 1e-4) / weight, 0.05)
     out = np.where(w > 0, true, out)
-    return out.astype(np.float32), np.clip(weight / 0.3, 0.0, 1.0)
+    # Trust only where a good part of the immediate surroundings was really measured.
+    return out.astype(np.float32), np.clip(cv2.GaussianBlur(w, (0, 0), 7) / 0.35, 0.0, 1.0)

@@ -117,7 +117,7 @@ class Grabber:
                      f"where it should go {room(space, q, at, wide) * 100:.0f} cm)")
             return False
         path, times = motion.timed(way)
-        if self._run(path, times, status, open=gap, seconds=0.25, give=1.5)["stopped"] is None:
+        if self._run(path, times, status, open=gap, seconds=0.25, give=0.6)["stopped"] is None:
             return True
         self.log("  the arm touched something on the way; going back")
         self._remember_bump(path)
@@ -377,6 +377,7 @@ class Grabber:
         self.space.add_floor_map(self.follower.grid, min(self.thing.table - 0.01, 0.97))
         self.space.around(self.thing)
         self.space.add_bumps(self.bumps)
+        self.space.shadows = good and self._away() < 1.3              # (from afar nearly everything is in shadow)
         if self.recorder.show:
             self.recorder.show(table=self.space.height_picture(self.thing.p[2] + 0.02))
 
@@ -406,7 +407,7 @@ class Grabber:
         self.follower.goto(tuple(at[:2]), max_actions=70, log=False, arrive_m=0.06, floor=True,
                            max_travel=1.3 * min(float(walk[row, col]), 8.0) + 0.4)
         rest = math.dist(self._at()[:2], at[:2])
-        if 0.04 < rest < 0.40:
+        if 0.04 < rest < 0.50:
             self._turn_to(at[:2])
             self._creep(rest)
 
@@ -464,7 +465,7 @@ class Grabber:
         """Bring the gripper camera over the target, as straight above as there is room for."""
         t, at = self.thing, self._at()
         best = None
-        for height in (0.34, 0.27, 0.42):
+        for height in (0.34, 0.27, 0.42, 0.21, 0.17):
             for tilt in (0.0, 0.3, 0.6, 0.9):
                 a = np.arange(0, 2 * math.pi, math.pi / 8)
                 level = np.stack([np.cos(a), np.sin(a), 0 * a], 1)
@@ -479,7 +480,7 @@ class Grabber:
                     continue
                 free = room(self.space, q[i, k], at, 0.0)
                 for n in np.flatnonzero(free > MARGIN):
-                    cost = tilt + abs(height - 0.34) + 4 * max(0, 0.04 - free[n]) \
+                    cost = tilt + 1.5 * abs(height - 0.34) + 4 * max(0, 0.04 - free[n]) \
                         + 0.03 * np.abs(q[i[n], k[n]] - self.c.arm()["q"]).max()
                     if best is None or cost < best[0]:
                         best = (cost, q[i[n], k[n]])
@@ -547,7 +548,7 @@ class Grabber:
         mid = (lo[i] + hi[i]) / 2 * np.array([math.cos(turns[i]), math.sin(turns[i])]) \
             + (lo[j] + hi[j]) / 2 * np.array([math.cos(turns[j]), math.sin(turns[j])])
         moved = math.dist(mid, t.p[:2])
-        if not 0.35 * t.width < width < 1.7 * max(t.width, 0.02) or moved > 0.05:
+        if not 0.4 * t.width < width < max(1.7 * t.width, 0.13) or length > 0.35 or moved > 0.05:
             self.log(f"  its outline from above is unclear ({width * 100:.0f} cm wide, {moved * 100:.0f} cm aside); ignoring it")
             return
         self.outline = (float(turns[j]), length, width)
@@ -632,7 +633,7 @@ class Grabber:
             if last is None:
                 continue
             path, times = motion.timed(last, 0.6)
-            if self._run(path, times, "closing in", seconds=0.2, give=1.6)["stopped"] is not None:
+            if self._run(path, times, "closing in", seconds=0.2, give=0.8)["stopped"] is not None:
                 self.log("  touched something on the way in; backing off")
                 self._retreat(path)
                 continue

@@ -69,7 +69,8 @@ class Follower:
             if path is None or since_replan >= 4:
                 spot = None
                 if floor and self.planner.is_blocked(goal_world):
-                    spot = self.planner.standing_spot(cur, goal_world, 0.0, 0.15, 0.0)
+                    spot = self.planner.standing_spot(cur, goal_world, 0.0, 0.15, 0.0) \
+                        or self.planner.standing_spot(cur, goal_world, 0.0, 0.45, 0.0)
                     if spot is None:
                         return {"status": "no_path", "actions": i, "dist": dist}
                 elif beside or (not floor and self.planner.is_blocked(goal_world)):

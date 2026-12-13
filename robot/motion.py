@@ -15,9 +15,18 @@ from robot.stand import MARGIN, room, to_robot
 _WEIGHT = np.array([2.5, 1.0, 0.8, 0.5, 0.5, 0.3])    # how much of a "distance" each joint's motion is
 
 
-def path(space, start, goal, at, gap=0.0, seconds=1.5, margin=MARGIN):
+def path(space, start, goal, at, gap=0.0, seconds=1.5, margins=(0.035, 0.018, MARGIN)):
     """Collision-free joint path (n, 6) from `start` to `goal`, the robot standing at `at`; None if there
-    is none (or none found in `seconds`)."""
+    is none (or none found in `seconds`). It keeps the first of `margins` to everything if that can be
+    done, else the next: a wide berth is worth a detour, the map is only good to a centimetre or two."""
+    for k, margin in enumerate(margins):
+        way = _path(space, start, goal, at, gap, seconds if k == len(margins) - 1 else 0.5 * seconds, margin)
+        if way is not None:
+            return way
+    return None
+
+
+def _path(space, start, goal, at, gap, seconds, margin):
     from ompl import base as ob, geometric as og, util as ou
     ou.setLogLevel(ou.LOG_ERROR)
     start, goal = np.clip(start, arm.LOW, arm.HIGH), np.clip(goal, arm.LOW, arm.HIGH)

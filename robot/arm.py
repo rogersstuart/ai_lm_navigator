@@ -161,9 +161,9 @@ def self_clearance(q):
 
 
 # servo stiffness, damping and strongest push (N m; N for lift and fingers)
-GAINS = {"lift": (5000, 300, 180), "shoulder": (60, 8, 1.6), "elbow": (50, 6, 1.6), "yaw": (30, 2, 1.6),
+GAINS = {"lift": (5000, 300, 60), "shoulder": (60, 8, 1.6), "elbow": (50, 6, 1.6), "yaw": (30, 2, 1.6),
          "pitch": (40, 2, 1.6), "roll": (20, 1, 1.6), "left": (600, 0, 12), "right": (600, 0, 12)}
-DAMPING = {"lift": 200, "shoulder": .6, "elbow": .5, "yaw": .25, "pitch": .2, "roll": .12}
+DAMPING = {"lift": 40, "shoulder": .6, "elbow": .5, "yaw": .25, "pitch": .2, "roll": .12}
 # A moving joint trails its command by this many seconds; commanding that much ahead cancels it.
 TRAIL = np.array([(GAINS[j][1] + DAMPING[j]) / GAINS[j][0] for j in JOINTS])
 
