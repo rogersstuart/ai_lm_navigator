@@ -234,7 +234,7 @@ class MujocoController:
             near = near[rng.permutation(len(near))[:24]]
             seen = sum(self._in_line(o, np.array([x, z, CAM_HEIGHT])) for x, z in near)
             b = o["body"]
-            out.append({"type": o["type"], "at": [float(v) for v in o["pos"]],
+            out.append({"id": o["id"], "type": o["type"], "at": [float(v) for v in o["pos"]],
                         "can_grab": bool(self.m.body_dofnum[b] == 6 and o["size"][2] > 0.04
                                          and o["narrow"] < OPENING - 0.015),
                         "in_sight": bool(len(near)) and seen >= max(2, len(near) // 8)})
@@ -245,6 +245,29 @@ class MujocoController:
         to = o["pos"] - eye
         yaw = math.atan2(to[0], to[1])
         return self._sees(o, eye, np.array([math.sin(yaw), math.cos(yaw), 0.0]), np.array([0, 0, 1.0]))
+
+    def top_at(self, x, z, below, ignore=-1) -> float:
+        """Height of the highest thing at (x, z) that is lower than `below`; `ignore`: object root body."""
+        group, hit = np.array([g == VISUAL_GROUP for g in range(6)], np.uint8), np.zeros(1, np.int32)
+        for _ in range(8):
+            f = self._mj.mj_ray(self.m, self.d, np.array([x, z, below]), np.array([0, 0, -1.0]), group, 1, -1, hit)
+            if f < 0:
+                return 0.0
+            below -= f
+            if self._geom_root[hit[0]] != ignore:
+                return below
+            below -= 0.002
+        return 0.0
+
+    def view_spots(self, oid, near=0.8, far=3.5, clear=0.85):
+        """Floor cells (i, j) from where nearly all of object `oid` is in plain view: fair starting places
+        for a grabbing test."""
+        o = next(o for o in self.objects if o["id"] == oid)
+        bits = [{**o, "points": p[None]} for p in o["points"][::max(1, len(o["points"]) // 12)]]
+        return [(i, j) for i, j in sorted(self._free_cells())
+                if near < math.dist((i * GRID, j * GRID), o["pos"][:2]) < far
+                and np.mean([self._in_line({**b, "pos": o["pos"]}, np.array([i * GRID, j * GRID, CAM_HEIGHT]))
+                             for b in bits]) >= clear]
 
     def _path_to(self, pos):
         """Shortest walkable path [(x, z)] from here to the free cell nearest to `pos`."""
@@ -443,12 +466,13 @@ class MujocoController:
         self._mj.mj_kinematics(self.m, self.d)
         self.camera.set_state(self.d.qpos.copy(), self.d.mocap_pos.copy(), self.d.mocap_quat.copy())
 
-    def held(self, types) -> bool:
-        """Referee: is an object of one of `types` really in the gripper and off its surface?"""
+    def held(self, types, only=None) -> bool:
+        """Referee: is an object of one of `types` really in the gripper and off its surface?
+        `only`: just the object with this id."""
         fingers = {self.m.geom("left").id, self.m.geom("right").id}
         grip = self.to_world([0, self.arm()["reach"], self.arm()["lift"]])
         for o in self.objects:
-            if o["type"] not in types or np.linalg.norm(o["pos"] - grip) > 0.15:
+            if o["type"] not in types or (only and o["id"] != only) or np.linalg.norm(o["pos"] - grip) > 0.15:
                 continue
             touching, other = set(), False
             for k in range(self.d.ncon):

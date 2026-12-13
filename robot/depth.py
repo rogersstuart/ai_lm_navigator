@@ -90,11 +90,12 @@ class NeuralDepth(DepthSource):
             self._last = (event, self._predict(event))
         return self._last[1]
 
-    def _predict(self, event) -> np.ndarray:
+    def raw(self, rgb) -> np.ndarray:
+        """Depth of any picture as the model gives it: right in its proportions, not in its scale."""
         from PIL import Image
         pipe = self._ensure()
-        h, w = event.frame.shape[:2]
-        out = pipe(Image.fromarray(np.asarray(event.frame)))
+        h, w = rgb.shape[:2]
+        out = pipe(Image.fromarray(np.asarray(rgb)))
         # Metric models return metres in `predicted_depth`; fall back to `depth` if absent.
         d = out.get("predicted_depth", out.get("depth"))
         d = np.asarray(d, dtype=np.float32)
@@ -102,7 +103,10 @@ class NeuralDepth(DepthSource):
         if d.shape != (h, w):                       # model res -> frame res (bilinear)
             d = np.asarray(Image.fromarray(d, mode="F").resize((w, h), Image.BILINEAR),
                            dtype=np.float32)
+        return d
 
+    def _predict(self, event) -> np.ndarray:
+        d = self.raw(event.frame)
         if isinstance(self.scale, (int, float)):
             return d * float(self.scale)
 
@@ -122,11 +126,36 @@ def _on_npu(helper):
     """Same steps as the transformers pipeline, with the network itself on the NPU (robot/npu.py)."""
     import torch
     from PIL import Image
-    side = 518
+    from robot import npu
+    side, spare = 518, None
+
+    def depth(small):
+        """The helper can die (the NPU takes only a few programs at a time): start it again, and if that
+        does not help either, do without."""
+        nonlocal helper
+        for _ in range(2):
+            try:
+                return helper.depth(small)
+            except (OSError, RuntimeError) as e:
+                print(f"[NeuralDepth] {e}; restarting it")
+                try:
+                    helper = npu.shared()
+                except (OSError, RuntimeError):
+                    break
+        return None
 
     def run(image):
+        nonlocal spare
+        if spare is not None:
+            return spare(image)
         small = np.asarray(image.convert("RGB").resize((side, side), Image.BICUBIC))
-        d = torch.from_numpy(helper.depth(small))[None, None]
+        d = depth(small)
+        if d is None:
+            print("[NeuralDepth] NPU not usable any more; using the CPU")
+            from transformers import pipeline
+            spare = pipeline("depth-estimation", model=npu.MODEL, device=-1)
+            return spare(image)
+        d = torch.from_numpy(d)[None, None]
         size = (image.height, image.width)
         return {"predicted_depth": torch.nn.functional.interpolate(d, size=size, mode="bicubic",
                                                                    align_corners=False)[0, 0].numpy()}

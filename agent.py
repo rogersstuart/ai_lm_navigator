@@ -124,6 +124,25 @@ def _write_trace(path, trace, result):
     print(f"[trace] wrote {len(trace)} steps + result -> {path}")
 
 
+def build_robot(c, args):
+    """The robot's own software on controller `c`: (sensor, grid, recorder, follower)."""
+    sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
+                              localizer=make_localizer(c, args.localize, args.odom_noise, args.vo))
+    grid, recorder = OccupancyGrid(), Recorder(smooth=args.smooth, substeps=args.substeps)
+    return sensor, grid, recorder, Follower(c, sensor, grid, Planner(grid), recorder=recorder)
+
+
+def show_live(watch, sensor, grid, recorder) -> None:
+    """Let the app see what the robot works from: picture, its depth and the map, from one instant."""
+    from robot.debugview import depth_panel
+
+    def look(rgb):
+        f = sensor.read()
+        grid.last_pose = f.pose
+        watch.show(camera=rgb, depth=np.asarray(depth_panel(f, grid, 320)), map=grid.to_image())
+    recorder.show, recorder.look, recorder.keep = watch.show, look, False
+
+
 def run_episode(c, args, watch=None):
     """Run one object-goal episode on controller `c` (reset to args.scene). `watch` (the app, see
     gui/session.py) gets to see it live: watch.client stands in for the OpenAI client, watch.log(text)
@@ -139,12 +158,7 @@ def run_episode(c, args, watch=None):
     if start_at and not hasattr(c, "place"):
         raise SystemExit("--start needs --sim mujoco.")
     c.reset(args.scene, **({"start": start_at} if start_at else {}))
-    sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
-                              localizer=make_localizer(c, args.localize, args.odom_noise, args.vo))
-    grid = OccupancyGrid()
-    planner = Planner(grid)
-    recorder = Recorder(smooth=args.smooth, substeps=args.substeps)
-    follower = Follower(c, sensor, grid, planner, recorder=recorder)
+    sensor, grid, recorder, follower = build_robot(c, args)
     navigator = Navigator(follower, grid, recorder, sensor)
     memory = ObjectMemory()
     ag0 = c.last_event.metadata["agent"]["position"]
@@ -168,14 +182,7 @@ def run_episode(c, args, watch=None):
                            frame=f, dets=dets, surfaces=surfaces)
         recorder.debug_compose = debug_frame
     if watch:
-        from robot.debugview import depth_panel
-
-        def look(rgb):
-            """The same for the app's model view: picture, its depth and the map, from one instant."""
-            f = sensor.read()
-            grid.last_pose = f.pose
-            watch.show(camera=rgb, depth=np.asarray(depth_panel(f, grid, 320)), map=grid.to_image())
-        recorder.show, recorder.look, recorder.keep = watch.show, look, False
+        show_live(watch, sensor, grid, recorder)
 
     if args.brain in ("vision", "poi"):
         Agent, Brain = (PoiAgent, PoiBrain) if args.brain == "poi" else (VisionAgent, VisionBrain)
@@ -283,7 +290,7 @@ def run_episode(c, args, watch=None):
         f = perceive(0)
     print(f"[agent] scan done | {memory.summary()}")
 
-    searcher = Searcher(grid, planner, navigator, memory, policy, args.target, recorder, sensor,
+    searcher = Searcher(grid, follower.planner, navigator, memory, policy, args.target, recorder, sensor,
                         perceive, vlog, dbg=dbg)
     result = {"success": False, "steps": args.max_steps, "reason": "timeout"}
 

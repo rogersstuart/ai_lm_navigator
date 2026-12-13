@@ -135,6 +135,10 @@ class Handler(BaseHTTPRequestHandler):
                 s.ask_place(d["x"], d["z"], d["yaw"])
             elif path == "/api/run":
                 s.ask_run(d["target"], d["goal"], d["start"], d.get("max_steps", 15), d.get("model"))
+            elif path == "/api/sight":
+                s.ask_sight(d["id"])
+            elif path == "/api/drill":
+                s.ask_drill(d["what"], d.get("jobs"), d.get("starts", 2), d.get("live", True))
             elif path == "/api/view":
                 if d["view"] not in ("eyes", "outside"):
                     raise ValueError("unknown view")

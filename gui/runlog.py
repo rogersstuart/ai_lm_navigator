@@ -43,6 +43,11 @@ class RunLog:
             self.data["items"].append({"kind": "note", "text": text, "at": time.time()})
             self._save()
 
+    def result(self, **r) -> None:
+        """One finished test of a drill (robot/drills.py)."""
+        self.data["items"].append({"kind": "result", "at": time.time(), **r})
+        self._save()
+
     def finish(self, outcome: dict) -> None:
         self.data.update(outcome=outcome, seconds=round(time.time() - self.data["started"]))
         self._save()
@@ -127,7 +132,7 @@ def past_runs(root: Path) -> list[dict]:
     for p in sorted(root.glob("*/log.json"), key=lambda p: p.parent.name, reverse=True)[:100]:
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
-            out.append({**{k: d.get(k) for k in ("id", "room", "target", "goal", "outcome", "started")},
+            out.append({**{k: d.get(k) for k in ("id", "room", "target", "goal", "outcome", "started", "drill")},
                         "questions": sum(i["kind"] == "ask" for i in d["items"])})
         except (OSError, ValueError):
             continue                                  # half-written or not ours

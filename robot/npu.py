@@ -51,6 +51,8 @@ class NpuDepth:
             self._p.stdin.flush()
             raw = self._p.stdout.read(SIDE * SIDE * 2)
         if len(raw) != SIDE * SIDE * 2:
+            self._p.kill()
+            self._p.wait()
             raise RuntimeError("the NPU helper stopped")
         return np.frombuffer(raw, np.float16).astype(np.float32).reshape(SIDE, SIDE)
 

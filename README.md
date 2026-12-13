@@ -30,6 +30,9 @@ Double-click **`Robot Navigator.bat`** (Windows; needs the local setup below onc
 robot (drag to aim it), press Start. The prompt log on the right shows every question sent to GPT with
 its pictures, and every answer. Runs are kept in `runs/` (log, pictures, video).
 
+**Test gripper** and **Test driving** try one skill at a time without GPT (and without cost): one object or
+route, or a whole batch with a table of results. Any test can be set up again with one click.
+
 The app asks for your OpenAI API key once and remembers it in `~/.config/ai_lm_navigator/openai_key` (readable
 only by you; "Forget key" deletes it). If `OPENAI_API_KEY` is set, it uses that instead.
 

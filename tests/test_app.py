@@ -214,6 +214,33 @@ def _top_speed(seen, over=0.5):
     return best
 
 
+def test_gripper_test_mode(base, s):
+    """One object, no GPT: it knows where the test can start, does it, and reports what happened."""
+    mug = next(t for t in s.room["targets"] if t["type"] == "Mug")
+    assert call(base, "/api/sight", {"id": mug["id"]})[0] == 200
+    st = wait(base, "ready", until=lambda q: (q["sight"] or {}).get("id") == mug["id"])
+    cells = st["sight"]["cells"]
+    assert len(cells) > 20
+    for bad in ([["nonsense", [0, 0]]], [[mug["id"], [0]]], [[mug["id"], [0, "x"]]], []):
+        assert call(base, "/api/drill", {"what": "grab", "jobs": bad})[0] == 400, bad
+    i, j = min(cells, key=lambda q: abs(math.dist((q[0] * .1, q[1] * .1), mug["at"][:2]) - 1.5))
+    assert call(base, "/api/drill", {"what": "grab", "jobs": [[mug["id"], [i * .1, j * .1]]]})[0] == 200
+    st = wait(base, "ready", until=lambda q: q["outcome"])
+    assert st["outcome"]["ok"] and st["results"][0]["ok"], st["outcome"]
+    log = call(base, f"/runs/{st['run']}/log.json")[1]
+    assert log["drill"] == "grab" and not [x for x in log["items"] if x["kind"] == "ask"]                  # no GPT
+    r = next(x for x in log["items"] if x["kind"] == "result")
+    assert r["ok"] and abs(r["aims"][-1]["right"]) < 3 and s.c.camera
+
+
+def test_driving_test_mode(base, s):
+    jobs = [[[-3.0, -1.0, 0.0], [-1.0, 1.8]], [[-3.0, 2.0, 90.0], [0.0, -2.0]]]
+    assert call(base, "/api/drill", {"what": "drive", "jobs": jobs, "live": False})[0] == 200
+    st = wait(base, "ready", until=lambda q: q["outcome"])
+    assert st["outcome"]["title"] == "2 of 2 worked", st
+    assert [r["goal"] for r in st["results"]] == [j[1] for j in jobs]
+
+
 def test_stop(base, s):
     assert call(base, "/api/run", {"target": "Mug", "goal": "identify", "start": [-3.0, -1.0, 270]})[0] == 200
     wait(base, "running", until=lambda q: q["pics"].get("map"))

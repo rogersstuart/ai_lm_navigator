@@ -45,6 +45,16 @@ def test_falls_back_to_the_cpu_when_the_helper_dies():
         npu.shared = real
 
 
+def test_carries_on_when_the_helper_dies_halfway():
+    frame = np.random.default_rng(0).integers(0, 255, (640, 640, 3), np.uint8)
+    d = NeuralDepth(scale=1.0)
+    before = d.depth(NS(frame=frame, metadata={}))
+    npu.shared()._p.kill()
+    npu.shared()._p.wait()
+    after = d.depth(NS(frame=frame, metadata={}))     # (a new event: not the remembered depth)
+    assert np.abs(before - after).max() < 0.01
+
+
 if __name__ == "__main__":
     if not npu.available() or not (scenes_dir() / "scenes/ithor/FloorPlan10_physics.xml").exists():
         print("SKIP: NPU not set up (python tools/setup_npu.py)")

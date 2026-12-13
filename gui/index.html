@@ -51,11 +51,14 @@ header h1 { font-size: 16px; font-weight: 600; align-self: center; margin-right:
 .seg { display: flex; }
 .seg label { height: 34px; display: flex; align-items: center; padding: 0 12px; border: 1px solid var(--line); cursor: pointer; background: var(--panel); }
 .seg label:first-child { border-radius: 6px 0 0 6px; }
-.seg label:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+.seg label:last-child { border-radius: 0 6px 6px 0; }
+.seg label + label { border-left: 0; }
 .seg input { position: absolute; opacity: 0; pointer-events: none; }
 .seg label:has(:checked) { background: var(--ink); color: var(--panel); border-color: var(--ink); }
 .seg label:has(:focus-visible) { outline: 2px solid var(--robot); outline-offset: 2px; }
-#steps { width: 68px; }
+#steps, #count { width: 68px; }
+#thing { min-width: 170px; }
+.check { display: flex; align-items: center; gap: 6px; height: 34px; align-self: end; cursor: pointer; }
 #go { min-width: 104px; font-weight: 600; background: var(--robot-fill); border-color: var(--robot-fill); color: #fff; }
 #go.stop { background: var(--panel); color: var(--bad); border-color: var(--bad); }
 #keybtn { margin-left: auto; }
@@ -74,7 +77,7 @@ main { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); m
 #tip { position: absolute; pointer-events: none; background: #14181cee; color: #fff; padding: 3px 8px; border-radius: 4px;
   font-size: 12.5px; white-space: nowrap; transform: translate(12px, -28px); }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; }
-.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend > span { display: inline-flex; align-items: center; gap: 6px; }
 .dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; flex: none; }
 
 .status { min-height: 54px; display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); }
@@ -98,6 +101,19 @@ main { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); m
 .model figcaption { font-size: 12px; line-height: 1.3; color: var(--soft); padding-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .model .pic { aspect-ratio: 1; background: var(--sunk); border: 1px solid var(--line); border-radius: 4px; overflow: hidden; }
 .model img { width: 100%; height: 100%; object-fit: contain; display: block; }
+
+/* ---- test results ---- */
+.tally { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px 18px; margin: 10px 0 4px; }
+.tally div { display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--line); padding: 3px 0; }
+.tally b { font-variant-numeric: tabular-nums; }
+.test { border-bottom: 1px solid var(--line); padding: 9px 0; display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 2px 8px; align-items: start; }
+.test .mark { font-weight: 700; }
+.test .good { color: var(--good); } .test .bad { color: var(--bad); }
+.test .more { grid-column: 2 / -1; }
+.test .more details { margin-top: 2px; }
+.test button { height: 28px; padding: 0 9px; font-size: 12.5px; }
+.score { font-size: 26px; font-weight: 600; line-height: 1.2; margin-top: 4px; }
+.warn { color: var(--bad); }
 
 /* ---- prompt log ---- */
 .loghead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
@@ -152,14 +168,28 @@ dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
 <body>
 <header>
   <h1>Robot Navigator</h1>
+  <div class="field"><span id="modename">Mode</span>
+    <div class="seg" role="radiogroup" aria-labelledby="modename">
+      <label><input type="radio" name="mode" value="find" checked>Find with GPT</label>
+      <label><input type="radio" name="mode" value="grab">Test gripper</label>
+      <label><input type="radio" name="mode" value="drive">Test driving</label>
+    </div></div>
   <label class="field"><span>Map</span><select id="room"></select></label>
-  <label class="field"><span>Look for</span><select id="target" disabled></select></label>
-  <div class="field"><span id="goalname">When found</span>
+  <label class="field" data-mode="find"><span>Look for</span><select id="target" disabled></select></label>
+  <div class="field" data-mode="find"><span id="goalname">When found</span>
     <div class="seg" role="radiogroup" aria-labelledby="goalname">
       <label><input type="radio" name="goal" value="identify" checked>Stop there</label>
       <label><input type="radio" name="goal" value="grab">Pick it up</label>
     </div></div>
-  <label class="field" title="The robot gives up after asking GPT this many times where to look"><span>Most looks</span><input id="steps" type="number" min="1" max="60" value="15"></label>
+  <label class="field" data-mode="find" title="The robot gives up after asking GPT this many times where to look"><span>Most looks</span><input id="steps" type="number" min="1" max="60" value="15"></label>
+  <label class="field" data-mode="grab"><span>Pick up</span><select id="thing" disabled></select></label>
+  <div class="field" data-mode="grab drive"><span id="amountname">How many</span>
+    <div class="seg" role="radiogroup" aria-labelledby="amountname">
+      <label><input type="radio" name="amount" value="one" checked><span id="onename">Just this one</span></label>
+      <label><input type="radio" name="amount" value="all"><span id="allname">Everything small</span></label>
+    </div></div>
+  <label class="field" data-mode="grab drive" data-amount="all"><span id="countname">Starts each</span><input id="count" type="number" min="1" max="30" value="2"></label>
+  <label class="check" data-mode="grab drive" data-amount="all" title="Without the live view the robot does not wait for the picture, so a batch takes about half the time"><input type="checkbox" id="watch" checked>Watch live</label>
   <button id="go" disabled>Start</button>
   <button id="keybtn">API key</button>
 </header>
@@ -173,11 +203,7 @@ dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
         <div id="tip" hidden></div>
         <div id="cover"><b id="covertitle">Choose a map to begin</b><span class="soft" id="covertext"></span></div>
       </div>
-      <div class="legend small soft">
-        <span><i class="dot" style="background:var(--robot-fill)"></i>Robot (click the floor to place, drag to aim)</span>
-        <span><i class="dot" style="border:3px solid var(--target)"></i>Target (only you see this)</span>
-        <span><i class="dot" style="background:var(--pin)"></i>Places GPT wants to check</span>
-      </div>
+      <div class="legend small soft" id="legend"></div>
     </div>
     <div class="status" id="status" role="status"></div>
     <div class="watch">
@@ -196,7 +222,7 @@ dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
     </div>
   </section>
   <section class="right" aria-label="Prompt log">
-    <div class="loghead"><h2>Prompt log</h2><span class="soft small" id="totals"></span><select id="runs" aria-label="Show run"></select></div>
+    <div class="loghead"><h2 id="logname">Prompt log</h2><span class="soft small" id="totals"></span><select id="runs" aria-label="Show run"></select></div>
     <div id="log"></div>
     <button id="jump" hidden>Jump to latest</button>
   </section>
@@ -236,6 +262,10 @@ async function post(url, data = {}) {
 
 let S = null, room = null, start = null, planImg = null, floor = new Set(), problem = "";
 const goal = () => document.querySelector("[name=goal]:checked").value;
+const mode = () => document.querySelector("[name=mode]:checked").value;
+const batch = () => mode() !== "find" && document.querySelector("[name=amount]:checked").value === "all";
+let dest = null, clickSets = "goal";                     // driving test: where to, and what a click places
+const thing = () => room?.targets.find(t => t.id === $("thing").value);
 const ready = () => S?.phase === "ready" && room;
 
 /* ------------------------------------------------ setup ------------------------------------------------ */
@@ -251,10 +281,16 @@ async function roomLoaded() {
   const img = new Image();
   img.src = "/live/plan.jpg?room=" + encodeURIComponent(r.name);
   await img.decode();
-  room = r; planImg = img; start = S.robot.slice();
+  room = r; planImg = img; start = S.robot.slice(); dest = null;
   floor = new Set(r.floor.map(c => c.join()));
   fillTargets();
-  draw();
+  const things = room.targets.filter(t => t.can_grab && t.in_sight), count = {};
+  things.sort((a, b) => words(a.type).localeCompare(words(b.type)));
+  $("thing").replaceChildren(...things.map(t => {
+    const n = count[t.type] = (count[t.type] || 0) + 1;
+    return h("option", {value: t.id}, cap(words(t.type)) + (n > 1 ? " " + n : ""));
+  }));
+  setMode();
 }
 function fillTargets() {
   const kinds = new Map();
@@ -287,14 +323,65 @@ async function place() {
 }
 async function go() {
   if (S?.phase === "running") { $("go").disabled = true; $("go").textContent = "Stopping"; return post("/api/stop"); }
-  if (!S?.has_key) return $("keydlg").showModal();
+  if (mode() === "find" && !S?.has_key) return $("keydlg").showModal();
   problem = "";
   try {
-    await post("/api/run", {target: $("target").value, goal: goal(), start, max_steps: +$("steps").value || 15});
+    if (mode() !== "find") {
+      const what = mode(), jobs = batch() ? null : what === "grab" ? [[thing().id, start.slice(0, 2)]] : dest && [[start, dest]];
+      if (!batch() && !jobs) throw Error("click the floor to set the goal first");
+      await post("/api/drill", {what, jobs, starts: +$("count").value || 2, live: !batch() || $("watch").checked});
+      showRun = null;
+    } else await post("/api/run", {target: $("target").value, goal: goal(), start, max_steps: +$("steps").value || 15});
     showRun = null;
   } catch (e) { problem = e.message; }
   poll();
 }
+
+const DOT = (style, text) => h("span", {}, h("i", {class: "dot", style}), text);
+function setMode() {
+  const m = mode(), all = batch();
+  for (const e of document.querySelectorAll("[data-mode]"))
+    e.hidden = !e.dataset.mode.split(" ").includes(m) || (e.dataset.amount === "all" && !all);
+  $("onename").textContent = m === "grab" ? "Just this one" : "This route";
+  $("allname").textContent = m === "grab" ? "Everything small" : "Random routes";
+  $("countname").textContent = m === "grab" ? "Starts each" : "Routes";
+  const robot = DOT("background:var(--robot-fill)", m === "grab" ? "Robot (click where it should start)" : "Robot (click the floor to place, drag to aim)");
+  const keys = all ? [DOT("background:#1f9d55", "Worked"), DOT("background:#d1402b", "Failed"), robot]
+    : m === "find" ? [robot, DOT("border:3px solid var(--target)", "Target (only you see this)"), DOT("background:var(--pin)", "Places GPT wants to check")]
+    : m === "grab" ? [robot, DOT("border:3px solid var(--target)", "What to pick up"), DOT("background:#1f9d5566", "It can be seen from here")]
+    : [h("span", {}, "A click places the"), h("div", {class: "seg"}, ...["goal", "robot"].map(v => {
+        const i = h("input", {type: "radio", name: "click", value: v}); i.checked = clickSets === v; i.onchange = () => { clickSets = v; };
+        return h("label", {style: "height:26px;padding:0 9px;color:var(--ink)"}, i, v); })), DOT("background:var(--robot-fill)", "Robot (drag to aim)"), DOT("border:3px solid #1f9d55", "Goal")];
+  $("legend").replaceChildren(...keys);
+  localStorage.mode = m;
+  if (room && S?.phase === "ready") {
+    if (m === "grab" && !all) seek();
+    if (m === "drive" && !dest) dest = farSpot();
+  }
+  draw(); status();
+}
+function farSpot() {                                     // somewhere on the other side of the room
+  const open = room.floor.filter(([i, j]) => [-2, 0, 2].every(a => [-2, 0, 2].every(b => floor.has([i + a, j + b].join()))));
+  const far = open.map(([i, j]) => [i * room.grid, j * room.grid]).filter(p => Math.hypot(p[0] - start[0], p[1] - start[1]) > 2.5);
+  return far.length ? far[Math.floor(Math.random() * far.length)] : null;
+}
+async function seek() { if (thing()) try { await post("/api/sight", {id: thing().id}); poll(); } catch {} }
+const aimAt = (x, z) => (Math.atan2(thing().at[0] - x, thing().at[1] - z) * 180 / Math.PI + 360) % 360;
+function sightKnown() {                                  // the start must be a place that sees the thing
+  const cells = S.sight?.cells;
+  if (mode() !== "grab" || batch() || !thing() || S.sight?.id !== thing().id || S.phase !== "ready" || !cells.length) return;
+  if (S.outcome || cells.some(([i, j]) => Math.hypot(i * room.grid - start[0], j * room.grid - start[1]) < .06)) return;
+  const good = cells.map(([i, j]) => [i * room.grid, j * room.grid]).filter(p => { const d = Math.hypot(p[0] - thing().at[0], p[1] - thing().at[1]); return d > 1.3 && d < 2.8; });
+  const p = (good.length ? good : cells.map(([i, j]) => [i * room.grid, j * room.grid]))[Math.floor(Math.random() * (good.length || cells.length))];
+  start = [...p, aimAt(...p)];
+  place();
+}
+for (const r of document.querySelectorAll("[name=mode], [name=amount]")) r.onchange = () => {
+  if (r.name === "amount" || r.name === "mode") $("count").value = mode() === "grab" ? 2 : 10;
+  if (S?.outcome) { S.outcome = null; S.results = []; place(); }
+  setMode();
+};
+$("thing").onchange = () => { if (S?.outcome) S.outcome = null; seek(); draw(); status(); };
 
 /* ---------------------------------------------- floor plan ---------------------------------------------- */
 const canvas = $("plan"), ctx = canvas.getContext("2d");
@@ -319,7 +406,16 @@ function draw() {
     const g = room.grid * s;
     for (const [i, j] of room.floor) ctx.fillRect(X(i * room.grid) - g / 2, Y(j * room.grid) - g / 2, g + .5, g + .5);
   }
-  const type = (busy || done) && S.target ? S.target : $("target").value;
+  const m = S?.drill && (busy || done) ? S.drill : busy || done ? "find" : mode();
+  if (!busy && !done && m === "grab" && !batch() && S?.sight?.id === $("thing").value) {
+    ctx.fillStyle = "#1f9d5555";
+    const g = room.grid * s;
+    for (const [i, j] of S.sight.cells) ctx.fillRect(X(i * room.grid) - g / 2, Y(j * room.grid) - g / 2, g + .5, g + .5);
+  }
+  const aim = busy || done ? S.aim : m === "grab" && !batch() ? thing()?.at : m === "drive" && !batch() ? dest : null;
+  for (const r of S?.results || []) outcomeLine(r, m);
+  if (m !== "find") { if (aim && (!done || S.results.length < 2)) ring(X(aim[0]), Y(aim[1]), true, m === "drive" ? "#1f9d55" : "#d81b78"); }
+  const type = m !== "find" ? null : (busy || done) && S.target ? S.target : $("target").value;
   for (const t of room.targets) if ((room.same[type] || []).includes(t.type)) ring(X(t.at[0]), Y(t.at[1]), t.in_sight);
   if (busy || done) {
     const trail = busy && seen && S.trail.length ? [...S.trail, seen] : S.trail, now = busy && seen || S.robot;
@@ -334,8 +430,13 @@ function draw() {
     if (now) robot(...now);
   } else if (start) robot(...start);
 }
-function ring(x, y, solid) {
-  for (const [w, c] of [[7, "#ffffffdd"], [3.5, "#d81b78"]]) {
+function outcomeLine(r, m) {
+  const x = X(r.start[0]), y = Y(r.start[1]), gx = X(r.goal[0]), gy = Y(r.goal[1]), c = r.ok ? "#1f9d55" : "#d1402b";
+  for (const [w, k] of [[4.5, "#ffffffbb"], [2, c]]) { ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(gx, gy); ctx.lineWidth = w; ctx.strokeStyle = k; ctx.stroke(); }
+  ctx.beginPath(); ctx.arc(x, y, 5.5, 0, 7); ctx.fillStyle = c; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = "#fff"; ctx.stroke();
+}
+function ring(x, y, solid, colour = "#d81b78") {
+  for (const [w, c] of [[7, "#ffffffdd"], [3.5, colour]]) {
     ctx.beginPath(); ctx.setLineDash(solid ? [] : [5, 4]); ctx.arc(x, y, 12, 0, 7); ctx.lineWidth = w; ctx.strokeStyle = c; ctx.stroke();
   }
   ctx.setLineDash([]);
@@ -379,15 +480,16 @@ let drag = null;
 const at = e => { const r = canvas.getBoundingClientRect(); return world(e.clientX - r.left, e.clientY - r.top); };
 canvas.onpointerdown = e => {
   if (!ready() || e.button) return;
-  const [x, z] = at(e), near = nearestFloor(x, z), thing = thingAt(x, z);
-  if (thing && (!near || near.off > .1)) {             // an object on a counter: make it the target
-    const o = [...$("target").options].find(o => o.value === thing.type);
-    if (o && !o.disabled) { $("target").value = thing.type; pickedTarget(); }
+  const [x, z] = at(e), near = nearestFloor(x, z), hit = thingAt(x, z), m = mode();
+  if (hit && m !== "drive" && (!near || near.off > .1)) {             // an object on a counter: make it the target
+    const list = $(m === "grab" ? "thing" : "target"), o = [...list.options].find(o => o.value === (m === "grab" ? hit.id : hit.type));
+    if (o && !o.disabled) { list.value = o.value; m === "grab" ? list.onchange() : pickedTarget(); }
     return;
   }
-  if (!near) return;
-  S.outcome = null;
-  start = [...near.at, start?.[2] ?? 0];
+  if (!near || batch()) return;
+  S.outcome = null; S.results = [];
+  if (m === "drive" && clickSets === "goal") { dest = near.at; draw(); status(); return; }
+  start = [...near.at, m === "grab" && thing() ? aimAt(...near.at) : start?.[2] ?? 0];
   drag = true;
   canvas.setPointerCapture(e.pointerId);
   draw();
@@ -396,7 +498,7 @@ canvas.onpointermove = e => {
   if (!room || !T) return;
   const [x, z] = at(e);
   if (drag) {
-    if (Math.hypot(x - start[0], z - start[1]) > .25) start[2] = (Math.round(Math.atan2(x - start[0], z - start[1]) * 36 / Math.PI) * 5 + 360) % 360;
+    if (mode() !== "grab" && Math.hypot(x - start[0], z - start[1]) > .25) start[2] = (Math.round(Math.atan2(x - start[0], z - start[1]) * 36 / Math.PI) * 5 + 360) % 360;
     return draw();
   }
   const r = canvas.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top, show = S?.phase === "running" || S?.outcome;
@@ -429,7 +531,8 @@ $("random").onclick = () => {
   const open = room.floor.filter(([i, j]) => [-2, 0, 2].every(a => [-2, 0, 2].every(b => floor.has([i + a, j + b].join()))));
   const [i, j] = (open.length ? open : room.floor)[Math.floor(Math.random() * (open.length || room.floor.length))];
   start = [i * room.grid, j * room.grid, Math.floor(Math.random() * 24) * 15];
-  S.outcome = null;
+  S.outcome = null; S.results = [];
+  if (mode() === "drive") dest = farSpot();
   draw(); place();
 };
 function pickedTarget() { localStorage.target = $("target").value; if (S?.outcome) { S.outcome = null; place(); } draw(); status(); }
@@ -440,10 +543,13 @@ $("go").onclick = go;
 new ResizeObserver(draw).observe(canvas);
 
 /* ------------------------------------------------ live ------------------------------------------------- */
-const VIEWS = {camera: "Camera", depth: "Estimated depth", map: "Its own map", hand: "Gripper camera"};
+const VIEWS = {camera: "Camera", depth: "Estimated depth", map: "Its own map", hand: "Gripper camera", table: "Around the target (red = in the arm's way)"};
 $("views").append(...Object.entries(VIEWS).map(([n, label]) => h("figure", {},
   h("div", {class: "pic"}, h("img", {alt: label, "data-view": n, hidden: ""})), h("figcaption", {}, label))));
 function showViews() {
+  const grabbing = !!S.pics.table;                       // then the table matters more than the depth picture
+  for (const [n, off] of [["depth", grabbing], ["table", !grabbing]])
+    $("views").querySelector(`[data-view=${n}]`).closest("figure").hidden = off;
   for (const img of $("views").querySelectorAll("img")) {
     const v = S.pics[img.dataset.view];
     img.hidden = !v;
@@ -500,7 +606,7 @@ async function showLive() {
 setInterval(() => {                                      // frames in the last second, while it moves
   const now = performance.now();
   beats = beats.filter(t => now - t < 1000);
-  $("fps").textContent = S?.live_error ? "stopped: " + S.live_error : S?.phase === "running" && beats.length > 5 ? beats.length + " fps" : "";
+  $("fps").textContent = S?.live_error ? "stopped: " + S.live_error : S?.phase === "running" && !S.live_on ? "off, to go faster" : S?.phase === "running" && beats.length > 5 ? beats.length + " fps" : "";
 }, 500);
 for (const r of document.querySelectorAll("[name=view]")) r.onchange = () => post("/api/view", {view: r.value}).catch(() => {});
 function status() {
@@ -513,12 +619,21 @@ function status() {
     if (o.ok !== null) el.classList.add(o.ok ? "good" : "bad");
     el.replaceChildren(h("span", {}, h("b", {}, o.title), " ", o.detail), o.video ? h("a", {href: `/runs/${S.run}/video.mp4`, target: "_blank"}, "Watch the video") : "");
   } else if (S?.message) { el.classList.add("bad"); el.replaceChildren(h("b", {}, "Problem"), h("span", {}, S.message)); }
-  else el.replaceChildren(h("span", {class: "soft"}, room ? `Ready to look for the ${words($("target").value)}. Press Start.` : "Choose a map."));
+  else if (!room) el.replaceChildren(h("span", {class: "soft"}, "Choose a map."));
+  else if (mode() === "find") {
+    const t = $("target").value, seen = room.targets.some(q => room.same[t]?.includes(q.type) && q.in_sight);
+    el.classList.toggle("bad", !seen);
+    el.replaceChildren(seen ? h("span", {class: "soft"}, `Ready to look for the ${words(t)}. Press Start.`)
+      : h("span", {}, h("b", {}, `The ${words(t)} is shut away here.`), " The robot cannot open doors or drawers, so it will not find it."));
+  } else el.replaceChildren(h("span", {class: "soft"}, batch()
+    ? mode() === "grab" ? `Picks up every small object in view, ${$("count").value} time${$("count").value === "1" ? "" : "s"} each from different places. No GPT, no cost.` : `Drives ${$("count").value} random routes across a floor it has never seen. No GPT, no cost.`
+    : mode() === "grab" ? `Ready to pick up the ${words(thing()?.type || "")}. The app hands over its outline in GPT's place.` : dest ? "Ready to drive to the goal, with no map to begin with." : "Click the floor to set the goal."));
 }
 function controls() {
   const busy = S.phase === "running", idle = S.phase === "ready" && !!room;
   $("room").disabled = busy || S.phase === "loading";
-  for (const e of [$("target"), $("steps"), $("random"), ...document.querySelectorAll("[name=goal]")]) e.disabled = !idle;
+  $("live").style.opacity = busy && !S.live_on ? .25 : 1;
+  for (const e of [$("target"), $("steps"), $("random"), $("thing"), $("count"), $("watch"), ...document.querySelectorAll("[name=mode], [name=amount], [name=click]"), ...document.querySelectorAll("[name=goal]")]) e.disabled = !idle;
   if (!(busy && $("go").textContent === "Stopping")) { $("go").textContent = busy ? "Stop" : "Start"; $("go").disabled = !(busy || idle); }
   $("go").classList.toggle("stop", busy);
   $("keybtn").classList.toggle("missing", !S.has_key);
@@ -541,7 +656,7 @@ async function poll() {
     if (S.phase !== "loading" && S.room && room?.name !== S.room) await roomLoaded();
     if (S.phase === "running" && was?.phase !== "running") { showRun = null; if (S.target) $("target").value = S.target; }
     if (was?.phase === "running" && S.phase !== "running") listRuns();
-    controls(); showViews(); status(); draw();
+    controls(); sightKnown(); showViews(); status(); draw();
     await showLog();
   } catch (e) {
     offline = true; problem = "The app is not answering. Is its console window still open?";
@@ -558,7 +673,7 @@ async function listRuns() {
   const all = await get("/api/runs");
   const cur = showRun || S?.run || "";
   $("runs").replaceChildren(...all.map(r => h("option", {value: r.id},
-    `${cap(words(r.target))}, ${roomName(r.room).toLowerCase()}, ${new Date(r.started * 1000).toLocaleString([], {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"})}${r.outcome ? r.outcome.ok ? " ✓" : r.outcome.ok === null ? " (stopped)" : " ✗" : ""}`)));
+    `${r.drill ? {grab: "Gripper test", drive: "Driving test"}[r.drill] : cap(words(r.target))}, ${roomName(r.room).toLowerCase()}, ${new Date(r.started * 1000).toLocaleString([], {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"})}${r.outcome ? r.outcome.ok === null ? " (stopped)" : r.drill && / of /.test(r.outcome.title) ? ` (${r.outcome.title.replace(" worked", "")})` : r.outcome.ok ? " ✓" : " ✗" : ""}`)));
   $("runs").hidden = !all.length;
   if (cur) $("runs").value = cur; else if (all.length && !showRun) { $("runs").prepend(h("option", {value: ""}, "Earlier runs")); $("runs").value = ""; }
 }
@@ -572,8 +687,16 @@ async function showLog() {
     }
     return;
   }
-  if (shown.id === id && shown.version === version) return;
+  if (shown.id === id && shown.version === version && (shown.phase ?? S.phase) === S.phase) return;
   const d = await get(`/runs/${id}/log.json`), box = $("log");
+  $("logname").textContent = d.drill ? "Test results" : "Prompt log";
+  if (d.drill) {
+    if (shown.id !== id && live) listRuns();
+    drillView(d, box, id, live);
+    if (shown.id !== id) box.scrollTop = 0;
+    shown = {id, version, phase: S.phase, items: []};
+    return jump();
+  }
   const fresh = shown.id !== id, stick = fresh ? live : box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   if (fresh) {
     box.replaceChildren(h("p", {class: "note"}, `${cap(words(d.target))} in ${roomName(d.room).toLowerCase()}, starting at (${d.start[0].toFixed(1)}, ${d.start[1].toFixed(1)}) facing ${Math.round(d.start[2])}°.${d.goal === "grab" ? " Pick it up when found." : ""}`));
@@ -598,7 +721,43 @@ async function showLog() {
   if (stick) box.scrollTop = box.scrollHeight; else if (fresh) box.scrollTop = 0;
   jump();
 }
-function jump() { const b = $("log"); $("jump").hidden = S?.phase !== "running" || (showRun && showRun !== S.run) || b.scrollHeight - b.scrollTop - b.clientHeight < 80; }
+function drillView(d, box, id, live) {
+  const tests = [], notes = [];
+  for (const i of d.items) {
+    if (i.kind === "result") tests.push({...i, notes: notes.splice(0)});
+    else notes.push(i.text);
+  }
+  const good = tests.filter(t => t.ok).length, kinds = new Map();
+  for (const t of tests) { const k = kinds.get(t.what) || [0, 0]; k[0] += t.ok; k[1]++; kinds.set(t.what, k); }
+  const open = new Set([...box.querySelectorAll("details[open]")].map(e => e.dataset.n));
+  box.replaceChildren(
+    h("p", {class: "soft"}, `${d.drill === "grab" ? "Gripper" : "Driving"} test in ${roomName(d.room).toLowerCase()}. No GPT was used.`),
+    tests.length ? h("p", {class: "score"}, `${good} of ${tests.length} worked`) : "",
+    d.drill === "grab" && kinds.size > 1 ? h("div", {class: "tally"}, ...[...kinds].sort(([a], [b]) => words(a).localeCompare(words(b))).map(([k, [g, n]]) =>
+      h("div", {}, cap(words(k)), h("b", {class: g === n ? "" : "warn"}, `${g} of ${n}`)))) : "",
+    ...tests.map((t, n) => testRow(t, n, d, open.has(String(n)))),
+    ...(notes.length ? [h("p", {class: "who", style: "margin:14px 0 4px"}, d.outcome ? "Last test" : "Now"), ...notes.map(t => h("p", {class: "note"}, t))] : []),
+    d.outcome && (d.outcome.ok === null || d.outcome.video) ? h("p", {style: "margin-top:12px"}, d.outcome.ok === null ? "Stopped. " : "", d.outcome.video ? h("a", {href: `/runs/${id}/video.mp4`, target: "_blank"}, "Watch the video") : "") : "");
+  $("totals").textContent = "";
+}
+function testRow(t, n, d, open) {
+  const facts = t.test === "grab"
+    ? [`from ${t.distance.toFixed(1)} m`, t.off_cm != null && `position off by ${t.off_cm} cm`]
+    : [`${t.walked} m driven`, `${t.shortest} m is the shortest way`, t.bumps ? `${t.bumps} bump${t.bumps === 1 ? "" : "s"}` : "no bumps", `ended ${t.off_cm} cm from the goal`];
+  const again = h("button", {title: "Put the robot and the goal back as they were in this test"}, "Set up again");
+  again.disabled = S?.phase !== "ready" || S.room !== d.room;
+  again.onclick = () => {
+    document.querySelector(`[name=mode][value=${t.test}]`).checked = document.querySelector("[name=amount][value=one]").checked = true;
+    S.outcome = null; S.results = [];
+    if (t.test === "grab") { $("thing").value = t.id; start = [t.start[0], t.start[1], aimAt(...t.start)]; } else { start = t.start.slice(); dest = t.goal.slice(); }
+    place(); setMode();
+  };
+  return h("div", {class: "test"}, h("span", {class: "mark " + (t.ok ? "good" : "bad")}, t.ok ? "✓" : "✗"),
+    h("div", {}, h("b", {}, t.test === "grab" ? cap(words(t.what)) : `Route ${n + 1}`), h("span", {class: "soft"}, "  " + t.why)), again,
+    h("div", {class: "more soft small"}, [...facts, `${t.seconds} s`].filter(Boolean).join(", "),
+      t.notes.length ? h("details", {"data-n": n, ...(open ? {open: ""} : {})}, h("summary", {}, "What the robot reported"), ...t.notes.slice(1).map(x => h("p", {class: "note"}, x))) : ""));
+}
+function jump() { const b = $("log"); $("jump").hidden = S?.phase !== "running" || S.drill || (showRun && showRun !== S.run) || b.scrollHeight - b.scrollTop - b.clientHeight < 80; }
 $("log").onscroll = jump;
 $("jump").onclick = () => $("log").scrollTop = $("log").scrollHeight;
 
@@ -672,6 +831,10 @@ $("keyform").onsubmit = async () => {
 /* ------------------------------------------------ begin ------------------------------------------------ */
 (async () => {
   const rooms = await get("/api/rooms");
+  const last = document.querySelector(`[name=mode][value="${localStorage.mode}"]`);
+  if (last) last.checked = true;
+  $("count").value = mode() === "grab" ? 2 : 10;
+  setMode();
   $("room").append(...rooms.map(r => h("option", {value: r}, roomName(r))));
   watchLive(); showLive();
   await poll();

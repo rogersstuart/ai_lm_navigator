@@ -90,7 +90,7 @@ class _Watch:
 
     def __init__(self, session, client, log: RunLog, grab: bool) -> None:
         self.session, self.runlog, self.grab = session, log, grab
-        self.client = LoggedClient(client, log, self.stand_still)
+        self.client = LoggedClient(client, log, self.stand_still) if client else None
         self.agent, self.grabbing = None, False
 
     def check_stop(self) -> None:
@@ -115,6 +115,11 @@ class _Watch:
             live.choose("outside")
         live.move(self.session.c, seconds, self.check_stop)
 
+    def placed(self) -> None:
+        """A drill has put the robot at the start of its next test."""
+        self.grabbing = False
+        self.session.fresh_start()
+
     def stand_still(self) -> None:
         """Before a sharp photo or a question to GPT: let the robot get there first."""
         self.session.live.drain(self.check_stop)
@@ -138,9 +143,10 @@ class Session:
         self._count = 0
         self.log: RunLog | None = None
         self.watch: _Watch | None = None
+        self.live_on = True
         self.room: dict | None = None
         self._s = {"phase": "idle", "message": "", "room": None, "robot": None, "pins": [], "trail": [],
-                   "status": "", "pics": {}, "run": None, "outcome": None, "goal": None, "target": None}
+                   "status": "", "pics": {}, "sight": None, "results": [], "drill": None, "aim": None, "run": None, "outcome": None, "goal": None, "target": None}
         threading.Thread(target=self._work, daemon=True, name="simulator").start()
 
     @staticmethod
@@ -173,7 +179,7 @@ class Session:
         log = self.log
         waiting = bool(log and log.data["items"] and log.data["items"][-1].get("status") == "waiting")
         with self._lock:
-            return {**self._s, "waiting_for_gpt": waiting, "live_error": self.live.error, "has_key": bool(self.key) or not self.needs_key,
+            return {**self._s, "waiting_for_gpt": waiting, "live_error": self.live.error, "live_on": self.live_on, "has_key": bool(self.key) or not self.needs_key,
                     "log_version": log.version if log else 0}
 
     def picture(self, name) -> bytes | None:
@@ -206,6 +212,31 @@ class Session:
         self._claim("running", "Starting")
         self.stop_flag.clear()
         self._todo.put((self._run, (target, goal, start, steps, model or None)))
+
+    def ask_sight(self, oid: str) -> None:
+        """Work out from where on the floor a grabbing test of this object can start."""
+        with self._lock:
+            if self._s["phase"] != "ready" or not self.room or oid not in {t["id"] for t in self.room["targets"]}:
+                raise ValueError("not now")
+        self._todo.put((self._sight, (oid,)))
+
+    def ask_drill(self, what: str, jobs=None, starts=2, live=True) -> None:
+        """Test the gripper ("grab") or the driving ("drive") without GPT. `jobs` = [[object id, [x, z]]]
+        or [[[x, z, yaw], [x, z]]]; without them, a whole batch: `starts` per object / routes."""
+        if what not in ("grab", "drive") or not self.room:
+            raise ValueError("unknown test")
+        if jobs is not None:
+            known = {t["id"] for t in self.room["targets"]}
+            flat = [v for job in jobs for part in job if not isinstance(part, str) for v in part]
+            if not jobs or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in flat) or \
+                    any(len(job) != 2 or (what == "grab" and (job[0] not in known or len(job[1]) != 2))
+                        or (what == "drive" and (len(job[0]) != 3 or len(job[1]) != 2)) for job in jobs):
+                raise ValueError("that test does not make sense")
+            jobs = [tuple(p if isinstance(p, str) else tuple(p) for p in job) for job in jobs]
+        starts = min(max(int(starts), 1), 30)
+        self._claim("running", "Starting")
+        self.stop_flag.clear()
+        self._todo.put((self._drill, (what, jobs, starts, bool(live))))
 
     def stop(self) -> None:
         self.stop_flag.set()
@@ -292,33 +323,95 @@ class Session:
         self.live.jump(self.c)
         self.publish({"camera": self.c.last_event.frame})
 
+    def fresh_start(self) -> None:
+        self._set(pins=[], trail=[], status="", message="")
+        self._show_start()
+
     def _place(self, x, z, yaw) -> None:
         self.c.reset(start=(x, z, yaw))
-        self._set(pins=[], trail=[], outcome=None, status="", message="", pics={})
-        self._show_start()
+        self._set(outcome=None, pics={}, results=[], drill=None, aim=None)
+        self.fresh_start()
+
+    def _sight(self, oid) -> None:
+        self._set(sight={"id": oid, "cells": self.c.view_spots(oid)})
 
     def _run(self, target, goal, start, max_steps, model) -> None:
         import agent as robot_agent
         log = RunLog(self.runs, room=self.room["name"], target=target, goal=goal, start=list(start))
         self.log = log
-        self._set(run=log.id, outcome=None, pins=[], trail=[], goal=goal, target=target, pics={},
-                  status="getting ready", message="")
-        film = None
-        try:
-            film = Film(log.dir / "video.mp4")
-            self.live.sinks.append(film.add)
+        self._set(run=log.id, outcome=None, pins=[], trail=[], goal=goal, target=target, pics={}, results=[],
+                  drill=None, aim=None, status="getting ready", message="")
+
+        def job():
             self.c.reset(start=start)
             self._show_start()
-            watch = self.watch = _Watch(self, self.make_client(self.key), log, goal == "grab")
-            self.live.awake = True
-            self.c.on_motion, self.c.on_photo = watch.moved, watch.stand_still
+            watch = self._watch_robot(self.make_client(self.key), log, goal == "grab")
             args = Namespace(scene=self.room["name"], target=target, goal=goal, start=start, brain="poi",
                              model=model, max_steps=max_steps, depth="neural", depth_scale="ground",
                              localize=False, odom_noise=0.03, vo=False, smooth=False, substeps=1,
                              debug=False, verbose=False, trace=None)
             result, _ = robot_agent.run_episode(self.c, args, watch)
-            self.live.drain(watch.check_stop)
-            outcome = verdict(result, goal, target)
+            return verdict(result, goal, target)
+        self._filmed(log, job)
+
+    def _drill(self, what, jobs, starts, live) -> None:
+        from robot import drills
+        single = jobs is not None and len(jobs) == 1
+        log = RunLog(self.runs, room=self.room["name"], target={"grab": "GripperTest", "drive": "DrivingTest"}[what],
+                     goal="test", start=None, drill=what)
+        self.log = log
+        self._set(run=log.id, outcome=None, pins=[], trail=[], goal="test", target=None, pics={}, results=[],
+                  drill=what, aim=None, status="getting ready", message="")
+
+        def job():
+            todo = jobs or (drills.grab_plan if what == "grab" else drills.drive_plan)(self.c, starts)
+            if not todo:
+                return dict(ok=False, title="Nothing to test here", detail="No suitable object or route in this room.")
+            watch = self._watch_robot(None, log, what == "grab", live)
+            done = []
+            for k, test in enumerate(todo):
+                watch.check_stop()
+                name = self._name(test[0]) if what == "grab" else "Route"
+                self._set(aim=self._at(test[0]) if what == "grab" else list(test[1]))
+                watch.log(f"Test {k + 1} of {len(todo)}: {name}")
+                r = (drills.grab if what == "grab" else drills.drive)(self.c, *test, watch=watch, log=watch.log)
+                self.live.drain(watch.check_stop)
+                done.append(r)
+                log.result(**r)
+                self._set(results=[{q: d.get(q) for q in ("start", "goal", "ok", "what")} for d in done])
+            good = sum(r["ok"] for r in done)
+            if single:
+                r = done[0]
+                doing = f"picked up the {name.lower()}" if what == "grab" else "drove there"
+                return dict(ok=r["ok"], title=doing.capitalize() if r["ok"] else
+                            f"Could not {'pick up the ' + name.lower() if what == 'grab' else 'drive there'}",
+                            detail=r["why"].capitalize() + ".")
+            return dict(ok=good == len(done), title=f"{good} of {len(done)} worked", detail="See the table for each test.")
+        self._filmed(log, job, live)
+
+    def _at(self, oid):
+        return next(t["at"][:2] for t in self.room["targets"] if t["id"] == oid)
+
+    def _name(self, oid):
+        kind = next(t["type"] for t in self.room["targets"] if t["id"] == oid)
+        return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", kind).capitalize()
+
+    def _watch_robot(self, client, log, grab, live=True) -> _Watch:
+        watch = self.watch = _Watch(self, client, log, grab)
+        self.live_on = self.live.awake = live
+        if live:
+            self.c.on_motion, self.c.on_photo = watch.moved, watch.stand_still
+        return watch
+
+    def _filmed(self, log, job, live=True) -> None:
+        """Do `job` (returns the outcome), film the live view, and report however it ends."""
+        film = None
+        try:
+            if live:
+                film = Film(log.dir / "video.mp4")
+                self.live.sinks.append(film.add)
+            outcome = job()
+            self.live.drain(self.watch.check_stop if self.watch else lambda: None)
         except Stopped:
             outcome = dict(ok=None, title="Stopped", detail="You stopped this run.")
         except Exception as e:
@@ -326,6 +419,7 @@ class Session:
             outcome = dict(ok=False, title="The run broke off", detail=explain(e))
         self.c.on_motion = self.c.on_photo = None
         self.live.cut()
+        self.live_on = True
         if film:
             self._set(status="saving the video")
             try:

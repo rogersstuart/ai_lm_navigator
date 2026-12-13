@@ -42,13 +42,16 @@ class Follower:
 
     def goto(self, goal_world, max_actions: int = 80, log: bool = True,
              arrive_m: float | None = None, beside=False, max_travel: float = math.inf,
-             spot_tol: float = 0.25) -> dict:
+             spot_tol: float = 0.25, avoid=(), floor=False, side=None) -> dict:
         """Drive to a spot on the floor. With `beside`, or when the goal turns out to be ON an
         obstacle (something on a counter), drive to open floor next to it instead; that standing
         spot is re-chosen at every replan, because the first one is picked before the counter has
         been properly seen. `beside` may be (near, far, ideal): how far to stand from the object.
         Stops with status "timeout" after `max_travel` metres, so the caller can look again.
-        `spot_tol`: how exactly to stand on the chosen spot (grabbing needs it tighter)."""
+        `spot_tol`: how exactly to stand on the chosen spot (grabbing needs it tighter).
+        `floor`: the goal is a spot to stand ON, so get as near as possible, and it only counts as
+        "arrived" within `arrive_m` + 10 cm of it. `side`: fn((x, z)) -> how many metres of
+        detour it is worth NOT to stand there (inf = never). `avoid`: places beside the object that have already been tried in vain."""
         arrive_m = self.arrive_m if arrive_m is None else arrive_m
         stuck, path, since_replan, state, wi = 0, None, 99, "ALIGN", 1
         spot, travelled = None, 0.0
@@ -56,17 +59,22 @@ class Follower:
             f = self.sensor.read()
             cur = (f.pose.x, f.pose.z)
             dist = math.dist(cur, goal_world)
-            if dist <= arrive_m or (spot is not None and math.dist(cur, spot) <= spot_tol):
+            if dist <= arrive_m or (spot is not None and math.dist(cur, spot) <= (0.1 if floor else spot_tol)):
                 if log:
                     print(f"  goto: arrived ({dist:.2f} m) in {i} actions")
-                return {"status": "arrived", "actions": i, "dist": dist}
+                there = not floor or dist <= arrive_m + 0.1
+                return {"status": "arrived" if there else "no_path", "actions": i, "dist": dist}
 
             # Replan only every few steps (chasing a per-step-jittering path makes it weave).
             if path is None or since_replan >= 4:
                 spot = None
-                if beside or self.planner.is_blocked(goal_world):
+                if floor and self.planner.is_blocked(goal_world):
+                    spot = self.planner.standing_spot(cur, goal_world, 0.0, 0.15, 0.0)
+                    if spot is None:
+                        return {"status": "no_path", "actions": i, "dist": dist}
+                elif beside or (not floor and self.planner.is_blocked(goal_world)):
                     spot = self.planner.standing_spot(
-                        cur, goal_world, *(beside if isinstance(beside, tuple) else ()))
+                        cur, goal_world, *(beside if isinstance(beside, tuple) else ()), avoid=avoid, side=side)
                     if spot is None:                  # never detour through the unknown for an object
                         return {"status": "no_path", "actions": i, "dist": dist}
                 path = self.planner.plan(cur, spot or goal_world)

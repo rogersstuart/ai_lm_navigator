@@ -70,12 +70,19 @@ them on the map and the robot zooms in, walks and revisits nothing by itself. `-
 the robot is really pointing at. `--brain vision` (GPT picks every move) is kept for comparison.
 
 **Grabbing (`--goal grab`, MuJoCo only): GPT says WHAT, with one box; a subsystem decides HOW** (user
-decision -- asking GPT again in the gripper pictures made it switch to a different mug). `robot/arm.py`
-is the arm (lift + straight telescope + two fingers + gripper camera; real contact physics),
-`robot/track.py` turns one box into an exact 3D position (plane-sweep over known gripper-camera
-heights, no GPT, no depth model; ~2 cm), `robot/grasp.py` walks up, refines, slides along the counter
-until square, and grabs. The hand tolerates ~2 cm sideways, ~3 cm in depth/height. Once measured, the
-position is trusted: matches that disagree are refused, since the object isn't moving.
+decision -- asking GPT again in the gripper pictures made it switch to a different mug). `robot/arm.py`:
+the arm (lift + straight telescope + two fingers + gripper camera; real contact physics).
+`robot/track.py`: the box fixes the line of sight; plane-sweep over known gripper-camera heights finds how
+far along it the thing is (1-3 cm). Always compared with the ORIGINAL picture and all earlier ones, so it
+can't slide over to an identical twin. `robot/clutter.py`: height map of the table around the target
+(depth-model picture scaled so that the target comes out at its measured distance), used to choose the
+side from which the arm has a clear strip, BEFORE walking; ~90% right per standing spot from one look.
+`robot/grasp.py` ties it together and goes round the table if a side is blocked. Lessons: check the arm's
+own encoders (it once hit a statue and closed on air), and partly hidden targets are the hard case.
+
+**Drills (`robot/drills.py`, also "Test gripper" / "Test driving" in the app)**: one subsystem at a time,
+no GPT, the simulator hands over the box and referees. `python -m robot.drills grab FloorPlan10 --starts 2`.
+Use these to judge any change to grabbing or driving; single runs mislead.
 
 **The app (`app.py`, `gui/`, `Robot Navigator.bat`)**: the user's graphical front end -- choose map, start
 and target, watch live, read the prompt log. Plain standard-library web server on localhost + one HTML

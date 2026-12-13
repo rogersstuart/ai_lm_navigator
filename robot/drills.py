@@ -1,0 +1,247 @@
+"""Tests of one subsystem at a time, without GPT (so they cost nothing): can it GRAB this thing, can it
+DRIVE there? The simulator plays GPT's part (it hands over the one box) and the referee; the robot in
+between is the real one, with depth from the depth model only.
+
+    python -m robot.drills grab  FloorPlan10 FloorPlan1 --starts 2 [--only Mug,Cup]
+    python -m robot.drills drive FloorPlan10 --starts 10
+
+The app runs the same drills with pictures (see gui/session.py).
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+from types import SimpleNamespace as NS
+
+import numpy as np
+
+ARGS = dict(depth="neural", depth_scale="ground", localize=False, odom_noise=0.03, vo=False, smooth=False,
+            substeps=1)
+ARRIVED = 0.30                                        # m from the goal that still counts as there
+
+
+def _facing(at, to) -> float:
+    return math.degrees(math.atan2(to[0] - at[0], to[1] - at[1])) % 360
+
+
+def _object(c, oid):
+    return next(o for o in c.objects if o["id"] == oid)
+
+
+def box_of(c, oid, rng=None):
+    """What GPT would hand over: a tight box around the object in the camera's current picture (with
+    GPT-like wobble if `rng` is given); None if it isn't in the picture."""
+    o = _object(c, oid)
+    eye, fwd, up = c._axes()
+    seen = [p for p in o["points"] if c._sees({**o, "points": p[None]}, eye, fwd, up)]
+    if len(seen) < 4:
+        return None
+    v = np.array(seen) - eye                          # (like GPT, box only what can be seen of it)
+    z, right = v @ fwd, np.cross(fwd, up)
+    if z.min() < 0.1:
+        return None
+    x, y = 0.5 + v @ right / z / 2, 0.5 - v @ up / z / 2
+    box = np.array([x.min(), y.min(), x.max(), y.max()])
+    if rng is not None:
+        box = box + rng.normal(0, 0.0015, 4)
+    return [float(q) for q in box] if box.min() > 0 and box.max() < 1 else None
+
+
+def standing_spots(c, oid) -> list:
+    """Referee: the floor spots (x, z) from which the arm really can get at the object: within reach,
+    and with nothing as tall as the object in between. Empty = nobody could pick it up with this arm."""
+    from robot.arm import REACH
+    from robot.clutter import Clutter
+    o = _object(c, oid)
+    free = np.array(sorted(c._free_cells())) * 0.1
+    away = np.linalg.norm(free - o["pos"][:2], axis=1)
+    spots = free[(away < REACH - 0.02) & (away > 0.4)]
+    if not len(spots) or not 0.35 < o["pos"][2] < 1.4:
+        return []
+    table = Clutter(o["pos"], o["narrow"], o["size"][2], taller=0.02)
+    table.seen[:] = True
+    for i in range(table.n):
+        for j in range(table.n):
+            at = o["pos"][:2] - table.HALF + (np.array([i, j]) + 0.5) * table.RES
+            table.votes[i, j] = 1 if c.top_at(*at, below=1.42, ignore=o["root"]) > table._limit else -1
+    return [tuple(map(float, s)) for s in spots if not table.in_the_way(s)]
+
+
+def _robot(c, watch, log):
+    from agent import build_robot, show_live
+    if watch:
+        watch.placed()
+    sensor, grid, rec, follower = build_robot(c, NS(**ARGS))
+    rec.keep = False
+    dbg = {"status": "looking around", "goal": None}
+    if watch:
+        watch.agent = NS(dbg=dbg, claim=None)
+        show_live(watch, sensor, grid, rec)
+    rec.capture(c)
+    for action in ("RotateLeft", "RotateRight", "RotateRight", "RotateLeft"):       # what's around?
+        rec.step(c, action, degrees=90)
+        f = sensor.read()
+        grid.update(f)
+        grid.update(f)
+    return sensor, grid, rec, follower, dbg
+
+
+def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
+    """From `start` (x, z): turn to the object, get its box, and let the grabber do the rest."""
+    from robot.grasp import Grabber
+    t0 = time.time()
+    o = _object(c, oid)
+    c.reset(start=(*start[:2], _facing(start, o["pos"])))
+    kind, distance = o["type"], math.dist(start[:2], o["pos"][:2])
+    sensor, grid, rec, follower, dbg = _robot(c, watch, log)
+    out = {"test": "grab", "what": kind, "id": oid, "start": [float(v) for v in start[:2]],
+           "goal": [float(v) for v in o["pos"][:2]], "distance": round(distance, 2)}
+    box = box_of(c, oid, np.random.default_rng(seed))
+    if box is None:
+        return {**out, "ok": False, "why": "not in view from there", "seconds": 0}
+    if watch:
+        watch.agent.claim = {"box": box}
+    g = Grabber(c, sensor, follower, rec, dbg=dbg, log=log)
+    aims, take, measure = [], g._take, g._measure
+
+    def watched_measure(*a, **k):                     # referee: how good was that?
+        ok = measure(*a, **k)
+        if ok:
+            log(f"    (really off by {100 * np.linalg.norm(g.target.p - _object(c, oid)['pos']):.1f} cm)")
+        return ok
+    g._measure = watched_measure
+
+    def watched_take(*a, **k):                        # referee: how far off is the aim, as it reaches out?
+        off = g.target.p - _object(c, oid)["pos"]
+        s, w = math.sin(math.radians(c.yaw)), math.cos(math.radians(c.yaw))
+        aims.append({"right": round(100 * (off[0] * w - off[1] * s), 1), "deep": round(100 * (off[0] * s + off[1] * w), 1),
+                     "high": round(100 * off[2], 1), "away": round(100 * g._away())})
+        return take(*a, **k)
+    g._take = watched_take
+    got = g.grab(box)
+    out["aims"] = aims
+    ok = c.held({kind}, only=oid)
+    if not ok and g.target is not None and g.target.p is not None:
+        out["off_cm"] = round(100 * float(np.linalg.norm(g.target.p[:2] - _object(c, oid)["pos"][:2])), 1)
+    why = got["why"] if ok == got["grasped"] else f"it says: {got['why']}, but it is " + \
+        ("in" if ok else "not in") + " the gripper"
+    return {**out, "ok": ok, "why": why, "walked": round(rec.path_len, 1), "seconds": round(time.time() - t0)}
+
+
+def drive(c, start, goal, watch=None, log=print) -> dict:
+    """From `start` (x, z, yaw) to the spot `goal` on a floor it has never seen before."""
+    t0 = time.time()
+    c.reset(start=start)
+    way = c._path_to(goal)
+    shortest = sum(math.dist(a, b) for a, b in zip(way, way[1:]))
+    sensor, grid, rec, follower, dbg = _robot(c, watch, log)
+    bumps = 0
+    step = rec.step
+
+    def counted(ctrl, action, **kw):
+        nonlocal bumps
+        e = step(ctrl, action, **kw)
+        bumps += action == "MoveAhead" and not e.metadata["lastActionSuccess"]
+        return e
+    rec.step = counted
+    dbg.update(status="driving there", goal=tuple(goal))
+    res = follower.goto(tuple(goal), max_actions=120, log=False, arrive_m=0.2, floor=True)
+    off = math.dist((c.x, c.z), goal)
+    ok = off <= ARRIVED
+    log(f"  {res['status']}: {off:.2f} m from the goal, walked {rec.path_len:.1f} m, bumped {bumps}x")
+    why = {"arrived": "arrived", "no_path": "found no way there", "stuck": "kept bumping into something",
+           "timeout": "took too many steps"}[res["status"]] + ("" if ok else f", {off:.1f} m short")
+    return {"test": "drive", "what": "drive", "start": [float(v) for v in start], "goal": [float(v) for v in goal],
+            "ok": ok, "why": why, "off_cm": round(off * 100), "walked": round(rec.path_len, 1),
+            "shortest": round(shortest, 1), "bumps": bumps, "seconds": round(time.time() - t0)}
+
+
+# --- batches -------------------------------------------------------------------------------------
+def grab_plan(c, starts=2, only=None, seed=0):
+    """[(object id, (x, z))]: every small thing that is in plain view and within the arm's reach from
+    somewhere, from several starting spots."""
+    rng, jobs = random.Random(seed), []
+    c.reset()
+    for t in c.targets():
+        if not (t["can_grab"] and t["in_sight"]) or (only and t["type"] not in only):
+            continue
+        if len(standing_spots(c, t["id"])) < 2:       # out of reach for this arm from everywhere
+            continue
+        spots = c.view_spots(t["id"], 1.2, 3.2)
+        rng.shuffle(spots)
+        picked = []
+        for i, j in spots:                            # spread out, to see it from different sides
+            p = (i * 0.1, j * 0.1)
+            if all(math.dist(p, q) > 0.8 for q in picked):
+                picked.append(p)
+            if len(picked) == starts:
+                break
+        jobs += [(t["id"], p) for p in picked]
+    return jobs
+
+
+def drive_plan(c, starts=10, seed=0):
+    """[((x, z, yaw), (x, z))]: pairs of spots at least 2.5 m of walking apart."""
+    rng, jobs = random.Random(seed), []
+    c.reset()
+    free = c._free_cells()
+    roomy = [q for q in sorted(free) if all((q[0] + a, q[1] + b) in free for a in (-1, 0, 1) for b in (-1, 0, 1))]
+    for _ in range(60 * starts):
+        a, b = ((i * 0.1, j * 0.1) for i, j in rng.sample(roomy, 2))
+        c.x, c.z = a
+        way = c._path_to(b)
+        if sum(math.dist(p, q) for p, q in zip(way, way[1:])) >= 2.5:
+            jobs.append(((*a, float(rng.choice((0, 90, 180, 270)))), b))
+        if len(jobs) == starts:
+            break
+    return jobs
+
+
+def main() -> None:
+    import argparse
+    from robot.mujoco_sim import MujocoController
+    ap = argparse.ArgumentParser(description="Test grabbing or driving alone, without GPT.")
+    ap.add_argument("what", choices=["grab", "drive"])
+    ap.add_argument("rooms", nargs="+")
+    ap.add_argument("--starts", type=int, default=2)
+    ap.add_argument("--only", default=None, help="grab: just these types, e.g. Mug,Cup")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("-v", action="store_true", help="print what the robot says (for failures)")
+    args = ap.parse_args()
+    c, done = None, []
+    for room in args.rooms:
+        if c is None:
+            c = MujocoController(room, 640, 640)
+        else:
+            c.reset(room)
+        only = set(args.only.split(",")) if args.only else None
+        jobs = grab_plan(c, args.starts, only, args.seed) if args.what == "grab" else \
+            drive_plan(c, args.starts, args.seed)
+        for k, job in enumerate(jobs):
+            said = []
+            try:
+                r = (grab if args.what == "grab" else drive)(c, *job, log=said.append)
+            except Exception as e:
+                r = {"ok": False, "what": args.what, "why": f"CRASHED {type(e).__name__}: {e}", "seconds": 0}
+            done.append(r)
+            extra = f"{r['distance']:.1f} m" if "distance" in r else \
+                f"{r.get('walked')} m walked, {r.get('shortest')} m shortest, {r.get('bumps')} bumps"
+            off = f", position off by {r['off_cm']} cm" if args.what == "grab" and "off_cm" in r else ""
+            off += "".join(f" [{a['right']:+.0f} right {a['deep']:+.0f} deep {a['high']:+.0f} high at {a['away']}]"
+                           for a in r.get("aims", []))
+            print(f"{room:12s} {r['what']:13s} {'OK ' if r['ok'] else 'no '} {extra}  {r['why']}{off}  "
+                  f"({r['seconds']} s) {tuple(round(v, 1) for v in job[1])}", flush=True)
+            if args.v and not r["ok"]:
+                print("\n".join(f"        {line.strip()}" for line in said), flush=True)
+    n = sum(r["ok"] for r in done)
+    print(f"{args.what}: {n} of {len(done)} ({n / max(len(done), 1):.0%})")
+    for kind in sorted({r["what"] for r in done}):
+        mine = [r["ok"] for r in done if r["what"] == kind]
+        print(f"   {kind:14s} {sum(mine)} of {len(mine)}")
+    c.stop()
+
+
+if __name__ == "__main__":
+    main()
