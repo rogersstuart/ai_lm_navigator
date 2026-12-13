@@ -70,18 +70,22 @@ them on the map and the robot zooms in, walks and revisits nothing by itself. `-
 the robot is really pointing at. `--brain vision` (GPT picks every move) is kept for comparison.
 
 **Grabbing (`--goal grab`, MuJoCo only): GPT says WHAT, with one box; a subsystem decides HOW** (user
-decision -- asking GPT again in the gripper pictures made it switch to a different mug). `robot/arm.py`:
-the arm (lift + straight telescope + two fingers + gripper camera; real contact physics).
-`robot/track.py`: the box fixes the line of sight; plane-sweep over known gripper-camera heights finds how
-far along it the thing is (1-3 cm). Always compared with the ORIGINAL picture and all earlier ones, so it
-can't slide over to an identical twin. `robot/clutter.py`: height map of the table around the target
-(depth-model picture scaled so that the target comes out at its measured distance), used to choose the
-side from which the arm has a clear strip, BEFORE walking; ~90% right per standing spot from one look.
-`robot/grasp.py` ties it together and goes round the table if a side is blocked. Lessons: check the arm's
-own encoders (it once hit a statue and closed on air), and partly hidden targets are the hard case. Stow the
-arm while driving: raised, it blocks the main camera and the map gets a phantom obstacle. Known gaps: the
-table map misses thin things (that statue); light things in the way get pushed over, not noticed; long things lying crosswise (ladles) mostly fail.
-Old vs new grabber on 115 fresh starts in 11 kitchens: 78% -> 85% (before the stowing fix).
+decision). The user wants industry-standard algorithms and open source here, never an LLM in the loop, and
+all approach sides known up front ("observe; if there are things in the way try the other side").
+- `robot/arm.py`: the arm, a SCARA on a lift with a 3-axis wrist and a 12 cm hand, ~$94 of parts (budget:
+  < $100; simulation only so far). Chosen on evidence: it can grasp 91% of the visible objects in 4 kitchens,
+  against 74% for a $1,200 Seeed reBot, 39% for the old straight arm, 29% for an SO-101. Closed-form inverse
+  kinematics. Moves: velocity feed-forward and rounded corners, or the servos lag and that feels like a touch.
+- `robot/track.py`: exact place of the target: the box fixes the line of sight, plane-sweep over several
+  known camera places finds how far along it.
+- `robot/stereo.py`: the arm moves its camera sideways, two pictures give true distances (~1 cm); the depth
+  model only fills in between (alone it squashes a scene: 17 cm off). Textureless black things stay hard.
+- `robot/space.py`: TSDF map + distance field around the target. Unseen is not free; nor is what is hidden
+  behind a surface. The robot's BODY is checked in this map too -- that one fix took 4 kitchens from 65% to 88%.
+- `robot/stand.py`: every floor spot x every grasp at once (~0.1 s) = all sides it can be taken from.
+- `robot/motion.py`: OMPL RRT-Connect, wide berth first. `robot/grasp.py` ties it together.
+Lessons: fold the arm before the body turns or moves; never trust one lucky run, use the drills; when stuck,
+let the referee say which HALF of the plan is wrong (`chosen spot: the robot CAN/CANNOT stand there ...`).
 
 **Drills (`robot/drills.py`, also "Test gripper" / "Test driving" in the app)**: one subsystem at a time,
 no GPT, the simulator hands over the box and referees. `python -m robot.drills grab FloorPlan10 --starts 2`.
