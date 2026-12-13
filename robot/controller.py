@@ -41,11 +41,11 @@ class Follower:
         return self._step("RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45.0))
 
     def goto(self, goal_world, max_actions: int = 80, log: bool = True,
-             arrive_m: float | None = None, beside: bool = False) -> dict:
+             arrive_m: float | None = None, beside=False) -> dict:
         """Drive to a spot on the floor. With `beside`, or when the goal turns out to be ON an
         obstacle (something on a counter), drive to open floor next to it instead; that standing
         spot is re-chosen at every replan, because the first one is picked before the counter has
-        been properly seen."""
+        been properly seen. `beside` may be (near, far, ideal): how far to stand from the object."""
         arrive_m = self.arrive_m if arrive_m is None else arrive_m
         stuck, path, since_replan, state, wi = 0, None, 99, "ALIGN", 1
         spot = None
@@ -62,7 +62,8 @@ class Follower:
             if path is None or since_replan >= 4:
                 spot = None
                 if beside or self.planner.is_blocked(goal_world):
-                    spot = self.planner.standing_spot(cur, goal_world)
+                    spot = self.planner.standing_spot(
+                        cur, goal_world, *(beside if isinstance(beside, tuple) else ()))
                     if spot is None:                  # never detour through the unknown for an object
                         return {"status": "no_path", "actions": i, "dist": dist}
                 path = self.planner.plan(cur, spot or goal_world)

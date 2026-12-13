@@ -19,7 +19,7 @@ def test_no_simulator_depth_reaches_the_robot(c):
 def test_vision_brain_refuses_simulator_depth(c):
     import agent
     try:
-        agent.run_episode(c, NS(brain="vision", depth="thor"))
+        agent.run_episode(c, NS(brain="poi", depth="thor"))
     except SystemExit:
         return
     raise AssertionError("GPT must never be given simulator depth")
@@ -86,7 +86,7 @@ def _vision_agent(c, policy):
     client = FakeClient(policy)
     return VisionAgent(c, sensor, grid, Follower(c, sensor, grid, Planner(grid), recorder=rec),
                        ObjectMemory(), VisionBrain(model="m", client=client), "Mug", rec,
-                       log=lambda *_: None), client
+                       log=lambda *_: None, identify_only=False), client
 
 
 def _mug_xy(c):
@@ -164,7 +164,7 @@ def test_a_cup_counts_as_a_mug(c):
     c.x -= 0.3
     c.yaw = math.degrees(math.atan2(cup[0] - c.x, cup[1] - c.z)) % 360
     c.step("Pass")
-    r = {"claimed": True}
+    r = {"claimed": True, "reason": "reached"}
     _judge(r, c, "Mug")
     assert r["success"] and not r["exact"]
     _judge(r, c, "Bread")

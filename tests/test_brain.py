@@ -116,7 +116,7 @@ def _agent(policy):
     follower = Follower(c, sensor, grid, Planner(grid), recorder=rec)
     client = FakeClient(policy)
     a = VisionAgent(c, sensor, grid, follower, memory, VisionBrain(model="m", client=client), "Fridge",
-                    rec, log=lambda *_: None)
+                    rec, log=lambda *_: None, identify_only=False)
     return c, a, client
 
 

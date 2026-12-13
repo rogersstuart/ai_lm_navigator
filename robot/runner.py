@@ -139,9 +139,16 @@ def add_objects_arg(ap) -> None:
 
 
 def add_brain_arg(ap) -> None:
-    ap.add_argument("--brain", choices=["vision", "ranker"], default="vision",
-                    help="vision=GPT sees the camera frames + top-down map and picks every action; "
+    ap.add_argument("--brain", choices=["poi", "vision", "ranker"], default="poi",
+                    help="poi=GPT pins places worth checking, the robot visits them by itself; "
+                         "vision=GPT sees the camera frames + top-down map and picks every action; "
                          "ranker=older text-only landmark ranking + scripted search")
+
+
+def add_goal_arg(ap) -> None:
+    ap.add_argument("--goal", choices=["identify", "reach"], default="identify",
+                    help="identify=finish when the target is found and positively identified; "
+                         "reach=--brain vision also walks up to within 1.5 m of it")
 
 
 def make_object_source(name: str, model: str | None = None):

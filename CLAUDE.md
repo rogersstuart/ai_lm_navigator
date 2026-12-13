@@ -63,6 +63,12 @@ deciders worked poorly). `--brain ranker` is the older detector + text ranker, k
 `success` is confirmed by the simulator; `claimed` is only the robot's belief. Tests:
 `python tests/test_brain.py` runs the whole loop in a fake room, no GPU or API key.
 
+**Default brain: `--brain poi` (`robot/poi.py`), the user's idea.** GPT only looks and judges: it
+pins points of interest in the photos with a chance for each; geometry (camera ray + model depth) puts
+them on the map and the robot zooms in, walks and revisits nothing by itself. `--goal identify`
+(default) ends when a zoomed-in second look confirms the target; the referee then checks which object
+the robot is really pointing at. `--brain vision` (GPT picks every move) is kept for comparison.
+
 **Camera: fixed, zoom only (user decision).** Pan/tilt was tried and dropped as too complicated: to
 look elsewhere the robot turns its body. GPT's `zoom` points at something in a picture and gets a sharp
 close-up of it (a crop from a high-resolution camera). Synonyms count (`robot/targets.py`: a cup is a

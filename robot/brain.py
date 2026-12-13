@@ -106,32 +106,35 @@ class VisionBrain:
         self.client = client
         self.notes = ""
 
-    def decide(self, target: str, views, topdown, situation: str) -> dict:
-        """`views` = [(caption, rgb)]; returns the parsed reply (see SCHEMA)."""
-        content = [{"type": "text", "text":
-                    f"TARGET: {describe(target)}\n{situation}\nNOTES: {self.notes or '(none yet)'}"}]
-        for caption, rgb in list(views) + [("MAP (top-down, robot faces up)", topdown)]:
+    def _ask(self, system: str, text: str, pictures, name: str, schema: dict) -> dict:
+        """One question with pictures [(caption, rgb)]; returns the reply parsed against `schema`."""
+        content = [{"type": "text", "text": text}]
+        for caption, rgb in pictures:
             content.append({"type": "text", "text": caption})
             content.append({"type": "image_url", "image_url": {
                 "url": f"data:image/jpeg;base64,{_jpeg_b64(rgb)}", "detail": "high"}})
-        reply = None
         for _ in range(2):                            # one re-ask for an empty/cut-off reply
             resp = self.client.chat.completions.create(
                 model=self.model,
-                messages=[{"role": "system", "content": SYSTEM_PROMPT},
-                          {"role": "user", "content": content}],
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
                 response_format={"type": "json_schema", "json_schema": {
-                    "name": "robot_decision", "strict": True, "schema": SCHEMA}})
+                    "name": name, "strict": True, "schema": schema}})
             try:
                 reply = json.loads(resp.choices[0].message.content or "")
-                break
+                if isinstance(reply, dict):
+                    return reply
             except json.JSONDecodeError:
                 continue
-        if not isinstance(reply, dict):
-            raise RuntimeError(f"{self.model} returned no usable decision twice in a row")
+        raise RuntimeError(f"{self.model} returned no usable answer twice in a row")
+
+    def decide(self, target: str, views, topdown, situation: str) -> dict:
+        """`views` = [(caption, rgb)]; returns the parsed reply (see SCHEMA)."""
+        reply = self._ask(SYSTEM_PROMPT, f"TARGET: {describe(target)}\n{situation}\n"
+                          f"NOTES: {self.notes or '(none yet)'}",
+                          list(views) + [("MAP (top-down, robot faces up)", topdown)],
+                          "robot_decision", SCHEMA)
         self.notes = str(reply.get("notes") or "")[:2000]
         return reply
-
 
     def identify(self, target: str, crop) -> dict:
         """Second look before declaring success: name what is in a zoomed-in crop, THEN judge it.
@@ -140,16 +143,18 @@ class VisionBrain:
             model=self.model,
             messages=[{"role": "user", "content": [
                 {"type": "text", "text":
-                 "Look at the object in the middle of this zoomed-in photo. First describe its shape "
+                 "Look at the object near the middle of this zoomed-in photo. First describe its shape "
                  "(opening, handle, neck, proportions) and say what it most likely is. Then decide: "
                  f"is it a {describe(target)}? Judge by what people would call it in everyday use. "
                  "Something of a different kind that merely looks similar does not count. If it is "
-                 "cut off or too unclear to tell, answer false."},
+                 "cut off or too unclear to tell, answer false. If it is, give its tight `box` "
+                 "[x0, y0, x1, y1] in this photo (0..1, x from the left, y from the top)."},
                 {"type": "image_url", "image_url": {
                     "url": f"data:image/jpeg;base64,{_jpeg_b64(crop)}", "detail": "high"}}]}],
             response_format={"type": "json_schema", "json_schema": {
                 "name": "identify", "strict": True,
-                "schema": _obj(shape=_STR, what=_STR, is_target={"type": "boolean"})}})
+                "schema": _obj(shape=_STR, what=_STR, is_target={"type": "boolean"},
+                               box=_nullable(_NUMS))}})
         return json.loads(resp.choices[0].message.content or "{}")
 
 
@@ -194,7 +199,7 @@ class VisionAgent:
     REACH_M = 1.5
 
     def __init__(self, c, sensor, grid, follower, memory, brain, target, recorder, dbg=None,
-                 log=print) -> None:
+                 log=print, identify_only: bool = True) -> None:
         self.c, self.sensor, self.grid, self.follower = c, sensor, grid, follower
         self.memory, self.brain, self.target, self.recorder = memory, brain, target, recorder
         self.dbg = dbg if dbg is not None else {}
@@ -204,9 +209,18 @@ class VisionAgent:
         self.blocked: list = []                       # explore goals that led nowhere
         self.history: deque = deque(maxlen=8)
         self.trace: list = []
+        self.identify_only = identify_only            # finished once it is sure, without walking up
+        self.claim = None
+        self.proof = None                             # last close-up shown for identification
         self._rejected_done = 0
         self._rejected_give_up = False
         self.ruled_out: list = []                     # [(what it was, (x, z))] -- never forgotten
+
+    def _add_to_map(self, frame) -> None:
+        """A picture taken on purpose, standing still, counts double: one frame alone is not enough
+        for the map to call anything open floor, so after a look-around it was still empty."""
+        self.grid.update(frame)
+        self.grid.update(frame)
 
     # --- looking --------------------------------------------------------------
     def _look(self):
@@ -288,7 +302,7 @@ class VisionAgent:
         before = self.grid.log.copy(), self.grid.observed.copy()
         for v in self.views:
             if v.closeup is None:                     # a close-up is the same frame again
-                self.grid.update(v.frame)
+                self._add_to_map(v.frame)
         pose = self.views[-1].frame.pose
         self._refresh_frontiers(pose)
         topdown = render_topdown(
@@ -331,7 +345,7 @@ class VisionAgent:
                 if v.surfaces:
                     v.frame.surface = surface_mask(v.surfaces, v.frame.depth.shape)
                 if v.closeup is None:
-                    self.grid.update(v.frame)
+                    self._add_to_map(v.frame)
         for v in self.views:
             self.memory.update(v.dets, step, v.frame.pose)
         last = self.views[-1]
@@ -445,9 +459,16 @@ class VisionAgent:
         x0, y0, x1, y1 = v.target.box
         self._face(v, (x0 + x1) / 2)                  # also leaves the target dead ahead
         close = self._closeup(0.5, (y0 + y1) / 2, 0.4 / max(x1 - x0, y1 - y0, 0.07))
+        self.proof = close.closeup
         r = self.brain.identify(self.target, close.closeup)
         self.log(f"          second look: {r.get('what')} -> {'yes' if r.get('is_target') else 'NO'}")
         if r.get("is_target"):
+            # Its place in the close-up is far more exact than the first box (a few pixels, then).
+            box = close.whole(r.get("box")) if len(r.get("box") or []) == 4 else \
+                [0.49, (y0 + y1) / 2 - .01, 0.51, (y0 + y1) / 2 + .01]
+            det = localize_box(box, self.target, close.frame)
+            self.claim = {"point": ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2),
+                          "xz": self.memory.trusted_position(self.target) or det.world_xz}
             return None
         self.ruled_out.append((str(r.get("what"))[:80].rstrip("."), v.target.world_xz))
         self.memory.forget(self.target)
@@ -482,6 +503,8 @@ class VisionAgent:
                     wrong = self._check_target()      # right thing? then: close enough?
                     if wrong is not None:
                         result = f"rejected: {wrong}. Not the target; keep searching elsewhere"
+                    elif self.identify_only:
+                        result, end = "accepted: identified", "identified"
                     elif (sure and dist <= self.REACH_M) \
                             or (self._rejected_done >= 2 and dist <= self.REACH_M + 0.1):
                         result, end = "accepted", "reached"       # (3rd time: allow for depth error)
@@ -513,5 +536,5 @@ class VisionAgent:
                                "target_dist": round(dist, 2) if dist is not None else None,
                                "reply": r, "result": result})
             if end:
-                return {"claimed": end == "reached", "steps": step + 1, "reason": end}
+                return {"claimed": end in ("reached", "identified"), "steps": step + 1, "reason": end}
         return {"claimed": False, "steps": max_steps, "reason": "timeout"}

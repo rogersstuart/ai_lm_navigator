@@ -21,7 +21,7 @@ from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from robot.runner import (add_brain_arg, add_depth_arg, add_localize_arg, add_objects_arg, build_controller,
+from robot.runner import (add_brain_arg, add_goal_arg, add_depth_arg, add_localize_arg, add_objects_arg, build_controller,
                           common_parser)
 from agent import run_episode
 from robot.targets import accepted_types
@@ -33,6 +33,7 @@ def main() -> None:
     ap.add_argument("--scenes", default="FloorPlan10", help="comma-separated iTHOR scenes")
     ap.add_argument("--targets", default="Mug,Apple,Bread", help="comma-separated objectTypes")
     add_brain_arg(ap)
+    add_goal_arg(ap)
     add_depth_arg(ap)
     add_objects_arg(ap)
     add_localize_arg(ap)

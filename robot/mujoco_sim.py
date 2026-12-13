@@ -115,7 +115,7 @@ class MujocoController:
             if kind.lower().startswith("mesh"):
                 continue
             self.objects.append({"id": name, "type": kind, "root": root[b],
-                                 "pos": (lo + hi) / 2, "points": np.array(pts)[:60]})
+                                 "size": hi - lo, "pos": (lo + hi) / 2, "points": np.array(pts)[:60]})
 
     # --- collisions and free space ------------------------------------------------
     def _clear(self, x, z) -> bool:
@@ -259,7 +259,9 @@ class MujocoController:
             objs.append({"objectId": o["id"], "objectType": o["type"], "distance": dist,
                          "visible": dist < VISIBLE_M and self._sees(o, eye, fwd, up),
                          "position": {"x": float(o["pos"][0]), "y": float(o["pos"][2]),
-                                      "z": float(o["pos"][1])}})
+                                      "z": float(o["pos"][1])},
+                         "axisAlignedBoundingBox": {"size": dict(zip(
+                             "xzy", (float(q) for q in o["size"])))}})
         self.last_event = SimpleNamespace(
             frame=self.camera.rgb(eye, fwd, up),
             depth_frame=self.camera.true_depth(eye, fwd, up) if self.want_depth else None,

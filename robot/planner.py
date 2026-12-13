@@ -89,7 +89,8 @@ class Planner:
         c, r = g.world_to_cell(*world)
         return 0 <= r < g.n and 0 <= c < g.n and bool(self._layers()[0][r, c])
 
-    def standing_spot(self, start_world, object_world, near: float = 0.45, far: float = 1.0):
+    def standing_spot(self, start_world, object_world, near: float = 0.45, far: float = 1.0,
+                      ideal: float = 0.7):
         """Where to stand to be next to an object: the cheapest-to-reach KNOWN open floor `near`..`far`
         metres from it. If no known floor is that close yet, the known floor that gets closest
         (then look again from there); None if the robot is already as close as it can get.
@@ -118,7 +119,7 @@ class Planner:
                 break
             away = math.hypot(r - or_, c - oc) * g.res
             if near <= away <= far:
-                score = d * g.res + 2.0 * max(0.0, away - 0.7)    # short walk, but properly close
+                score = d * g.res + 2.0 * max(0.0, away - ideal)  # short walk, but properly close
                 if score < best_score:
                     best, best_score = (r, c), score
             elif away > far and away + 0.3 * d * g.res < nearest_score:

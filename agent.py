@@ -31,9 +31,10 @@ from robot.memory import ObjectMemory
 from robot.navigator import Navigator
 from robot.perception import surface_mask
 from robot.planner import Planner
+from robot.poi import PoiAgent, PoiBrain
 from robot.policy import LLMPolicy
 from robot.searcher import Searcher
-from robot.runner import (Recorder, add_brain_arg, add_depth_arg, add_localize_arg, add_objects_arg,
+from robot.runner import (Recorder, add_brain_arg, add_goal_arg, add_depth_arg, add_localize_arg, add_objects_arg,
                           build_controller, common_parser, make_depth_source, make_localizer,
                           make_object_source, save_video)
 from robot.sensors import ThorSensorSource
@@ -67,8 +68,40 @@ def _truly_reached(c, types) -> bool:
                for o in c.last_event.metadata["objects"])
 
 
-def _judge(result, c, target) -> None:
+def _pointed_at(c, point, cam_height=1.576) -> str | None:
+    """Referee for "identified": the type of the object this point of the current picture lies on.
+    Where several are close together (an apple beside a tomato) it is the one whose centre is
+    nearest to the point. Uses the simulator's own positions; robot and GPT never see the answer."""
+    m = c.last_event.metadata
+    ag, fov = m["agent"], math.radians(m.get("fov", 90.0))
+    t, yaw = math.tan(fov / 2), math.radians(ag["rotation"]["y"])
+    right, down = (point[0] - 0.5) * 2 * t, (point[1] - 0.5) * 2 * t
+    ray = np.array([math.sin(yaw) + right * math.cos(yaw), -down, math.cos(yaw) - right * math.sin(yaw)])
+    eye = np.array([ag["position"]["x"], cam_height, ag["position"]["z"]])
+    best, best_off = None, math.inf
+    for o in m["objects"]:
+        mid = np.array([o["position"][k] for k in "xyz"]) - eye
+        size = np.array([o["axisAlignedBoundingBox"]["size"][k] for k in "xyz"])
+        if size.max() > 2.5 or mid @ ray <= 0:        # walls, counters, the room itself
+            continue
+        half = size / 2 + 0.02 + 0.02 * np.linalg.norm(mid)            # ~1 deg of slack
+        with np.errstate(divide="ignore"):
+            a, b = (mid - half) / ray, (mid + half) / ray
+        if np.maximum(a, b).min() < max(np.minimum(a, b).max(), 0):
+            continue                                  # the ray misses it
+        off = np.linalg.norm(np.cross(ray / np.linalg.norm(ray), mid)) / np.linalg.norm(mid)
+        if off < best_off:
+            best, best_off = o["objectType"], off
+    return best
+
+
+def _judge(result, c, target, claim=None) -> None:
     """success = really there, synonyms allowed (a cup for a mug); exact = the literal type."""
+    if result["reason"] == "identified":
+        result["really"] = _pointed_at(c, claim["point"])
+        result["success"] = result["really"] in accepted_types(target)
+        result["exact"] = result["really"] == target
+        return
     result["success"] = result["claimed"] and _truly_reached(c, accepted_types(target))
     result["exact"] = result["claimed"] and _truly_reached(c, {target})
 
@@ -95,8 +128,8 @@ def run_episode(c, args):
     (result, recorder); result has claimed/success/steps/reason/path_len/shortest/spl, where
     `claimed` is the robot's own belief and `success` is confirmed by the simulator. Does NOT
     stop the controller, so a metrics batch can reuse it across scenes."""
-    if args.brain == "vision" and args.depth != "neural":
-        raise SystemExit("--brain vision needs --depth neural: the map and distances GPT is shown "
+    if args.brain != "ranker" and args.depth != "neural":
+        raise SystemExit(f"--brain {args.brain} needs --depth neural: the map and distances GPT is shown "
                          "must come from the depth model, never from the simulator.")
     c.reset(args.scene)
     sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
@@ -128,14 +161,18 @@ def run_episode(c, args):
                            frame=f, dets=dets, surfaces=surfaces)
         recorder.debug_compose = debug_frame
 
-    if args.brain == "vision":
-        agent = VisionAgent(c, sensor, grid, follower, memory, VisionBrain(model=args.model),
-                            args.target, recorder, dbg=dbg)
+    if args.brain in ("vision", "poi"):
+        Agent, Brain = (PoiAgent, PoiBrain) if args.brain == "poi" else (VisionAgent, VisionBrain)
+        agent = Agent(c, sensor, grid, follower, memory, Brain(model=args.model),
+                      args.target, recorder, dbg=dbg, identify_only=args.goal == "identify")
         result = agent.run(args.max_steps)
-        _judge(result, c, args.target)
+        _judge(result, c, args.target, agent.claim)
         _score(result, recorder, shortest)
         if args.trace:
             _write_trace(args.trace, agent.trace, result)
+            if agent.proof is not None:               # the close-up the decision was based on
+                from PIL import Image
+                Image.fromarray(np.asarray(agent.proof)).save(args.trace + ".jpg")
         return result, recorder
 
     objects = make_object_source(args.objects, args.model)
@@ -291,6 +328,7 @@ def main() -> None:
     ap = common_parser("Stage 4: LLM object-goal navigation on the honest autonomy stack.")
     ap.add_argument("--model", default=None, help="override OPENAI_MODEL")
     add_brain_arg(ap)
+    add_goal_arg(ap)
     add_depth_arg(ap)
     add_objects_arg(ap)
     add_localize_arg(ap)
