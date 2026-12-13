@@ -65,7 +65,114 @@ def test_objects_are_reachable_and_become_visible(c):
         assert not away["visible"], kind
 
 
+def _vision_agent(c, policy):
+    """The real agent on the real sim; scripted model, exact depth."""
+    import numpy as np
+    from robot.brain import VisionAgent, VisionBrain
+    from robot.controller import Follower
+    from robot.depth import DepthSource
+    from robot.mapping import OccupancyGrid
+    from robot.memory import ObjectMemory
+    from robot.planner import Planner
+    from robot.runner import Recorder
+    from robot.sensors import ThorSensorSource
+    from test_brain import FakeClient
+
+    class Exact(DepthSource):                         # tests only: never used with a real model
+        def depth(self, event):
+            return c.camera.true_depth(*c._axes()).astype(np.float32)
+
+    sensor, grid, rec = ThorSensorSource(c, depth_source=Exact()), OccupancyGrid(), Recorder()
+    client = FakeClient(policy)
+    return VisionAgent(c, sensor, grid, Follower(c, sensor, grid, Planner(grid), recorder=rec),
+                       ObjectMemory(), VisionBrain(model="m", client=client), "Mug", rec,
+                       log=lambda *_: None), client
+
+
+def _mug_xy(c):
+    """Centre of the mug in the current (whole) picture, 0..1, from the simulator."""
+    import numpy as np
+    o = next(o for o in c.objects if o["type"] == "Mug")
+    eye, f, u = c._axes()
+    v = o["pos"] - eye
+    return 0.5 + (v @ np.cross(f, u)) / (v @ f) / 2, 0.5 - (v @ u) / (v @ f) / 2
+
+
+def _near_the_mug(c, turned=0.0):
+    c.reset()
+    mug = next(o for o in c.objects if o["type"] == "Mug")["pos"]
+    c.x, c.z = [p for p in c._path_to(mug) if 1.3 < math.dist(p, mug[:2]) < 2.6][-1]
+    c.yaw = (math.degrees(math.atan2(mug[0] - c.x, mug[1] - c.z)) + turned) % 360
+    c.step("Pass")
+
+
+def test_closeup_is_the_same_picture_only_sharper(c):
+    """The off-axis close-up must line up with a plain crop, or every box in it is misplaced."""
+    import numpy as np
+    from PIL import Image
+    _near_the_mug(c, turned=-20)
+    n = c.last_event.frame.shape[0]
+    win = (0.5, 0.5, 0.75, 0.75)
+    crop = c.last_event.frame[n // 2:3 * n // 4, n // 2:3 * n // 4].astype(float)
+    sharp = np.asarray(Image.fromarray(c.zoom_image(win)).resize((n // 4, n // 4), Image.BOX), float)
+    other = np.asarray(Image.fromarray(c.zoom_image((0.45, 0.5, 0.7, 0.75))).resize((n // 4, n // 4)), float)
+    err, shifted = np.abs(sharp - crop).mean(), np.abs(other - crop).mean()
+    assert err < 8 and err < shifted / 2, (err, shifted)
+
+
+def test_zoom_shows_what_was_pointed_at(c):
+    from test_brain import _reply
+    for turn_away in (0, 90):                         # still facing it / it was an earlier picture
+        _near_the_mug(c, turned=-20)
+        a, _ = _vision_agent(c, lambda req: _reply())
+        a._look()
+        point = list(_mug_xy(c))
+        if turn_away:
+            c.step("RotateRight", degrees=turn_away)
+        assert a._zoom(_reply(action="zoom", view=0, point=point, zoom=4)).startswith("close-up")
+        (x0, y0, x1, y1), (x, y) = a.views[-1].window, _mug_xy(c)
+        assert x0 < x < x1 and y0 < y < y1, (turn_away, (x, y), a.views[-1].window)
+        back = a.views[-1].whole([(x - x0) / (x1 - x0), (y - y0) / (y1 - y0)])
+        assert abs(back[0] - x) < 1e-6 and abs(back[1] - y) < 1e-6
+
+
+def test_confirmed_but_far_target_is_approached_and_kept_in_view(c):
+    """Regression: real GPT found the mug 1.6 m away; the robot looked away and lost it."""
+    from test_brain import _reply
+    _near_the_mug(c)
+    seen = []
+
+    def policy(req):
+        x, y = _mug_xy(c)
+        seen.append((x, y))
+        if len(seen) == 1:
+            return _reply(action="turn", degrees=90)  # (the opening sweep left it facing right)
+        return _reply(target={"view": 0, "box": [x - .03, y - .03, x + .03, y + .03]}, action="done")
+    a, _ = _vision_agent(c, policy)
+    c.yaw = (c.yaw + 180) % 360
+    a.REACH_M = 0.1
+    a.run(3)
+    assert "IS the target" in a.trace[1]["result"], a.trace[1]["result"]
+    assert 0.3 < seen[2][0] < 0.7, seen               # still looking at it after driving
+
+
+def test_a_cup_counts_as_a_mug(c):
+    from agent import _judge
+    c.reset()
+    cup = next(o for o in c.objects if o["type"] == "Cup")["pos"]
+    c.x, c.z = c._path_to(cup)[-1]
+    c.x -= 0.3
+    c.yaw = math.degrees(math.atan2(cup[0] - c.x, cup[1] - c.z)) % 360
+    c.step("Pass")
+    r = {"claimed": True}
+    _judge(r, c, "Mug")
+    assert r["success"] and not r["exact"]
+    _judge(r, c, "Bread")
+    assert not r["success"]
+
+
 if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     if not (scenes_dir() / "scenes/ithor/FloorPlan10_physics.xml").exists():
         print("SKIP: no local kitchen (run ./setup_local.sh)")
         sys.exit(0)

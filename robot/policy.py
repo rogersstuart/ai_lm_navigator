@@ -36,7 +36,7 @@ SYSTEM_PROMPT = (
 class LLMPolicy:
     def __init__(self, model: str | None = None, client=None) -> None:
         from openai import OpenAI
-        self.model = model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
+        self.model = model or os.getenv("OPENAI_MODEL", "gpt-6-luna")
         self.client = client or OpenAI()
         self.notes = ""
 

@@ -19,10 +19,13 @@ import os
 from collections import deque
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from robot.perception import _is_reflective, _jpeg_b64, localize_box, surface_mask
+from robot.targets import describe
 from robot.topdown import render_topdown
 
-ACTIONS = ("go_to", "go_to_object", "turn", "forward", "look_around", "explore", "done", "give_up")
+ACTIONS = ("go_to", "go_to_object", "turn", "forward", "look_around", "zoom", "explore", "done", "give_up")
 
 SYSTEM_PROMPT = """You are the brain of a wheeled robot in a real home. Your job: FIND the TARGET \
 object and stop close to it (within 1.5 m) with it in view. You see through the robot's camera and \
@@ -45,14 +48,20 @@ to reach (a doorway, past a counter), or at an object to drive up to it. This is
 - forward: drive straight without the map, stopping on contact. Give `meters`, negative = back up. \
 Use when the map wrongly blocks you or you must back out.
 - look_around: sweep the camera left, ahead, right and get all three views.
+- zoom: get a sharp close-up of something in the picture. Give `view`, `point` (right ON the thing, \
+not beside it) and `zoom` (2-6). The robot faces it if needed but does not drive. Use it to identify \
+small or unclear things before driving to them. Do not zoom on empty surfaces or twice on one thing.
 - explore: drive to a numbered unexplored edge. Give `frontier`.
-- done: the target is in view and within about 1.5 m.
+- done: you are sure you see the target, in `target`. The robot double-checks, and drives the last \
+stretch by itself if it is still too far.
 - give_up: the target is not reachable anywhere you could still look.
 
 How to search well: use what you SEE and common sense about homes (mugs sit near coffee machines, \
 sinks and counters; pillows on beds and sofas). Go where the target is likely, look through \
 doorways, and look from a new place rather than repeating yourself. If an action failed, do \
-something different. Small objects need a closer look before you rule a surface out.
+something different. Small objects need a closer look before you rule a surface out. The camera looks straight ahead from \
+1.6 m up, so things on a counter or in a sink drop out of the picture when you are right next to it: \
+look from 1-2.5 m away and zoom.
 
 Perception rules: set `target` only if you genuinely see the TARGET itself, even if its style is \
 unusual; never for a different object that merely looks similar. Ignore anything seen in a mirror. \
@@ -82,7 +91,7 @@ SCHEMA = _obj(
     reasoning=_STR,
     action={"type": "string", "enum": list(ACTIONS)},
     view=_nullable(_INT), point=_nullable(_NUMS), degrees=_nullable(_NUM),
-    meters=_nullable(_NUM), object=_nullable(_STR), frontier=_nullable(_INT),
+    meters=_nullable(_NUM), zoom=_nullable(_NUM), object=_nullable(_STR), frontier=_nullable(_INT),
     notes=_STR)
 
 
@@ -90,7 +99,7 @@ class VisionBrain:
     """Stateless per call apart from NOTES, so cost per decision stays flat over an episode."""
 
     def __init__(self, model: str | None = None, client=None) -> None:
-        self.model = model or os.getenv("OPENAI_MODEL", "gpt-5.4-mini")
+        self.model = model or os.getenv("OPENAI_MODEL", "gpt-6-luna")
         if client is None:
             from openai import OpenAI
             client = OpenAI(max_retries=4)
@@ -100,7 +109,7 @@ class VisionBrain:
     def decide(self, target: str, views, topdown, situation: str) -> dict:
         """`views` = [(caption, rgb)]; returns the parsed reply (see SCHEMA)."""
         content = [{"type": "text", "text":
-                    f"TARGET: {target}\n{situation}\nNOTES: {self.notes or '(none yet)'}"}]
+                    f"TARGET: {describe(target)}\n{situation}\nNOTES: {self.notes or '(none yet)'}"}]
         for caption, rgb in list(views) + [("MAP (top-down, robot faces up)", topdown)]:
             content.append({"type": "text", "text": caption})
             content.append({"type": "image_url", "image_url": {
@@ -133,8 +142,9 @@ class VisionBrain:
                 {"type": "text", "text":
                  "Look at the object in the middle of this zoomed-in photo. First describe its shape "
                  "(opening, handle, neck, proportions) and say what it most likely is. Then decide: "
-                 f"is it a {target}? Similar-looking things do not count (a vase, bottle, bowl or "
-                 "jar is not a mug). If it is cut off or too unclear to tell, answer false."},
+                 f"is it a {describe(target)}? Judge by what people would call it in everyday use. "
+                 "Something of a different kind that merely looks similar does not count. If it is "
+                 "cut off or too unclear to tell, answer false."},
                 {"type": "image_url", "image_url": {
                     "url": f"data:image/jpeg;base64,{_jpeg_b64(crop)}", "detail": "high"}}]}],
             response_format={"type": "json_schema", "json_schema": {
@@ -149,6 +159,21 @@ class View:
     target: object = None                             # Detection of the target in this view
     dets: list = field(default_factory=list)
     surfaces: list = field(default_factory=list)
+    window: tuple = (0.0, 0.0, 1.0, 1.0)              # the part of `frame` this view shows
+    closeup: object = None                            # its sharp picture, if it is a close-up
+
+    @property
+    def shown(self):
+        return self.frame.rgb if self.closeup is None else self.closeup
+
+    def whole(self, coords):
+        """[x, y, ...] in the shown picture -> the same spots in the whole `frame`."""
+        x0, y0, x1, y1 = self.window
+        try:
+            return [(y0 + (y1 - y0) * float(c)) if k % 2 else (x0 + (x1 - x0) * float(c))
+                    for k, c in enumerate(coords)]
+        except (TypeError, ValueError):
+            return coords
 
 
 def _wrap(deg: float) -> float:
@@ -181,6 +206,7 @@ class VisionAgent:
         self.trace: list = []
         self._rejected_done = 0
         self._rejected_give_up = False
+        self.ruled_out: list = []                     # [(what it was, (x, z))] -- never forgotten
 
     # --- looking --------------------------------------------------------------
     def _look(self):
@@ -192,6 +218,42 @@ class VisionAgent:
         for action in ("RotateLeft", "RotateRight", "RotateRight"):
             self.recorder.step(self.c, action, degrees=90)
             self.views.append(View(self.sensor.read()))
+
+    def _face(self, v, x: float) -> None:
+        """Turn the body so that column `x` (0..1) of view `v` is straight ahead."""
+        f = v.frame
+        ray = math.degrees(math.atan2(x * f.rgb.shape[1] - f.intr.cx, f.intr.fx))
+        turn = _wrap(f.pose.yaw_deg + ray - self.sensor.read().pose.yaw_deg)
+        if abs(turn) > 1:
+            self.recorder.step(self.c, "RotateRight" if turn > 0 else "RotateLeft", degrees=abs(turn))
+
+    def _closeup(self, x: float, y: float, zoom: float) -> View:
+        """Sharp close-up around (x, y) of the current picture."""
+        half = 0.5 / max(1.5, min(6.0, zoom))
+        cx, cy = (min(max(v, half), 1 - half) for v in (x, y))       # keep the window inside
+        win = (cx - half, cy - half, cx + half, cy + half)
+        f = self.sensor.read()
+        if hasattr(self.c, "zoom_image"):
+            pic = self.c.zoom_image(win)
+        else:                                         # no high-resolution camera: enlarge the crop
+            h, w = f.rgb.shape[:2]
+            pic = f.rgb[int(win[1] * h):int(win[3] * h), int(win[0] * w):int(win[2] * w)]
+            k = max(1, round(512 / max(pic.shape[:2])))
+            pic = pic.repeat(k, axis=0).repeat(k, axis=1)
+        return View(f, window=win, closeup=np.asarray(pic))
+
+    def _zoom(self, r) -> str:
+        i, pt = r.get("view"), r.get("point")
+        if not (isinstance(i, int) and 0 <= i < len(self.views)) or not pt or len(pt) != 2:
+            return "invalid: zoom needs a valid view and point [x, y]"
+        v = self.views[i]
+        x, y = v.whole(pt)
+        if abs(_wrap(v.frame.pose.yaw_deg - self.sensor.read().pose.yaw_deg)) > 1:
+            self._face(v, x)                          # an earlier picture of a sweep: turn to it
+            x = 0.5
+        self._look()
+        self.views.append(self._closeup(x, y, float(r.get("zoom") or 3)))
+        return "close-up taken (last view)"
 
     def _refresh_frontiers(self, pose):
         near = []
@@ -215,21 +277,27 @@ class VisionAgent:
                       key=lambda r: r[0])[:15]
         lines.append("Remembered objects (rough): " +
                      ("; ".join(f"{n} {d:.1f} m, {_side(b)}" for d, b, n in objs) or "none"))
+        if self.ruled_out:
+            lines.append("Already checked up close and NOT the target (do not go back to them): " +
+                         "; ".join(f"{what} at {d:.1f} m, {_side(b)}" for what, (d, b) in
+                                   ((w, self._rel(xz, pose)) for w, xz in self.ruled_out)))
         lines.append("Recent actions:\n" + ("\n".join(f"- {h}" for h in self.history) or "- none"))
         return "\n".join(lines)
 
     def _observe_and_decide(self, step, max_steps) -> dict:
         before = self.grid.log.copy(), self.grid.observed.copy()
         for v in self.views:
-            self.grid.update(v.frame)
+            if v.closeup is None:                     # a close-up is the same frame again
+                self.grid.update(v.frame)
         pose = self.views[-1].frame.pose
         self._refresh_frontiers(pose)
         topdown = render_topdown(
             self.grid, pose, [(e["label"], e["world_xz"]) for e in self.memory.objects],
             [(i + 1, xz) for i, xz in enumerate(self.frontiers)], self.target)
         captions = [f"VIEW {i}: {_side(_wrap(v.frame.pose.yaw_deg - pose.yaw_deg))}"
+                    if v.closeup is None else f"VIEW {i}: CLOSE-UP of part of view {i - 1}"
                     for i, v in enumerate(self.views)]
-        reply = self.brain.decide(self.target, list(zip(captions, (v.frame.rgb for v in self.views))),
+        reply = self.brain.decide(self.target, list(zip(captions, (v.shown for v in self.views))),
                                   topdown, self._situation(step, max_steps, pose))
         self._ingest(reply, step, before)
         return reply
@@ -244,25 +312,26 @@ class VisionAgent:
             v = view_of(o)
             if v is None or o.get("label", "").lower() == self.target.lower():
                 continue                              # the target only counts via `target`
-            det = localize_box(o.get("box"), o["label"], v.frame)
+            det = localize_box(v.whole(o.get("box")), o["label"], v.frame)
             if det is not None:
                 v.dets.append(det)
         t = reply.get("target")
         v = view_of(t)
         if v is not None:
-            v.target = localize_box(t.get("box"), self.target, v.frame)
+            v.target = localize_box(v.whole(t.get("box")), self.target, v.frame)
             if v.target is not None:
                 v.dets.append(v.target)
         for s in reply.get("surfaces") or []:
             v = view_of(s)
             if v is not None and _is_reflective(s.get("kind", "")):
-                v.surfaces.append(s)
+                v.surfaces.append({**s, "box": v.whole(s.get("box"))})
         if any(v.surfaces for v in self.views):       # redo the map without seeing through mirrors
             self.grid.log[:], self.grid.observed[:] = before
             for v in self.views:
                 if v.surfaces:
                     v.frame.surface = surface_mask(v.surfaces, v.frame.depth.shape)
-                self.grid.update(v.frame)
+                if v.closeup is None:
+                    self.grid.update(v.frame)
         for v in self.views:
             self.memory.update(v.dets, step, v.frame.pose)
         last = self.views[-1]
@@ -293,7 +362,7 @@ class VisionAgent:
             i, pt = r.get("view"), r.get("point")
             if not (isinstance(i, int) and 0 <= i < len(self.views)) or not pt or len(pt) != 2:
                 return "invalid: go_to needs a valid view and point [x, y]"
-            x, y = pt
+            x, y = self.views[i].whole(pt)
             det = localize_box([x - 0.01, y - 0.01, x + 0.01, y + 0.01], "goal", self.views[i].frame)
             if det is None:
                 return "invalid: point must be [x, y] in 0..1"
@@ -301,7 +370,10 @@ class VisionAgent:
             t = self.views[i].target
             on_target = t is not None and (t.box[0] - 0.03 <= x <= t.box[2] + 0.03
                                            and t.box[1] - 0.03 <= y <= t.box[3] + 0.03)
-            return self._drive(det.world_xz, 1.2 if on_target else 0.35)
+            if on_target:                             # one glance may measure a chair in FRONT of the
+                # target; the position triangulated from several views doesn't, so prefer it
+                return self._drive(self.memory.trusted_position(self.target) or det.world_xz, 1.1)
+            return self._drive(det.world_xz, 0.35)
         if a == "go_to_object":
             xz = self.memory.find(r["object"]) if r.get("object") else None
             return self._drive(xz, 0.9) if xz else f"invalid: no remembered object {r.get('object')!r}"
@@ -337,10 +409,13 @@ class VisionAgent:
             return f"moved {self.recorder.path_len - start:.1f} m"
         return "invalid: unknown action"
 
+    def _target_view(self):
+        return next((v for v in self.views if v.target is not None), None)
+
     def _target_distance(self):
-        """Range to the target in the freshest view, or None if it isn't in that view."""
-        v = self.views[-1]
-        if v.target is None:
+        """Range to the target if it is in one of the current views, else None."""
+        v = self._target_view()
+        if v is None:
             return None
         xz = self.memory.trusted_position(self.target) or v.target.world_xz
         return math.dist(xz, (v.frame.pose.x, v.frame.pose.z))
@@ -355,23 +430,27 @@ class VisionAgent:
         self.dbg.update(frame=v.frame, dets=v.dets, surfaces=v.surfaces)
         self.recorder.frames.extend([self.recorder.debug_compose(v.frame.rgb)] * 4)
 
+    def _close_in(self) -> str:
+        """The target is confirmed but out of reach: drive up to it."""
+        goal, out = self.memory.trusted_position(self.target) or self._target_view().target.world_xz, ""
+        for _ in range(3):
+            out = self._drive(goal, 0.8)
+            if self.dbg.get("nav") != "timeout":
+                break
+        return out
+
     def _check_target(self) -> str | None:
         """Zoom in on the claimed target and have it identified. None if it is the target, else
         the reason it was rejected (which is also written into GPT's notes)."""
-        v = self.views[-1]
-        h, w = v.frame.rgb.shape[:2]
+        v = self._target_view()
         x0, y0, x1, y1 = v.target.box
-        half = max(x1 - x0, y1 - y0, 0.12)           # generous margin: GPT's boxes are approximate
-        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        crop = v.frame.rgb[int(max(0, cy - half) * h):int(min(1, cy + half) * h),
-                           int(max(0, cx - half) * w):int(min(1, cx + half) * w)]
-        if crop.size == 0:
-            return "its box is outside the image"
-        k = max(1, round(512 / max(crop.shape[:2])))
-        r = self.brain.identify(self.target, crop.repeat(k, axis=0).repeat(k, axis=1))
+        self._face(v, (x0 + x1) / 2)                  # also leaves the target dead ahead
+        close = self._closeup(0.5, (y0 + y1) / 2, 0.4 / max(x1 - x0, y1 - y0, 0.07))
+        r = self.brain.identify(self.target, close.closeup)
         self.log(f"          second look: {r.get('what')} -> {'yes' if r.get('is_target') else 'NO'}")
         if r.get("is_target"):
             return None
+        self.ruled_out.append((str(r.get("what"))[:80].rstrip("."), v.target.world_xz))
         self.memory.forget(self.target)
         v.target = None
         self.brain.notes += f" CORRECTION: the thing I took for the {self.target} is {r.get('what')}."
@@ -385,7 +464,7 @@ class VisionAgent:
             r = self._observe_and_decide(step, max_steps)
             a, dist = r.get("action"), self._target_distance()
             seen = any(v.target is not None for v in self.views)
-            args = {k: r[k] for k in ("view", "point", "degrees", "meters", "object", "frontier")
+            args = {k: r[k] for k in ("view", "point", "degrees", "meters", "zoom", "object", "frontier")
                     if r.get(k) is not None}
             self.dbg["status"] = f"s{step} {a} {args}"
             self.log(f"step {step:2d} | {a} {args} | target {'SEEN' if seen else '-'}"
@@ -393,20 +472,26 @@ class VisionAgent:
             self._film_decision(r)
             end = None
             if a == "done":
-                # After two refusals on distance alone, believe GPT: depth can be wrong too.
-                if dist is not None and (dist <= self.REACH_M or self._rejected_done >= 2):
-                    wrong = self._check_target()
-                    if wrong is None:
-                        result, end = "accepted", "reached"
-                    else:
-                        result = f"rejected: {wrong}. Not the target; keep searching elsewhere"
-                        self._look()
-                else:
-                    self._rejected_done += 1
-                    result = ("rejected: the target is not in your current forward view; face it"
-                              if dist is None else
-                              f"rejected: measured about {dist:.1f} m away; get closer")
+                if dist is None:
+                    result = "rejected: you did not mark the target in any current view"
                     self._look()
+                else:
+                    # One glance can measure something in front of a half-hidden target, so "close
+                    # enough" needs a position confirmed from several views, or a second claim made
+                    # after moving in.
+                    sure = self._rejected_done > 0 or self.memory.trusted_position(self.target)
+                    wrong = self._check_target()      # right thing? then: close enough?
+                    if wrong is not None:
+                        result = f"rejected: {wrong}. Not the target; keep searching elsewhere"
+                    elif (sure and dist <= self.REACH_M) \
+                            or (self._rejected_done >= 2 and dist <= self.REACH_M + 0.1):
+                        result, end = "accepted", "reached"       # (3rd time: allow for depth error)
+                    else:
+                        self._rejected_done += 1
+                        result = (f"it IS the target, but about {dist:.1f} m away. Closing in: "
+                                  f"{self._close_in()}. Say done again if you still see it")
+                    if not end:
+                        self._look()
             elif a == "give_up":
                 if self.frontiers and not self._rejected_give_up:
                     self._rejected_give_up = True
@@ -417,11 +502,11 @@ class VisionAgent:
             elif a == "look_around":
                 self._sweep()
                 result = "swept left, ahead, right"
+            elif a == "zoom":
+                result = self._zoom(r)
             else:
                 result = self._act(r)
                 self._look()
-            if a != "done":
-                self._rejected_done = 0
             self.history.append(f"{a} {json.dumps(args)} -> {result}")
             self.log(f"          -> {result}")
             p = self.views[-1].frame.pose

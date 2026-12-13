@@ -19,6 +19,38 @@ import math
 import numpy as np
 
 
+def _smeared(d: np.ndarray, max_step: float = 0.025, max_bend: float = 0.03) -> np.ndarray:
+    """Pixels on a depth EDGE, e.g. between a near countertop and the floor far behind it. A depth
+    network blurs across such edges, inventing in-between points that hang in mid-air and wall off
+    the open floor behind every counter.
+
+    Steep depth alone doesn't mean an edge: a wall seen along its length is steep too. But on any
+    FLAT surface, at any angle, 1/depth is a straight line across the image, and at an edge it
+    bends. So an edge is steep (> max_step per pixel, at 640 px) and bent."""
+    h = d.shape[0]
+    step, k = max_step * 640.0 / h, max(1, round(4 * h / 640))
+    bad = np.zeros(d.shape, dtype=bool)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for a, out in ((d, bad), (d.T, bad.T)):      # down the columns, then along the rows
+            inv = 1.0 / a
+            jump = np.abs(np.diff(a, axis=0)) > step * np.minimum(a[1:], a[:-1])
+            steep = np.zeros(a.shape, dtype=bool)
+            steep[1:] |= jump
+            steep[:-1] |= jump
+            bend = np.zeros(a.shape, dtype=bool)
+            bend[k:-k] = np.abs(inv[2 * k:] + inv[:-2 * k] - 2 * inv[k:-k]) > max_bend * inv[k:-k]
+            near = bend.copy()                       # the middle of a symmetric smear is straight:
+            for n in range(1, k + 1):                # let the bends on both sides cover it
+                near[n:] |= bend[:-n]
+                near[:-n] |= bend[n:]
+            edge = steep & near
+            out |= edge
+            for n in (1, 2):                         # and a small safety margin
+                out[n:] |= edge[:-n]
+                out[:-n] |= edge[n:]
+    return bad
+
+
 class OccupancyGrid:
     def __init__(self, size_m: float = 12.0, res_m: float = 0.05, max_range: float = 5.0,
                  obstacle_lo: float = 0.20, obstacle_hi: float = 1.80,
@@ -73,6 +105,7 @@ class OccupancyGrid:
         valid = (d > 0.1) & (d < self.near_field)          # trust only near-field depth
         if getattr(frame, "conf", None) is not None:      # reject reflective/untrusted pixels
             valid = valid & frame.conf.astype(bool)
+        valid = valid & ~_smeared(d)                       # ghost walls at depth edges
         if surface is not None:                            # never back-project THROUGH a mirror
             valid = valid & ~surface.astype(bool)
         u = us[valid].astype(np.float32)
@@ -125,8 +158,13 @@ class OccupancyGrid:
         sx = np.round(agx + (ex[:, None] - agx) * t).astype(np.int64)
         sz = np.round(agz + (ez[:, None] - agz) * t).astype(np.int64)
         ok = (sx >= 0) & (sx < n) & (sz >= 0) & (sz < n)
-        free_lin = np.concatenate([sz[ok] * n + sx[ok],
-                                   gz[floor].astype(np.int64) * n + gx[floor]])
+        # A ray to something far away passes OVER low things (the camera is 1.6 m up), so it must
+        # not clear a known obstacle: that erased chairs, counters and even fresh bump marks, and
+        # the robot drove into them again. Only actually seeing floor in a cell clears it.
+        passed = sz[ok] * n + sx[ok]
+        known_obstacle = math.log(self.occ_thr / (1 - self.occ_thr))
+        passed = passed[self.log.reshape(-1)[passed] <= known_obstacle]
+        free_lin = np.concatenate([passed, gz[floor].astype(np.int64) * n + gx[floor]])
         free_lin = np.setdiff1d(np.unique(free_lin), occ_lin, assume_unique=True)
 
         flat = self.log.reshape(-1)
@@ -155,9 +193,12 @@ class OccupancyGrid:
         """Record a contact just ahead of the robot as an obstacle (a bump sensor: catches glass,
         table edges and other things depth misses). Later views can still clear it."""
         th = math.radians(pose.yaw_deg)
-        gx, gz = self.world_to_cell(pose.x + reach_m * math.sin(th), pose.z + reach_m * math.cos(th))
-        if 0 <= gx < self.n and 0 <= gz < self.n:
-            self.log[gz, gx] = max(self.log[gz, gx], 3.0)
+        s, c = math.sin(th), math.cos(th)
+        for side in np.arange(-0.15, 0.151, self.res):       # the whole bumper, not one cell: else
+            gx, gz = self.world_to_cell(pose.x + reach_m * s + side * c,      # the next plan just
+                                        pose.z + reach_m * c - side * s)      # shifts 5 cm and hits
+            if 0 <= gx < self.n and 0 <= gz < self.n:                         # the same thing again
+                self.log[gz, gx] = max(self.log[gz, gx], 3.0)
 
     def _surface_wall(self, surface, depth, conf, intr, pose):
         """Linear cells for a reflective surface, placed at the distance of the surrounding REAL

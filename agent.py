@@ -37,12 +37,13 @@ from robot.runner import (Recorder, add_brain_arg, add_depth_arg, add_localize_a
                           build_controller, common_parser, make_depth_source, make_localizer,
                           make_object_source, save_video)
 from robot.sensors import ThorSensorSource
+from robot.targets import accepted_types
 
 
 def _shortest_len(c, target, start):
     """Geodesic shortest-path length from `start` to the nearest `target` object (best-effort;
     falls back to straight-line if THOR's path query is unavailable)."""
-    objs = [o for o in c.last_event.metadata["objects"] if o["objectType"] == target]
+    objs = [o for o in c.last_event.metadata["objects"] if o["objectType"] in accepted_types(target)]
     if not objs:
         return None
     obj = min(objs, key=lambda o: o["distance"])
@@ -60,10 +61,16 @@ def _shortest_len(c, target, start):
     return math.dist(start, (op["x"], op["z"]))
 
 
-def _truly_reached(c, target) -> bool:
-    """Simulator referee (never shown to the robot): is a real target visible within 1.5 m?"""
-    return any(o["objectType"] == target and o["visible"] and o["distance"] < 1.5
+def _truly_reached(c, types) -> bool:
+    """Simulator referee (never shown to the robot): is one of `types` visible within 1.5 m?"""
+    return any(o["objectType"] in types and o["visible"] and o["distance"] < 1.5
                for o in c.last_event.metadata["objects"])
+
+
+def _judge(result, c, target) -> None:
+    """success = really there, synonyms allowed (a cup for a mug); exact = the literal type."""
+    result["success"] = result["claimed"] and _truly_reached(c, accepted_types(target))
+    result["exact"] = result["claimed"] and _truly_reached(c, {target})
 
 
 def _score(result, recorder, shortest):
@@ -125,7 +132,7 @@ def run_episode(c, args):
         agent = VisionAgent(c, sensor, grid, follower, memory, VisionBrain(model=args.model),
                             args.target, recorder, dbg=dbg)
         result = agent.run(args.max_steps)
-        result["success"] = result["claimed"] and _truly_reached(c, args.target)
+        _judge(result, c, args.target)
         _score(result, recorder, shortest)
         if args.trace:
             _write_trace(args.trace, agent.trace, result)
@@ -273,7 +280,7 @@ def run_episode(c, args):
             break
 
     result["claimed"] = result["success"]
-    result["success"] = result["claimed"] and _truly_reached(c, args.target)
+    _judge(result, c, args.target)
     _score(result, recorder, shortest)
     if args.trace:
         _write_trace(args.trace, trace, result)

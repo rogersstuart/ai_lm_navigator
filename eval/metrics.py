@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from robot.runner import (add_brain_arg, add_depth_arg, add_localize_arg, add_objects_arg, build_controller,
                           common_parser)
 from agent import run_episode
+from robot.targets import accepted_types
 
 
 def main() -> None:
@@ -49,7 +50,7 @@ def main() -> None:
         for target in targets:
             c.reset(scene)
             types = {o["objectType"] for o in c.last_event.metadata["objects"]}
-            if target not in types:
+            if not accepted_types(target) & types:
                 print(f"{scene:14s} {target:12s} | (absent, skipped)")
                 continue
             args.scene, args.target = scene, target

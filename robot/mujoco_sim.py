@@ -225,6 +225,10 @@ class MujocoController:
         up = np.array([math.sin(a) * math.sin(p), math.cos(a) * math.sin(p), math.cos(p)])
         return np.array([self.x, self.z, CAM_HEIGHT]), fwd, up
 
+    def zoom_image(self, window) -> np.ndarray:
+        """A sharp close-up of part of the current picture; the camera itself doesn't move."""
+        return self.camera.rgb_part(*self._axes(), window)
+
     def _sees(self, o, eye, fwd, up) -> bool:
         """Is any sampled point of the object in frame with nothing solid in front of it?"""
         group = np.array([g == VISUAL_GROUP for g in range(6)], np.uint8)

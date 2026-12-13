@@ -63,6 +63,11 @@ deciders worked poorly). `--brain ranker` is the older detector + text ranker, k
 `success` is confirmed by the simulator; `claimed` is only the robot's belief. Tests:
 `python tests/test_brain.py` runs the whole loop in a fake room, no GPU or API key.
 
+**Camera: fixed, zoom only (user decision).** Pan/tilt was tried and dropped as too complicated: to
+look elsewhere the robot turns its body. GPT's `zoom` points at something in a picture and gets a sharp
+close-up of it (a crop from a high-resolution camera). Synonyms count (`robot/targets.py`: a cup is a
+mug). To debug driving, compare exact vs model depth offline: the planner is fine, the map is what breaks.
+
 **Hard rule from the user: no fake depth.** Any depth that reaches GPT (map, distances, remembered
 objects) comes from the depth model. `--brain vision` refuses `--depth thor`; simulator depth exists
 only for `eval/depth_eval.py`. Scale comes from the camera height (`robot/scale.py`): find the lowest
@@ -109,7 +114,7 @@ drop every light silently. MuJoCo's classic renderer hangs on this GPU.
 - **Observations: camera frames + top-down depth map to the deciding model** (user decision,
   Dec 2026; replaces the original "semantic text, not pixels").
 - **Cost-sensitive ("cheap"):** prefer free/low-cost; one multi-image LLM call per decision, not per motor step.
-- **LLM:** OpenAI, default `gpt-5.4-mini`, via `OPENAI_API_KEY`.
+- **LLM:** OpenAI, default `gpt-6-luna` (user's choice; `gpt-5.4-mini` mistook a vase and a pot for a mug), via `OPENAI_API_KEY`.
 
 ## Roadmap (after v0 runs)
 

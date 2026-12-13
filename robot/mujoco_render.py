@@ -222,6 +222,11 @@ class SceneCamera:
     def rgb(self, pos, forward, up) -> np.ndarray:
         return self._ask(("rgb", pos, forward, up))
 
+    def rgb_part(self, pos, forward, up, window) -> np.ndarray:
+        """Only the part `window` = (x0, y0, x1, y1) (0..1) of the rgb picture, at full resolution:
+        what cropping a much higher-resolution photo would give."""
+        return self._ask(("rgb_part", pos, forward, up, window))
+
     def true_depth(self, pos, forward, up) -> np.ndarray:
         return self._ask(("true_depth", pos, forward, up))
 
@@ -271,13 +276,18 @@ class _Filament:
         let_light_through_glass(self._scene, m)
         self._scene.update(d)
 
-    def _render(self, target, pos, forward, up, **kw):
-        cam = self._rf.Camera(pos=pos, forward=forward, up=up, frustum_bottom=-self._top,
-                              frustum_top=self._top, frustum_near=self.NEAR, frustum_far=self.FAR)
+    def _render(self, target, pos, forward, up, window=(0, 0, 1, 1), **kw):
+        x0, y0, x1, y1 = (2 * self._top * (v - 0.5) for v in window)      # at the near plane
+        cam = self._rf.Camera(pos=pos, forward=forward, up=up, frustum_bottom=-y1, frustum_top=-y0,
+                              frustum_center=(x0 + x1) / 2, frustum_near=self.NEAR, frustum_far=self.FAR)
         self._r.render([self._view_cls(scene="room", target=target, camera=cam, **kw)])
 
     def rgb(self, pos, forward, up):
         self._render("rgb", pos, forward, up)
+        return self._rgb
+
+    def rgb_part(self, pos, forward, up, window):
+        self._render("rgb", pos, forward, up, window)
         return self._rgb
 
     def true_depth(self, pos, forward, up):
