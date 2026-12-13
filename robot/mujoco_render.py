@@ -23,6 +23,8 @@ import tempfile
 
 import numpy as np
 
+from robot.arm import add_arm
+
 AMBIENT, LAMP, SUN = 30000.0, 600000.0, 500000.0   # filament camera is exposed for daylight
 VISUAL_GROUP = 0                                     # the converter puts visible meshes in group 0
 
@@ -288,6 +290,10 @@ class SceneCamera:
         what cropping a much higher-resolution photo would give."""
         return self._ask(("rgb_part", pos, forward, up, window))
 
+    def set_state(self, qpos, mocap_pos, mocap_quat) -> None:
+        """Show the robot, its arm and any moved objects where the simulator has them now."""
+        self._ask(("set_state", qpos, mocap_pos, mocap_quat))
+
     def true_depth(self, pos, forward, up) -> np.ndarray:
         return self._ask(("true_depth", pos, forward, up))
 
@@ -326,8 +332,10 @@ class _Filament:
         self._rf, self._view_cls = mjrf, View
         spec = mujoco.MjSpec.from_file(xml)
         arrange(spec, os.path.basename(xml).replace("_physics.xml", ""))
+        add_arm(spec)
         m = relight(spec).compile()
         d = mujoco.MjData(m)
+        self._m, self._d, self._mj = m, d, mujoco
         mujoco.mj_forward(m, d)
         ctx = mjrf.Context(mjrf.ContextConfig(graphics_api=mjrf.GraphicsApi.GRAPHICS_API_OPENGL))
         self._r = Renderer(ctx)
@@ -348,6 +356,13 @@ class _Filament:
     def rgb(self, pos, forward, up):
         self._render("rgb", pos, forward, up)
         return self._rgb
+
+    def set_state(self, qpos, mocap_pos, mocap_quat):
+        self._d.qpos[:], self._d.mocap_pos[:], self._d.mocap_quat[:] = qpos, mocap_pos, mocap_quat
+        self._mj.mj_kinematics(self._m, self._d)
+        self._mj.mj_comPos(self._m, self._d)
+        self._mj.mj_camlight(self._m, self._d)
+        self._scene.update(self._d)
 
     def rgb_part(self, pos, forward, up, window):
         self._render("rgb", pos, forward, up, window)

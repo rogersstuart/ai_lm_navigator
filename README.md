@@ -35,6 +35,8 @@ export OPENAI_API_KEY=...
     --debug --video run.mp4 --trace run.jsonl
 ```
 
+Add `--goal grab` to have it pick the target up with its arm.
+
 More rooms: `python tools/get_mujoco_scenes.py kitchens`. Depth always comes from a depth model
 (Depth-Anything V2) looking at the camera image, never from the simulator.
 

@@ -26,6 +26,7 @@ import numpy as np
 
 from robot.brain import VisionAgent, VisionBrain
 from robot.controller import Follower
+from robot.grasp import Grabber
 from robot.mapping import OccupancyGrid
 from robot.memory import ObjectMemory
 from robot.navigator import Navigator
@@ -164,9 +165,17 @@ def run_episode(c, args):
     if args.brain in ("vision", "poi"):
         Agent, Brain = (PoiAgent, PoiBrain) if args.brain == "poi" else (VisionAgent, VisionBrain)
         agent = Agent(c, sensor, grid, follower, memory, Brain(model=args.model),
-                      args.target, recorder, dbg=dbg, identify_only=args.goal == "identify")
+                      args.target, recorder, dbg=dbg, identify_only=args.goal != "reach")
         result = agent.run(args.max_steps)
         _judge(result, c, args.target, agent.claim)
+        if args.goal == "grab" and result["claimed"]:
+            if not hasattr(c, "move_arm"):
+                raise SystemExit("--goal grab needs --sim mujoco: only that simulator has the arm.")
+            # GPT's part ends here: one box. The grabbing subsystem decides how.
+            got = Grabber(c, sensor, follower, recorder, dbg=dbg).grab(agent.claim["box"])
+            result.update(reason=got["why"], claimed=got["grasped"],
+                          success=c.held(accepted_types(args.target)))         # referee: really held?
+            agent.trace.append({"grasp": got})
         _score(result, recorder, shortest)
         if args.trace:
             _write_trace(args.trace, agent.trace, result)

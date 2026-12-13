@@ -41,19 +41,22 @@ class Follower:
         return self._step("RotateRight" if err > 0 else "RotateLeft", degrees=min(abs(err), 45.0))
 
     def goto(self, goal_world, max_actions: int = 80, log: bool = True,
-             arrive_m: float | None = None, beside=False) -> dict:
+             arrive_m: float | None = None, beside=False, max_travel: float = math.inf,
+             spot_tol: float = 0.25) -> dict:
         """Drive to a spot on the floor. With `beside`, or when the goal turns out to be ON an
         obstacle (something on a counter), drive to open floor next to it instead; that standing
         spot is re-chosen at every replan, because the first one is picked before the counter has
-        been properly seen. `beside` may be (near, far, ideal): how far to stand from the object."""
+        been properly seen. `beside` may be (near, far, ideal): how far to stand from the object.
+        Stops with status "timeout" after `max_travel` metres, so the caller can look again.
+        `spot_tol`: how exactly to stand on the chosen spot (grabbing needs it tighter)."""
         arrive_m = self.arrive_m if arrive_m is None else arrive_m
         stuck, path, since_replan, state, wi = 0, None, 99, "ALIGN", 1
-        spot = None
+        spot, travelled = None, 0.0
         for i in range(max_actions):
             f = self.sensor.read()
             cur = (f.pose.x, f.pose.z)
             dist = math.dist(cur, goal_world)
-            if dist <= arrive_m or (spot is not None and math.dist(cur, spot) <= 0.25):
+            if dist <= arrive_m or (spot is not None and math.dist(cur, spot) <= spot_tol):
                 if log:
                     print(f"  goto: arrived ({dist:.2f} m) in {i} actions")
                 return {"status": "arrived", "actions": i, "dist": dist}
@@ -109,6 +112,9 @@ class Follower:
                     return {"status": "stuck", "actions": i, "dist": dist}
                 continue
             stuck = 0
+            travelled += self.move_step
+            if travelled >= max_travel:
+                return {"status": "timeout", "actions": i + 1, "dist": dist}
         p = self.sensor.read().pose
         return {"status": "timeout", "actions": max_actions,
                 "dist": math.dist((p.x, p.z), goal_world)}

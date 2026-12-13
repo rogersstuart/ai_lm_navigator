@@ -69,6 +69,14 @@ them on the map and the robot zooms in, walks and revisits nothing by itself. `-
 (default) ends when a zoomed-in second look confirms the target; the referee then checks which object
 the robot is really pointing at. `--brain vision` (GPT picks every move) is kept for comparison.
 
+**Grabbing (`--goal grab`, MuJoCo only): GPT says WHAT, with one box; a subsystem decides HOW** (user
+decision -- asking GPT again in the gripper pictures made it switch to a different mug). `robot/arm.py`
+is the arm (lift + straight telescope + two fingers + gripper camera; real contact physics),
+`robot/track.py` turns one box into an exact 3D position (plane-sweep over known gripper-camera
+heights, no GPT, no depth model; ~2 cm), `robot/grasp.py` walks up, refines, slides along the counter
+until square, and grabs. The hand tolerates ~2 cm sideways, ~3 cm in depth/height. Once measured, the
+position is trusted: matches that disagree are refused, since the object isn't moving.
+
 **Camera: fixed, zoom only (user decision).** Pan/tilt was tried and dropped as too complicated: to
 look elsewhere the robot turns its body. GPT's `zoom` points at something in a picture and gets a sharp
 close-up of it (a crop from a high-resolution camera). Synonyms count (`robot/targets.py`: a cup is a

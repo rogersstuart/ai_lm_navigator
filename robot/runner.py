@@ -146,9 +146,10 @@ def add_brain_arg(ap) -> None:
 
 
 def add_goal_arg(ap) -> None:
-    ap.add_argument("--goal", choices=["identify", "reach"], default="identify",
+    ap.add_argument("--goal", choices=["identify", "reach", "grab"], default="identify",
                     help="identify=finish when the target is found and positively identified; "
-                         "reach=--brain vision also walks up to within 1.5 m of it")
+                         "reach=--brain vision also walks up to within 1.5 m of it; "
+                         "grab=walk up and pick it up (MuJoCo only)")
 
 
 def make_object_source(name: str, model: str | None = None):

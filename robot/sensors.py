@@ -69,6 +69,15 @@ class ThorSensorSource:
         fov = float(e.metadata.get("fov", 90.0))  # the project builds with fieldOfView=90
         self.intr = Intrinsics.from_fov(w, h, fov)
 
+    def pose_now(self) -> tuple[float, float, float]:
+        """(x, z, yaw) of the robot by its own estimate, without taking a depth picture."""
+        ag = self.c.last_event.metadata["agent"]
+        x, z, yaw = ag["position"]["x"], ag["position"]["z"], ag["rotation"]["y"]
+        if self.localizer is not None:
+            self.localizer.observe(x, z, yaw)
+            x, z, yaw = self.localizer.pose()
+        return x, z, yaw
+
     def read(self) -> Frame:
         e = self.c.last_event
         depth, conf = self.depth_source.depth_and_conf(e)

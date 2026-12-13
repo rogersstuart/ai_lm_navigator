@@ -467,7 +467,7 @@ class VisionAgent:
             box = close.whole(r.get("box")) if len(r.get("box") or []) == 4 else \
                 [0.49, (y0 + y1) / 2 - .01, 0.51, (y0 + y1) / 2 + .01]
             det = localize_box(box, self.target, close.frame)
-            self.claim = {"point": ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2),
+            self.claim = {"box": list(box), "point": ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2),
                           "xz": self.memory.trusted_position(self.target) or det.world_xz}
             return None
         self.ruled_out.append((str(r.get("what"))[:80].rstrip("."), v.target.world_xz))

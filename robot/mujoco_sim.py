@@ -26,6 +26,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from robot.arm import (CAMERA_UP, GRIP_AHEAD, LIFT, OPENING, PALM_AT_REST, REACH, STAGES, add_arm)
 from robot.mujoco_render import VISUAL_GROUP, SceneCamera, arrange
 
 RADIUS, BOTTOM, TOP = 0.2, 0.08, 1.6                 # the robot's body (m)
@@ -44,6 +45,7 @@ class MujocoController:
         self.camera = SceneCamera(width, height, fieldOfView)
         self.fov, self.want_depth, self.start_seed = fieldOfView, renderDepthImage, start_seed
         self.scene = None
+        self._outside = None
         self.reset(scene)
 
     # --- loading ----------------------------------------------------------------
@@ -59,6 +61,7 @@ class MujocoController:
                                         f"python tools/get_mujoco_scenes.py {scene}")
             spec = mujoco.MjSpec.from_file(str(xml))
             arrange(spec, scene)
+            add_arm(spec)
             body = spec.worldbody.add_body(name="robot")
             body.add_geom(name="robot", type=mujoco.mjtGeom.mjGEOM_CYLINDER, group=5,
                           size=[RADIUS, (TOP - BOTTOM) / 2, 0], contype=0, conaffinity=0)
@@ -70,6 +73,10 @@ class MujocoController:
             self._free = None
             self.scene = scene
             print(f"[mujoco] {scene} loaded, rendering on {self.camera.gpu}")
+        self._mj.mj_resetData(self.m, self.d)          # objects back in place, arm folded
+        self._fold_arm()
+        self._mj.mj_forward(self.m, self.d)
+        self._sync_objects()
         self.x, self.z, self.yaw = self._spawn()
         self.horizon = 0.0
         return self._event(True)
@@ -82,7 +89,8 @@ class MujocoController:
         centre = d.geom_xpos + np.einsum("nij,nj->ni", d.geom_xmat.reshape(-1, 3, 3),
                                          m.geom_aabb[:, :3])
         half = np.einsum("nij,nj->ni", R, m.geom_aabb[:, 3:])
-        solid = (m.geom_contype != 0) | (m.geom_conaffinity != 0)
+        own = m.body_rootid[m.geom_bodyid] == m.body("base").id
+        solid = ((m.geom_contype != 0) | (m.geom_conaffinity != 0)) & ~own
         self._solid = np.flatnonzero(solid)
         self._lo, self._hi = (centre - half)[solid], (centre + half)[solid]
         self._box = centre - half, centre + half
@@ -114,7 +122,7 @@ class MujocoController:
             kind = re.sub(r"_[0-9a-f]{8}$", "", o["category"])
             if kind.lower().startswith("mesh"):
                 continue
-            self.objects.append({"id": name, "type": kind, "root": root[b],
+            self.objects.append({"body": b, "home": d.xpos[b].copy(), "id": name, "type": kind, "root": root[b],
                                  "size": hi - lo, "pos": (lo + hi) / 2, "points": np.array(pts)[:60]})
 
     # --- collisions and free space ------------------------------------------------
@@ -250,7 +258,130 @@ class MujocoController:
                 start, left = start + v * (f + 1e-3), left - f - 1e-3
         return False
 
+    # --- the arm ------------------------------------------------------------------------
+    def _fold_arm(self):
+        d = self.d
+        d.joint("lift").qpos = 0.7
+        for side in ("left", "right"):
+            d.joint(side).qpos = OPENING / 2
+        self._arm_goal = {"lift": 0.7, "reach": PALM_AT_REST + GRIP_AHEAD, "open": OPENING}
+        self._command_arm()
+
+    def _command_arm(self):
+        g, act = self._arm_goal, self.d.actuator
+        act("lift").ctrl = g["lift"]
+        for k in range(STAGES):
+            act(f"slide{k + 1}").ctrl = (g["reach"] - PALM_AT_REST - GRIP_AHEAD) / STAGES
+        for side in ("left", "right"):
+            act(side).ctrl = g["open"] / 2
+
+    def _place_base(self):
+        a = math.radians(self.yaw) / 2
+        i = self.m.body("base").mocapid[0]
+        self.d.mocap_pos[i] = (self.x, self.z, 0)
+        self.d.mocap_quat[i] = (math.cos(a), 0, 0, -math.sin(a))       # yaw is clockwise
+
+    def arm(self) -> dict:
+        """What the arm's own encoders read: hand height, reach of the grip centre from the robot's
+        centre, and the gap between the fingers (m)."""
+        q = self.d.joint
+        return {"lift": float(q("lift").qpos[0]),
+                "reach": PALM_AT_REST + GRIP_AHEAD + sum(float(q(f"slide{k + 1}").qpos[0])
+                                                         for k in range(STAGES)),
+                "open": float(q("left").qpos[0] + q("right").qpos[0])}
+
+    def move_arm(self, seconds=1.5, film=None, **goal) -> dict:
+        """Drive the arm toward lift= / reach= / open= with real contact physics for `seconds`,
+        then report the encoders. `film()` is called ~8 times a second."""
+        for k, (lo, hi) in {"lift": LIFT, "reach": (PALM_AT_REST + GRIP_AHEAD, REACH),
+                            "open": (0.0, OPENING)}.items():
+            if k in goal:
+                self._arm_goal[k] = float(np.clip(goal[k], lo, hi))
+        self._place_base()
+        self._command_arm()
+        n, every = int(seconds / self.m.opt.timestep), int(0.125 / self.m.opt.timestep)
+        for i in range(n):
+            self._mj.mj_step(self.m, self.d)
+            if film and i % every == every - 1:
+                film()
+        self._sync_objects()
+        self._event(True)
+        return self.arm()
+
+    def _sync_objects(self):
+        """Follow things that physics (or a reset) has moved."""
+        for o in self.objects:
+            shift = self.d.xpos[o["body"]] - o["home"]
+            if np.abs(shift).max() > 1e-3:
+                o["pos"], o["points"] = o["pos"] + shift, o["points"] + shift
+                o["home"] = self.d.xpos[o["body"]].copy()
+
+    def hand_camera(self, pitch=25.0):
+        """(position, forward, up) of the camera on the gripper, in robot terms: (right, forward, up)
+        axes at the robot's centre. It looks ahead and `pitch` degrees down, past the fingers."""
+        a, p = self.arm(), math.radians(pitch)
+        return (np.array([0, a["reach"] - GRIP_AHEAD + .012, a["lift"] + CAMERA_UP]),
+                np.array([0, math.cos(p), -math.sin(p)]), np.array([0, math.sin(p), math.cos(p)]))
+
+    def to_world(self, v, point=True):
+        """(right, forward, up) from the robot -> simulator coordinates."""
+        a = math.radians(self.yaw)
+        return np.array([v[0] * math.cos(a) + v[1] * math.sin(a) + self.x * point,
+                         -v[0] * math.sin(a) + v[1] * math.cos(a) + self.z * point, v[2]])
+
+    def hand_image(self, window=(0.0, 0.0, 1.0, 1.0)) -> np.ndarray:
+        """Gripper-camera picture, or a sharp close-up of part of it."""
+        pos, fwd, up = self.hand_camera()
+        self._show()
+        return self.camera.rgb_part(self.to_world(pos), self.to_world(fwd, False),
+                                    self.to_world(up, False), window)
+
+    def outside_image(self) -> np.ndarray:
+        """Third-person view of the robot for the video (no robot could take this picture)."""
+        self._show()
+        look = self.to_world([0, 0.45, 1.0])
+        if self._outside and np.linalg.norm(self._outside[0] - look) < 0.3:
+            return self.camera.rgb(*self._outside[1])          # hold the shot while the arm works
+        group = np.array([g == VISUAL_GROUP for g in range(6)], np.uint8)
+        hit, best = np.zeros(1, np.int32), None
+        for v in ([1.0, -.5, 1.75], [-1.0, -.5, 1.75], [.8, .1, 1.8], [-.8, .1, 1.8], [.5, -1.0, 1.9]):
+            eye = self.to_world(v)
+            f = self._mj.mj_ray(self.m, self.d, look, eye - look, group, 1, -1, hit)
+            clear = 1.0 if f < 0 else min(f, 1.0)
+            if best is None or clear > best[0] + .05:
+                best = (clear, look + (eye - look) * max(clear - .1, .3))
+        fwd = (look - best[1]) / np.linalg.norm(look - best[1])
+        right = np.cross(fwd, [0, 0, 1.0])
+        up = np.cross(right / np.linalg.norm(right), fwd)
+        self._outside = (look, (best[1], fwd, up))
+        return self.camera.rgb(*self._outside[1])
+
+    def _show(self):
+        self._place_base()
+        self._mj.mj_kinematics(self.m, self.d)
+        self.camera.set_state(self.d.qpos.copy(), self.d.mocap_pos.copy(), self.d.mocap_quat.copy())
+
+    def held(self, types) -> bool:
+        """Referee: is an object of one of `types` really in the gripper and off its surface?"""
+        fingers = {self.m.geom("left").id, self.m.geom("right").id}
+        grip = self.to_world([0, self.arm()["reach"], self.arm()["lift"]])
+        for o in self.objects:
+            if o["type"] not in types or np.linalg.norm(o["pos"] - grip) > 0.15:
+                continue
+            touching, other = set(), False
+            for k in range(self.d.ncon):
+                g = {int(v) for v in self.d.contact[k].geom}
+                mine = [v for v in g if self._geom_root[v] == o["root"]]
+                if len(mine) == 1:
+                    rest = (g - set(mine)).pop()
+                    touching |= {rest} & fingers
+                    other |= rest not in fingers
+            if touching == fingers and not other:
+                return True
+        return False
+
     def _event(self, ok, ret=None):
+        self._show()
         eye, fwd, up = self._axes()
         agent = np.array([self.x, self.z, BODY_HEIGHT])
         objs = []
