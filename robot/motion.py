@@ -32,7 +32,7 @@ def _path(space, start, goal, at, gap, seconds, margin):
     start, goal = np.clip(start, arm.LOW, arm.HIGH), np.clip(goal, arm.LOW, arm.HIGH)
     # If it starts out closer to something than the margin, it may stay that close -- not go closer.
     there = float(room(space, goal, at, gap))
-    if there < 0:
+    if there < -0.015:
         return None                                   # the goal itself is in something
     need = min(margin, float(room(space, start, at, gap)) - 0.003, there - 0.003)
 

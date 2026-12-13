@@ -92,6 +92,11 @@ class Space:
         self.solid = (full.reshape(X.shape)[:, :, None] | (self.weight == 0)) & (z < top)
         self._field = self._known = None
 
+    def strict(self, shadows: bool) -> None:
+        """Count what is hidden behind things as occupied, or only as unknown?"""
+        if shadows != self.shadows:
+            self.shadows, self._field = shadows, None
+
     def known(self) -> np.ndarray:
         return (self.weight > 0) | self.solid
 
@@ -127,6 +132,15 @@ class Space:
                 np.ones(self.shape, np.float32)
         k, inside = self._index(np.asarray(p))
         return np.where(inside, self._field[k[..., 0], k[..., 1], k[..., 2]] - self.RES / 2, 1.0)
+
+    def floor_room(self) -> np.ndarray:
+        """(nx, ny): metres from each point of the floor to the nearest thing that stands or sticks out
+        anywhere up to the robot's height: can its body be there?"""
+        from scipy.ndimage import distance_transform_edt
+        seen = (self.weight > 0) & (self.sum < 0.05 * self.weight)
+        z = self.LOW + (np.arange(self.shape[2]) + 0.5) * self.RES
+        columns = seen[:, :, z < 1.6].sum(2) >= 2     # (one voxel alone is noise)
+        return distance_transform_edt(~columns) * self.RES if columns.any() else np.ones(self.shape[:2])
 
     def unseen(self, p) -> np.ndarray:
         """Which of the points nobody has looked at yet."""

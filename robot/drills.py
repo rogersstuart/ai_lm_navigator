@@ -160,6 +160,25 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
         aims.append({"right": round(100 * float(d[0] * w - d[1] * s), 1), "deep": round(100 * float(d[0] * s + d[1] * w), 1),
                      "high": round(100 * float(d[2]), 1), "away": round(100 * g._away())})
         return take(*a, **k)
+    truth, go, choose = {}, g._go, g._choose
+
+    def really(at):                                   # referee: could it stand there, could the arm do it?
+        from robot.stand import grasps, ways
+        if not truth:
+            truth["space"], truth["thing"] = true_space(c, oid), true_thing(c, oid)
+            truth["space"].around(truth["thing"])
+        return c._clear(at[0], at[1]), len(ways(truth["space"], truth["thing"], grasps(truth["thing"]), at))
+
+    def watched_go(at):
+        stand, arm_ways = really(at)
+        go(at)
+        here = (c.x, c.z, _facing((c.x, c.z), _object(c, oid)["pos"]))
+        note = {"stand": bool(stand), "arm": arm_ways, "short": round(math.dist((c.x, c.z), at[:2]), 2),
+                "arm_here": really(here)[1]}
+        out.setdefault("choices", []).append(note)
+        log(f"    (chosen spot: the robot {'CAN' if stand else 'CANNOT'} stand there, the arm really has {arm_ways} ways; "
+            f"ended {note['short']:.2f} m from it, {note['arm_here']} ways from there)")
+    g._go = watched_go
     g._take, g._measure, g._trace_outline = watched_take, watched_measure, watched_outline
     got = g.grab(box)
     out["aims"] = aims

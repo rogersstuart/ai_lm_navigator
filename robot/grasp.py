@@ -24,9 +24,12 @@ import numpy as np
 from robot import arm, motion, stereo
 from robot.perception import localize_box
 from robot.space import Space
-from robot.stand import MARGIN, Thing, grasps, room, search, to_map, to_robot, ways
+from robot.stand import BODY, MARGIN, Thing, grasps, room, search, to_map, to_robot, ways
 from robot.track import Shot, Target
 
+# How careful to be, strictest first: (is what's hidden behind things occupied?, room to insist on). What is
+# proven safe comes first; if nothing is, a little risk is better than giving up -- the arm stops at a touch.
+CARE = ((True, MARGIN), (False, MARGIN), (False, -0.012))
 FRONT = 0.36                                          # the hand this far ahead for taking pictures
 
 
@@ -377,7 +380,6 @@ class Grabber:
         self.space.add_floor_map(self.follower.grid, min(self.thing.table - 0.01, 0.97))
         self.space.around(self.thing)
         self.space.add_bumps(self.bumps)
-        self.space.shadows = good and self._away() < 1.3              # (from afar nearly everything is in shadow)
         if self.recorder.show:
             self.recorder.show(table=self.space.height_picture(self.thing.p[2] + 0.02))
 
@@ -390,11 +392,21 @@ class Grabber:
         # centimetres are driven slowly, on the bumper.
         walk = np.minimum(walk, np.where(grid.prob() < 0.65, minimum_filter(walk, 7) + 0.25, math.inf))
 
+        # Does the robot's body fit there? The 3D map knows the counter's edge far better than the floor map.
+        fits = self.space.floor_room() > BODY + 0.012
+
         def metres(x, y):
             col, row = grid.world_to_cell(x, y)
+            (i, j, _), inside = self.space._index(np.array([x, y, 1.0]))
+            if inside and not fits[i, j]:
+                return math.inf
             return float(walk[row, col]) if 0 <= row < grid.n and 0 <= col < grid.n else math.inf
         rough = self._away() > 1.3 or not any(v[5] is not None for v in self.views)
-        found = search(self.space, self.thing, metres, avoid=self.tried, margin=-0.04 if rough else MARGIN)
+        for shadows, margin in ((False, -0.04),) if rough else CARE:
+            self.space.strict(shadows)
+            found = search(self.space, self.thing, metres, avoid=self.tried, margin=margin)
+            if len(found.options) >= 2:
+                break
         self.dbg["spots"] = [[x, y, v] for (x, y), v in found.spots.items()]
         return found
 
@@ -430,28 +442,34 @@ class Grabber:
         returns the ways to take hold of the thing from there."""
         x, y, yaw = self._at()
         ahead = math.degrees(math.atan2(self.thing.p[0] - x, self.thing.p[1] - y))
-        g, best = grasps(self.thing), None
-        for step in (0.0, 0.06, -0.08, 0.12, 0.18):
-            sx, sy = x + step * math.sin(math.radians(ahead)), y + step * math.cos(math.radians(ahead))
-            if math.dist((sx, sy), self.thing.p[:2]) < 0.28:
+        g = grasps(self.thing)
+        for shadows, margin in CARE:
+            self.space.strict(shadows)
+            best = None
+            for step in (0.0, 0.06, -0.08, 0.12, 0.18):
+                sx, sy = x + step * math.sin(math.radians(ahead)), y + step * math.cos(math.radians(ahead))
+                if math.dist((sx, sy), self.thing.p[:2]) < 0.28:
+                    continue
+                for turn in (0.0, 30.0, -30.0, 60.0, -60.0):
+                    found = ways(self.space, self.thing, g, (sx, sy, (ahead + turn) % 360), most=12, margin=margin)
+                    if found:
+                        cost = found[0].cost + 0.8 * abs(step) + 0.002 * abs(turn) + 0.1 * (len(found) < 4)
+                        if best is None or cost < best[0]:
+                            best = (cost, step, turn)
+                if best and step == 0.0 and best[0] < 0.4:
+                    break
+            if best is None:
                 continue
-            for turn in (0.0, 30.0, -30.0, 60.0, -60.0):
-                found = ways(self.space, self.thing, g, (sx, sy, (ahead + turn) % 360), most=12)
-                if found:
-                    cost = found[0].cost + 0.8 * abs(step) + 0.002 * abs(turn) + 0.1 * (len(found) < 4)
-                    if best is None or cost < best[0]:
-                        best = (cost, step, turn)
-            if best and step == 0.0 and best[0] < 0.4:
-                break
-        if best is None:
-            return []
-        _, step, turn = best
-        if step:
+            _, step, turn = best
+            if step:
+                self._turn_to(self.thing.p)
+                self._creep(step)
             self._turn_to(self.thing.p)
-            self._creep(step)
-        self._turn_to(self.thing.p)
-        self._turn(turn)
-        return ways(self.space, self.thing, g, self._at(), most=40)
+            self._turn(turn)
+            found = ways(self.space, self.thing, g, self._at(), most=40, margin=margin)
+            if found:
+                return found
+        return []
 
     def _creep(self, distance: float) -> None:
         n = max(1, round(abs(distance) / 0.04))
