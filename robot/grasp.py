@@ -601,7 +601,7 @@ class Grabber:
         self.dbg["status"] = "locking on to the box"
         if not self.lock(box):
             return self._result(False, "could not pin down its position")
-        misses, possible = 0, 0
+        misses = possible = looks = 0
         for _ in range(self.TRIES):
             found = self._choose()
             possible = max(possible, len(found.options))
@@ -612,7 +612,8 @@ class Grabber:
                      for o in found.options}
             self.log(f"  {len(found.options)} of {len(found.spots)} places to stand would do, on {len(sides)} sides; "
                      f"going to the best, {math.dist(best.at[:2], self._at()[:2]):.1f} m from here")
-            if math.dist(best.at[:2], self._at()[:2]) > 1.0 and self._away() > 1.6:
+            if self._away() > 1.3 and math.dist(best.at[:2], self._at()[:2]) > 0.6 and looks < 4:
+                looks += 1
                 self._approach(best.at)               # partly; then look and choose again, from nearer
                 continue
             self._go(best.at)
@@ -620,6 +621,12 @@ class Grabber:
             short = math.dist(self._at()[:2], best.at[:2])
             if short > 0.25:
                 self.log(f"  could not get there: {short:.2f} m short")
+            if self._away() > 1.05:                   # not at the table at all: look from here, choose again
+                self._turn_to(self.thing.p)
+                t = self.target
+                self._measure(max(t.distance - t.slack, 0.2), t.distance + t.slack)
+                self._know()
+                continue
             self._turn_to(self.thing.p)
             self._take_head_view()
             t = self.target

@@ -290,10 +290,12 @@ class SceneCamera:
         self._size = (width, height, fov)
         self._proc = None
         self.gpu = None                              # name of the device actually rendering
+        self._xml = self._state = None               # to start afresh if the graphics driver fails
         self.before = lambda: None                   # called before each picture (the app's live view)
 
     def load(self, xml) -> None:
         self.close()
+        self._xml, self._state = xml, None
         env = dict(os.environ)
         if os.path.exists("/dev/dxg"):
             env.setdefault("GALLIUM_DRIVER", "d3d12")
@@ -305,13 +307,26 @@ class SceneCamera:
 
     def rgb(self, pos, forward, up) -> np.ndarray:
         self.before()
-        return self._ask(("rgb", pos, forward, up))
+        return self._lit(("rgb", pos, forward, up))
 
     def rgb_part(self, pos, forward, up, window) -> np.ndarray:
         """Only the part `window` = (x0, y0, x1, y1) (0..1) of the rgb picture, at full resolution:
         what cropping a much higher-resolution photo would give."""
         self.before()
-        return self._ask(("rgb_part", pos, forward, up, window))
+        return self._lit(("rgb_part", pos, forward, up, window))
+
+    def _lit(self, msg) -> np.ndarray:
+        """After some hours the graphics driver may start to deliver black pictures, for good (it once made
+        ten tests in a row fail). Then start the renderer afresh, and ask again."""
+        pic = self._ask(msg)
+        if pic.max() < 8 and self._xml is not None:
+            print("[renderer] black picture: starting it again", flush=True)
+            state = self._state
+            self.load(self._xml)
+            if state is not None:
+                self.set_state(*state)
+            pic = self._ask(msg)
+        return pic
 
     def overhead(self, centre, half, cut) -> np.ndarray:
         """Straight-down picture without perspective, `2 * half` metres square, of everything below
@@ -325,6 +340,7 @@ class SceneCamera:
 
     def set_state(self, qpos, mocap_pos, mocap_quat) -> None:
         """Show the robot, its arm and any moved objects where the simulator has them now."""
+        self._state = (qpos, mocap_pos, mocap_quat)
         self._ask(("set_state", qpos, mocap_pos, mocap_quat))
 
     def true_depth(self, pos, forward, up) -> np.ndarray:
