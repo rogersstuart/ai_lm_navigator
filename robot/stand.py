@@ -145,9 +145,15 @@ def ways(space, thing: Thing, g: Grasps, at, most=24, margin=MARGIN) -> list[Opt
     for part in np.array_split(order, max(1, len(order) // 64)):
         a, b = i[part], k[part]
         free = np.minimum(_room_each(space, q[a, b], at, g.gap[a]), _room_each(space, before[a, b], at, g.gap[a]))
-        for n in np.flatnonzero(free > margin):
-            found.append(Option(tuple(at), q[a[n], b[n]], before[a[n], b[n]], int(a[n]), float(g.gap[a[n]]),
-                                float(free[n]), float(g.cost[a[n]] + 8 * max(0.0, 0.03 - free[n]))))
+        good = np.flatnonzero(free > margin)
+        if not len(good):
+            continue
+        # How much of the arm would be in space nobody has looked into? (Behind a plain wall, for example.)
+        blind = space.unseen(to_map(arm.balls(q[a[good], b[good]])[0], at)).mean(-1)
+        for n, dark in zip(good, blind):
+            if dark < (0.35 if margin > 0 else 0.85):          # (from afar that only counts against it)
+                found.append(Option(tuple(at), q[a[n], b[n]], before[a[n], b[n]], int(a[n]), float(g.gap[a[n]]),
+                                    float(free[n]), float(g.cost[a[n]] + 8 * max(0.0, 0.03 - free[n]) + 4 * dark)))
         if len(found) >= most:
             break
     return sorted(found, key=lambda o: o.cost)

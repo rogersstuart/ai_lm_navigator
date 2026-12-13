@@ -43,6 +43,7 @@ class Grabber:
         self.views: list = []                         # (depth, pos, fwd, up, own arm, trust or None)
         self.outline = None                           # (angle, length, width) seen from above
         self.tried: list = []                         # places that did not work
+        self.bumps = np.zeros((0, 3))                 # where the arm ran into something unseen
 
     # --- filming --------------------------------------------------------------------
     def _film(self) -> None:
@@ -103,6 +104,7 @@ class Grabber:
         space, f = Space(ahead), self.sensor.read()
         pos, fwd, up = self._head_axes()
         space.add(f.depth, pos, fwd, up, mask=self._own_arm(pos, fwd, up, f.depth.shape))
+        space.add_floor_map(self.follower.grid, 0.97)
         return space
 
     def _arm_to(self, q, gap=0.0, status=None, space=None) -> bool:
@@ -117,8 +119,32 @@ class Grabber:
         path, times = motion.timed(way)
         if self._run(path, times, status, open=gap, seconds=0.25, give=1.5)["stopped"] is None:
             return True
-        self.log("  the arm touched something on the way")
+        self.log("  the arm touched something on the way; going back")
+        self._remember_bump(path)
+        self._retreat(path)
         return False
+
+    def _remember_bump(self, path) -> None:
+        """Something is just ahead of where the arm was stopped. Mark that in the map, so that the next path
+        goes another way."""
+        q = self.c.arm()["q"]
+        k = int(np.argmin(np.abs(path - q).max(1)))
+        at, (here, r), (there, _) = self._at(), arm.balls(q, 0.0), arm.balls(path[min(k + 6, len(path) - 1)], 0.0)
+        step = there - here
+        far = np.linalg.norm(step, axis=1)
+        m = far > 0.01
+        ahead = to_map(here[m] + step[m] / far[m, None] * (r[m, None] + 0.025), at)
+        space = self._here()
+        unseen = ahead[space.distance(ahead) > 0.02]  # (what the map knows already needs no mark)
+        self.bumps = np.vstack([self.bumps, unseen])
+        space.add_bumps(unseen)
+
+    def _retreat(self, path) -> None:
+        """Back along the way it came: that was free a moment ago."""
+        q = self.c.arm()["q"]
+        k = int(np.argmin(np.abs(path - q).max(1)))
+        back, times = motion.timed(np.vstack([q, path[:k + 1][::-1]]), 0.6)
+        self._run(back, times, seconds=0.2)
 
     def _stow(self) -> None:
         if np.abs(self.c.arm()["q"] - arm.STOWED).max() > 0.05 and not self._arm_to(arm.STOWED, status="folding the arm"):
@@ -210,7 +236,7 @@ class Grabber:
                 middle = aim - np.array([0.0, ahead, high - 0.06])
                 for k, (x, z) in enumerate(((-0.09, high - 0.06), (0.09, high - 0.06), (0.0, high + 0.08),
                                             (0.0, high - 0.22), (0.0, high - 0.34))):
-                    grip = np.array([x, ahead, max(z, 0.62)])
+                    grip = np.array([x, ahead, max(z, min(float(aim[2]) + 0.06, 1.15), 0.62)])
                     look = middle if k < 2 else aim - grip
                     look = look / np.linalg.norm(look)
                     s = arm.inverse(grip, look, np.array([look[1], -look[0], 0.0]) / math.hypot(look[0], look[1]))[0]
@@ -348,14 +374,20 @@ class Grabber:
                 k = self._scale(depth, pos, fwd, up, own)
                 if k is not None:
                     self.space.add(depth * k, pos, fwd, up, mask=own)
+        self.space.add_floor_map(self.follower.grid, min(self.thing.table - 0.01, 0.97))
         self.space.around(self.thing)
+        self.space.add_bumps(self.bumps)
         if self.recorder.show:
             self.recorder.show(table=self.space.height_picture(self.thing.p[2] + 0.02))
 
     # --- 3. choose: where to stand --------------------------------------------------------------------------
     def _choose(self):
         """All places it can be picked up from, as far as is known now, best first."""
+        from scipy.ndimage import minimum_filter
         grid, walk = self.follower.grid, self.follower.planner.distances(self._at()[:2])
+        # The driver keeps a safe distance from everything. Snug against the counter is fine too: the last
+        # centimetres are driven slowly, on the bumper.
+        walk = np.minimum(walk, np.where(grid.prob() < 0.65, minimum_filter(walk, 7) + 0.25, math.inf))
 
         def metres(x, y):
             col, row = grid.world_to_cell(x, y)
@@ -368,7 +400,15 @@ class Grabber:
     def _go(self, at) -> None:
         self._stow()
         self.dbg.update(status="walking to the best side", goal=tuple(at[:2]))
-        self.follower.goto(tuple(at[:2]), max_actions=70, log=False, arrive_m=0.06, floor=True)
+        walk = self.follower.planner.distances(self._at()[:2])
+        col, row = self.follower.grid.world_to_cell(*at[:2])
+        # If the way turns out much longer than it looked, stop: another side may be nearer now.
+        self.follower.goto(tuple(at[:2]), max_actions=70, log=False, arrive_m=0.06, floor=True,
+                           max_travel=1.3 * min(float(walk[row, col]), 8.0) + 0.4)
+        rest = math.dist(self._at()[:2], at[:2])
+        if 0.04 < rest < 0.40:
+            self._turn_to(at[:2])
+            self._creep(rest)
 
     def _approach(self, at) -> None:
         """Walk most of the way, then observe again: from nearer the map is far more exact."""
@@ -473,11 +513,13 @@ class Grabber:
         x, y = (float(np.clip(c, half, 1 - half)) for c in (x, y))
         win = (x - half, y - half, x + half, y + half)
         pic = cv2.resize(self.c.hand_image(win), (200, 200), interpolation=cv2.INTER_AREA)
-        # every pixel's place on the level of the thing's middle
+        # Every pixel's place on the level that makes the outline: the rim of something tall (it is nearest to
+        # the camera), the middle of something round and low.
+        level = t.p[2] + (0.4 * t.height if t.height > 0.07 else 0.0)
         c = (np.arange(200) + 0.5) / 200
         px, py = np.meshgrid(win[0] + c * 2 * half, win[1] + c * 2 * half)
         ray = fwd + (2 * px - 1)[..., None] * right - (2 * py - 1)[..., None] * up
-        at = pos + ray * ((t.p[2] - pos[2]) / ray[..., 2])[..., None]
+        at = pos + ray * ((level - pos[2]) / ray[..., 2])[..., None]
         off = np.hypot(at[..., 0] - t.p[0], at[..., 1] - t.p[1])
         r = max(t.width, 0.03) / 2
         mask = np.full((200, 200), cv2.GC_PR_BGD, np.uint8)
@@ -534,6 +576,9 @@ class Grabber:
                 continue
             self._go(best.at)
             self.tried.append(tuple(best.at[:2]))     # whatever happens, not a second time
+            short = math.dist(self._at()[:2], best.at[:2])
+            if short > 0.25:
+                self.log(f"  could not get there: {short:.2f} m short")
             self._turn_to(self.thing.p)
             self._take_head_view()
             t = self.target
@@ -589,8 +634,7 @@ class Grabber:
             path, times = motion.timed(last, 0.6)
             if self._run(path, times, "closing in", seconds=0.2, give=1.6)["stopped"] is not None:
                 self.log("  touched something on the way in; backing off")
-                back, times = motion.timed(np.array([self.c.arm()["q"], now]), 0.6)
-                self._run(back, times)
+                self._retreat(path)
                 continue
             self._run(None, None, "closing the hand", open=0.0, seconds=0.9)
             here = self.c.arm()["q"]

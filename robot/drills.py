@@ -77,6 +77,8 @@ def true_space(c, oid):
         i = np.floor((p - lo) / space.RES).astype(int)
         i = i[((i >= 0) & (i < space.shape)).all(1)]
         space.solid[i[:, 0], i[:, 1], i[:, 2]] = True
+    space.weight += 1e-6                              # all of it is known, also where it is empty
+    space.sum += 1e-6
     return space
 
 

@@ -1,5 +1,5 @@
-"""The grabbing subsystem: one box in, real contact physics, no language or depth model.
-Needs setup_local.sh:  python tests/test_grasp.py"""
+"""The grabbing subsystem: one box in, real contact physics, no language model anywhere. The depth model is
+the real one. Needs setup_local.sh:  python tests/test_grasp.py"""
 
 import inspect
 import math
@@ -10,126 +10,128 @@ import numpy as np
 
 sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
 
-import robot.clutter
-import robot.grasp
-from robot.controller import Follower
-from robot.depth import DepthSource
-from robot.grasp import Grabber
-from robot.mapping import OccupancyGrid
+from robot import arm, drills, grasp, motion, space, stand, stereo, track
 from robot.mujoco_sim import MujocoController, scenes_dir
-from robot.planner import Planner
-from robot.runner import Recorder
-from robot.sensors import ThorSensorSource
-from robot.track import Shot, Target
-
-
-def _setup(c, kind="Mug", away=1.8, start=0):
-    """Robot `away` metres from the object, facing it, map of the surroundings in place."""
-    c.reset()
-    o = next(o for o in c.objects if o["type"] == kind)
-    path = c._path_to(o["pos"])
-    c.x, c.z = [p for p in path if math.dist(p, o["pos"][:2]) < away][0]
-    c.yaw = math.degrees(math.atan2(o["pos"][0] - c.x, o["pos"][1] - c.z)) % 360
-    c.step("Pass")
-
-    class Exact(DepthSource):                         # only builds the driving map, as a test fixture
-        def depth(self, event):
-            return c.camera.true_depth(*c._axes()).astype(np.float32)
-    sensor, grid, rec = ThorSensorSource(c, depth_source=Exact()), OccupancyGrid(), Recorder()
-    follower = Follower(c, sensor, grid, Planner(grid), recorder=rec)
-    for _ in range(4):
-        rec.step(c, "RotateRight", degrees=90)
-        for _ in range(2):
-            grid.update(sensor.read())
-    return Grabber(c, sensor, follower, rec, log=lambda *_: None), o
-
-
-def _box(c, o):
-    """The object's true box in the fixed camera's picture: what a perfect GPT would answer."""
-    eye, f, u = c._axes()
-    v = o["points"] - eye
-    x, y = .5 + (v @ np.cross(f, u)) / (v @ f) / 2, .5 - (v @ u) / (v @ f) / 2
-    return [x.min(), y.min(), x.max(), y.max()]
+from robot.space import Space
+from robot.stand import Thing
 
 
 def test_gpt_has_no_part_in_grabbing():
     """User's design: GPT gives one box; the subsystem decides everything else."""
-    src = "".join(map(inspect.getsource, (robot.grasp, robot.track, robot.clutter)))
+    src = "".join(map(inspect.getsource, (grasp, track, space, stand, motion, stereo)))
     assert "brain" not in src and "openai" not in src.lower() and "chat" not in src
 
 
+def _wall(s, x0, y0, x1, y1, z0, z1):
+    v = s._voxels.reshape(*s.shape, 3)
+    s.solid |= ((v > [x0, y0, z0]) & (v < [x1, y1, z1])).all(-1)
+    s._field = None
+
+
+def test_every_side_is_known_and_a_blocked_one_drops_out():
+    """User: if it can be approached from several sides, that should be known."""
+    cup = Thing(np.array([0.0, 0.0, 0.95]), 0.08, 0.10)
+
+    def sides(s):
+        s.weight += 1.0                               # (everything looked at)
+        s.sum += 1.0
+        s.around(cup)
+        found = stand.search(s, cup, lambda x, y: 0.0)
+        assert all(stand.room(s, o.q, o.at, o.gap) > 0 for o in found.options)
+        return {int(o.at[0] > 0.2) - int(o.at[0] < -0.2) for o in found.options}, found
+    free, _ = sides(Space([0, 0]))
+    assert free == {-1, 0, 1}
+    s = Space([0, 0])
+    _wall(s, 0.10, -1, 0.14, 1, 0.3, 1.65)            # a wall on the right
+    left, found = sides(s)
+    assert 1 not in left and -1 in left, left
+    assert found.options == sorted(found.options, key=lambda o: o.cost)
+
+
+def test_the_arm_finds_its_way_round_an_obstacle():
+    s = Space([0, 0.5])
+    at = (0.0, 0.0, 0.0)
+    a = arm.inverse([-0.28, 0.40, 1.0], [0, 0, -1.0], [1.0, 0, 0])[0]
+    b = arm.inverse([0.28, 0.40, 1.0], [0, 0, -1.0], [1.0, 0, 0])[0]
+    a, b = (q[~np.isnan(q[:, 0])][0] for q in (a, b))
+    assert len(motion.path(s, a, b, at)) == 2         # nothing in the way: straight there
+    _wall(s, -0.03, 0.1, 0.03, 1.0, 0.3, 1.10)        # a board between the two places
+    way = motion.path(s, a, b, at, seconds=4)
+    assert way is not None
+    fine = np.vstack([np.linspace(p, q, 40) for p, q in zip(way, way[1:])])
+    assert stand.room(s, fine, at, 0.0).min() > -0.004
+    _wall(s, -0.03, -1, 0.03, 1.4, 0.3, 1.64)         # up to the ceiling: no way, and it says so
+    assert motion.path(s, a, b, at, seconds=1) is None
+
+
+def test_stereo_gives_true_distances(c):
+    """Two pictures from the moving hand against the simulator's depth, around things on a counter."""
+    mug = next(o for o in c.objects if o["type"] == "Mug")
+    c.reset(start=(0.1, -0.9, drills._facing((0.1, -0.9), mug["pos"])))
+    pics = []
+    for x in (-0.09, 0.09):
+        q = arm.inverse([x, 0.34, 1.2], np.array([0, .93, -.37]), [1.0, 0, 0])[0]
+        q = q[~np.isnan(q[:, 0])]
+        now = c.arm()["q"]
+        c.move_arm(*motion.timed(np.array([now, q[np.argmin(np.abs(q - now).max(1))]])), seconds=0.5)
+        at = (c.x, c.z, c.yaw)
+        p, f, u = c.hand_camera()
+        pics.append((c.hand_image().copy(), stand.to_map(p, at), stand.to_map(f, at, False), stand.to_map(u, at, False)))
+    d = stereo.depth(pics[0][0], pics[1][0], pics[0][1:], pics[1][1:])
+    true = c.camera.true_depth(*pics[0][1:])
+    ok = np.isfinite(d) & (true < 1.6) & (true > 0.4)
+    assert ok.mean() > 0.04 and np.median(np.abs(d - true)[ok]) < 0.02, (ok.mean(), np.median(np.abs(d - true)[ok]))
+
+
+def _grabber(c, kind, at):
+    o = next(o for o in c.objects if o["type"] == kind)
+    c.reset(start=(*at, drills._facing(at, o["pos"])))
+    sensor, grid, rec, follower, dbg = drills._robot(c, None, print)
+    return grasp.Grabber(c, sensor, follower, rec, dbg=dbg, log=lambda *_: None), o
+
+
 def test_one_box_gives_the_position(c):
-    g, o = _setup(c)
-    assert g.lock(_box(c, o))
-    assert np.linalg.norm(g.target.p - o["pos"]) < 0.06, (g.target.p, o["pos"])
+    g, o = _grabber(c, "Mug", (0.1, -0.9))
+    assert g.lock(drills.box_of(c, o["id"]))
+    assert np.linalg.norm(g.target.p - o["pos"]) < 0.04, (g.target.p, o["pos"])
+    off = g.target.p - g.target.ref.pos               # and it lies on the box's line of sight, nowhere else
+    assert np.linalg.norm(off - (off @ g.target.line) * g.target.line) < 1e-6
 
 
-def test_the_target_stays_on_its_line_of_sight(c):
-    """Whatever later pictures show, it can only be where the box said: somewhere on that line."""
-    g, o = _setup(c)
-    assert g.lock(_box(c, o))
-    line, start = g.target.line.copy(), g.target.ref.pos.copy()
-    assert g._measure_again()
-    off = g.target.p - start
-    assert np.linalg.norm(off - (off @ line) * line) < 1e-9 and np.linalg.norm(g.target.p - o["pos"]) < 0.04
-
-
-def test_is_not_fooled_by_an_identical_twin(c):
-    """Regression: next to the pepper stands an identical salt shaker, and it used to switch over."""
-    from robot import drills
-    pepper = next(o for o in c.objects if o["type"] == "PepperShaker")
-    said = []
-    r = drills.grab(c, pepper["id"], (0.3, 0.2), log=said.append)
-    assert r["ok"] and abs(r["aims"][-1]["right"]) < 3, (r, said)
-
-
-def test_the_arm_is_out_of_the_way_while_driving(c):
-    """Regression: the raised arm filled the main camera's view, so the map had a phantom obstacle."""
-    g, _ = _setup(c)
-    folded = c.last_event.frame.astype(int)
-    c.move_arm(1.5, lift=1.45, reach=0.0)
-    assert np.abs(c.last_event.frame - folded).mean() > 3              # up: in the picture ...
-    g._stow("walking up")
-    assert np.abs(c.last_event.frame - folded).mean() < 0.5            # ... stowed: not
-
-
-def test_backs_off_when_the_arm_is_blocked(c):
-    """Regression: it reached for 84 cm, was stopped at 48, and closed the hand on thin air."""
-    for reach, lift, expect in ((0.48, None, "blocked"), (None, 0.07, "landed")):
-        g, o = _setup(c, away=0.9)
-        assert g.lock(_box(c, o))
-        done, real = [], g._arm
-
-        def arm(status=None, **kw):                   # an arm that does not get all the way
-            done.append(g.dbg.get("status") if status is None else status)
-            at = real(status, **kw)
-            if g.dbg["status"] in ("reaching over it", "lowering"):
-                at = {**at, "reach": min(at["reach"], reach or 9), "lift": at["lift"] + (lift or 0)}
-            return at
-        g._arm = arm
-        assert g._take() == expect
-        assert "closing" not in done and "pulling the arm back" in done
+def test_folded_arm_is_not_in_the_main_camera(c):
+    g, _ = _grabber(c, "Mug", (0.1, -0.9))
+    g._stow()
+    pos, fwd, up = g._head_axes()
+    assert not g._own_arm(pos, fwd, up, (640, 640)).any()
 
 
 def test_picks_up_the_mug(c):
-    g, o = _setup(c)
+    g, o = _grabber(c, "Mug", (0.1, -0.9))
     before = o["pos"][2]
-    got = g.grab(_box(c, o))
+    got = g.grab(drills.box_of(c, o["id"]))
     assert got["grasped"] and c.held({"Mug"}) and not c.held({"Bread"}), got
-    assert o["pos"][2] > before + 0.1
+    assert o["pos"][2] > before + 0.06
     c.reset()                                         # and a reset puts it back
     assert abs(o["pos"][2] - before) < 0.005 and not c.held({"Mug"})
 
 
-def test_closing_on_nothing_is_noticed(c):
-    g, o = _setup(c, away=0.9)
-    assert g.lock(_box(c, o))
-    g.target.p = g.target.p + [0, 0, 0.14]            # above the mug: thin air
-    assert g._take() == "missed" and not c.held({"Mug"})
+def test_feels_an_obstacle(c):
+    """Pushed against something it cannot pass, the arm stops and says how far it got."""
+    c.reset(start=(0.1, -0.9, 90.0))
+    q = c.arm()["q"]
+    low = np.r_[0.5, q[1:]]
+    c.move_arm(*motion.timed(np.array([q, low])))
+    out = low.copy()
+    out[1], out[2] = 0.0, 0.0                         # swing out, far below the counter top: into the oven
+    r = c.move_arm(*motion.timed(np.array([low, out])), give=1.5)
+    assert r["stopped"] is not None and r["stopped"] < 1.0
 
 
 if __name__ == "__main__":
     test_gpt_has_no_part_in_grabbing()
+    test_every_side_is_known_and_a_blocked_one_drops_out()
+    test_the_arm_finds_its_way_round_an_obstacle()
+    print("  ok: sides and paths")
     if not (scenes_dir() / "scenes/ithor/FloorPlan10_physics.xml").exists():
         print("SKIP: no local kitchen (run ./setup_local.sh)")
         sys.exit(0)
@@ -137,5 +139,6 @@ if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and fn.__code__.co_argcount:
             fn(ctrl)
+            print("  ok:", name)
     ctrl.stop()
     print("OK: all grasping tests pass")

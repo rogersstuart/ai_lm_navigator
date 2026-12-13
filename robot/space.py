@@ -28,9 +28,10 @@ class Space:
         self.sum = np.zeros(self.shape, np.float32)
         self.weight = np.zeros(self.shape, np.float32)
         self._voxels = (self.origin + (np.indices(self.shape).reshape(3, -1).T + 0.5) * self.RES).astype(np.float32)
-        self.solid = np.zeros(self.shape, bool)       # occupied for sure, from elsewhere (tests)
+        self.solid = np.zeros(self.shape, bool)       # occupied for sure, from elsewhere
+        self.bumps = np.zeros((0, 3))                 # where the arm was stopped by something
         self.ignore: list = []                        # [(x, y, radius, z0, z1)]: see `around`
-        self._field = None
+        self._field = self._known = None
 
     # --- observing ---------------------------------------------------------------------
     def add(self, depth, pos, fwd, up, fov=90.0, weight=1.0, mask=None, trust=None) -> None:
@@ -56,10 +57,13 @@ class Space:
         k = np.flatnonzero(near)
         w_new = weight / np.maximum(z[k], 0.4) ** 2   # close pictures are more exact
         if trust is not None:
-            w_new = w_new * np.where(seen[k], np.maximum(trust[v[k], u[k]], 0.05), 0.05)
+            # A guess (no texture, no stereo: shiny black plastic) may suggest an obstacle, but it must not
+            # declare anything free.
+            sure = np.where(seen[k], trust[v[k], u[k]], 0.0)
+            w_new = w_new * np.where((gap[k] > self.BAND) & (sure < 0.6), 0.0, np.maximum(sure, 0.05))
         self.sum.reshape(-1)[k] += w_new * np.clip(gap[k] / self.BAND, -1, 1)
         self.weight.reshape(-1)[k] += w_new
-        self._field = None
+        self._field = self._known = None
 
     def around(self, thing) -> None:
         """Make room for the hand at the target: neither the target itself nor the table right under it are
@@ -70,6 +74,21 @@ class Space:
                        (x, y, r + 0.14, thing.table - 0.06, thing.table + 0.022)]
         self._field = None
 
+    def add_floor_map(self, grid, top: float) -> None:
+        """What the robot knows from driving: where its floor map shows an obstacle, nothing lower than `top`
+        is free. (Standing at a counter, neither camera sees the front of it.)"""
+        x = self.origin[0] + (np.arange(self.shape[0]) + 0.5) * self.RES
+        y = self.origin[1] + (np.arange(self.shape[1]) + 0.5) * self.RES
+        X, Y = np.meshgrid(x, y, indexing="ij")
+        col, row = grid._cells(X.ravel(), Y.ravel())
+        inside = (row >= 0) & (row < grid.n) & (col >= 0) & (col < grid.n)
+        full = np.zeros(X.size, bool)
+        full[inside] = grid.prob()[row[inside], col[inside]] > 0.65
+        z = self.LOW + (np.arange(self.shape[2]) + 0.5) * self.RES
+        # Space nobody has looked into is not free either, down where furniture is.
+        self.solid = (full.reshape(X.shape)[:, :, None] | (self.weight == 0)) & (z < top)
+        self._field = self._known = None
+
     def known(self) -> np.ndarray:
         return (self.weight > 0) | self.solid
 
@@ -78,7 +97,15 @@ class Space:
         for x, y, r, z0, z1 in self.ignore:
             i = self._voxels.reshape(*self.shape, 3)
             occ &= ~((np.hypot(i[..., 0] - x, i[..., 1] - y) < r) & (i[..., 2] > z0) & (i[..., 2] < z1))
+        if len(self.bumps):
+            k, inside = self._index(self.bumps)
+            occ[tuple(k[inside].T)] = True
         return occ
+
+    def add_bumps(self, points) -> None:
+        """The arm was stopped: something is at (one of) these points, whatever the pictures say."""
+        self.bumps = np.vstack([self.bumps, points])
+        self._field = None
 
     # --- asking ------------------------------------------------------------------------------
     def _index(self, p):
@@ -99,7 +126,9 @@ class Space:
     def unseen(self, p) -> np.ndarray:
         """Which of the points nobody has looked at yet."""
         k, inside = self._index(np.asarray(p))
-        return inside & ~self.known()[k[..., 0], k[..., 1], k[..., 2]]
+        if self._known is None:
+            self._known = self.known()
+        return inside & ~self._known[k[..., 0], k[..., 1], k[..., 2]]
 
     def height_picture(self, low: float) -> np.ndarray:
         """For people: seen from above; sand = clear down to `low`, red = something taller, grey = unseen."""

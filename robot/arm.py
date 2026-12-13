@@ -34,8 +34,8 @@ LOW = np.array([0.40, -1.95, -3.05, -3.00, -0.35, -1.65])
 HIGH = np.array([1.50, 1.95, 3.05, 3.00, 1.75, 1.65])
 SPEED = np.array([0.25, 1.6, 2.0, 2.5, 2.0, 2.5])     # m/s, rad/s: calm for an STS3215 (max ~5 rad/s)
 # Folded for driving: upper arm across the front, forearm back under it, hand hanging down at the side.
-# Low enough to be out of the main camera's picture.
-STOWED = np.array([0.80, -math.pi / 2, 3.05, -3.00, math.pi / 2, 0.0])
+# High enough to swing out over any counter at once, low enough to be out of the main camera's picture.
+STOWED = np.array([1.26, -math.pi / 2, 3.05, -3.00, math.pi / 2, 0.0])
 
 # Angles: shoulder, elbow and yaw turn counter-clockwise seen from above, from straight ahead.
 # pitch = how far the hand points down (0 = level, pi/2 = straight down). roll = about its own axis.
