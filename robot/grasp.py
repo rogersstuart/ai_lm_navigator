@@ -90,6 +90,7 @@ class Grabber:
 
     def _turn(self, turn, tolerance=0.5) -> None:
         if abs(turn) > tolerance:
+            self._stow()                              # never swing a stretched-out arm round with the body
             self.recorder.step(self.c, "RotateRight" if turn > 0 else "RotateLeft", degrees=abs(turn))
 
     # --- moving the arm ----------------------------------------------------------------------
@@ -446,14 +447,15 @@ class Grabber:
         for shadows, margin in CARE:
             self.space.strict(shadows)
             best = None
-            for step in (0.0, 0.06, -0.08, 0.12, 0.18):
+            for step in (0.0, 0.06, -0.08, 0.12, 0.18):          # (turning or stepping means folding the arm first)
                 sx, sy = x + step * math.sin(math.radians(ahead)), y + step * math.cos(math.radians(ahead))
                 if math.dist((sx, sy), self.thing.p[:2]) < 0.28:
                     continue
                 for turn in (0.0, 30.0, -30.0, 60.0, -60.0):
                     found = ways(self.space, self.thing, g, (sx, sy, (ahead + turn) % 360), most=12, margin=margin)
                     if found:
-                        cost = found[0].cost + 0.8 * abs(step) + 0.002 * abs(turn) + 0.1 * (len(found) < 4)
+                        cost = found[0].cost + 0.8 * abs(step) + 0.002 * abs(turn) + 0.1 * (len(found) < 4) \
+                            + 0.15 * bool(step or turn)
                         if best is None or cost < best[0]:
                             best = (cost, step, turn)
                 if best and step == 0.0 and best[0] < 0.4:
@@ -472,6 +474,7 @@ class Grabber:
         return []
 
     def _creep(self, distance: float) -> None:
+        self._stow()
         n = max(1, round(abs(distance) / 0.04))
         for _ in range(n):
             e = self.recorder.step(self.c, "MoveAhead" if distance > 0 else "MoveBack", moveMagnitude=abs(distance) / n)
@@ -527,7 +530,9 @@ class Grabber:
         z = v @ fwd
         if fwd[2] > -0.7 or z < 0.1:
             return
-        radius = max(t.width, t.length or 0, 0.05) / 2 + 0.07
+        side = float(self.target.size[0])             # how wide it looked from the side
+        reach = max(t.width, t.length or 0, side, 0.05) / 2
+        radius = reach + 0.06
         x, y, half = 0.5 + v @ right / z / 2, 0.5 - v @ up / z / 2, float(np.clip(radius / z / 2, 0.08, 0.5))
         x, y = (float(np.clip(c, half, 1 - half)) for c in (x, y))
         win = (x - half, y - half, x + half, y + half)
@@ -541,16 +546,25 @@ class Grabber:
         at = pos + ray * ((level - pos[2]) / ray[..., 2])[..., None]
         off = np.hypot(at[..., 0] - t.p[0], at[..., 1] - t.p[1])
         r = max(t.width, 0.03) / 2
+        # What does the TABLE look like here? Whatever is not table is the thing, whatever colours it has.
+        # (Brightness counts little: a shadow is still table.)
+        lab = cv2.cvtColor(cv2.GaussianBlur(pic, (5, 5), 0), cv2.COLOR_RGB2LAB).astype(np.float32)
+        table = lab[(off > min(r, 0.04) + 0.02) & (off < reach + 0.05)]
+        usual = np.median(table, 0)
+        spread = 1.5 * np.median(np.abs(table - usual), 0) + (6.0, 1.5, 1.5)
+        odd = np.sqrt((((lab - usual) / spread) ** 2 * (0.5, 1.0, 1.0)).sum(-1))
         mask = np.full((200, 200), cv2.GC_PR_BGD, np.uint8)
-        mask[off < r + 0.015] = cv2.GC_PR_FGD
+        mask[(odd > 2.5) & (off < reach + 0.02)] = cv2.GC_PR_FGD
         mask[off < min(0.3 * r, 0.010)] = cv2.GC_FGD
-        mask[off > max(r, (t.length or 0) / 2) + 0.06] = cv2.GC_BGD
+        mask[off > reach + 0.035] = cv2.GC_BGD
         try:
-            cv2.grabCut(pic[..., ::-1].copy(), mask, None, np.zeros((1, 65)), np.zeros((1, 65)), 6, cv2.GC_INIT_WITH_MASK)
+            cv2.grabCut(pic[..., ::-1].copy(), mask, None, np.zeros((1, 65)), np.zeros((1, 65)), 3, cv2.GC_INIT_WITH_MASK)
         except cv2.error:
             return
         fg = ((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD)).astype(np.uint8)
-        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        fg = cv2.morphologyEx(cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)), cv2.MORPH_OPEN,
+                              np.ones((3, 3), np.uint8))
+        self.cutout = (pic, fg)                       # (for looking into problems)
         n, label, stats, centres = cv2.connectedComponentsWithStats(fg)
         if n < 2:
             return
@@ -563,12 +577,20 @@ class Grabber:
         i = int(span.argmin())                        # narrowest across direction i, longest at right angles
         j = (i + 18) % 36
         width, length = float(span[i]), float(span[j])
+        if length > 1.5 * width:                      # long: what counts is how wide it is where it is held
+            here = np.abs(across[:, j] - (lo[j] + hi[j]) / 2) < 0.015
+            if here.sum() > 10:
+                lo[i], hi[i] = np.percentile(across[here, i], (2, 98))
+                width = float(hi[i] - lo[i])
         mid = (lo[i] + hi[i]) / 2 * np.array([math.cos(turns[i]), math.sin(turns[i])]) \
             + (lo[j] + hi[j]) / 2 * np.array([math.cos(turns[j]), math.sin(turns[j])])
         moved = math.dist(mid, t.p[:2])
-        if not 0.4 * t.width < width < max(1.7 * t.width, 0.13) or length > 0.35 or moved > 0.05:
+        if width < 0.008 or not 0.45 * side < length < max(1.9 * side, 0.14) or moved > max(0.05, 0.4 * length):
             self.log(f"  its outline from above is unclear ({width * 100:.0f} cm wide, {moved * 100:.0f} cm aside); ignoring it")
             return
+        if length < 1.5 * width:                      # something compact: perhaps only its lid stood out
+            width = max(width, min(side, 1.5 * length))
+            length = max(length, width)
         self.outline = (float(turns[j]), length, width)
         self.target.move(mid)
         self.log(f"  from above: {width * 100:.1f} x {length * 100:.1f} cm, middle {moved * 100:.1f} cm from where I thought")
