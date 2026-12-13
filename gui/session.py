@@ -17,6 +17,7 @@ import threading
 import time
 import traceback
 from argparse import Namespace
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -26,6 +27,9 @@ from gui.runlog import RUNS, LoggedClient, RunLog, explain
 from robot.targets import accepted_types
 
 PX = 640
+
+
+KEY_FILE = Path("~/.config/ai_lm_navigator/openai_key").expanduser()       # outside the project folder
 
 
 class Stopped(Exception):
@@ -118,12 +122,13 @@ class _Watch:
 
 
 class Session:
-    def __init__(self, client_factory=None, runs=RUNS) -> None:
+    def __init__(self, client_factory=None, runs=RUNS, key_file=KEY_FILE) -> None:
         """`client_factory(key)` -> OpenAI-like client (tests pass a scripted one)."""
         self.live = LiveView()
         self.make_client = client_factory or self._openai
         self.needs_key = client_factory is None
-        self.key = os.getenv("OPENAI_API_KEY") or None            # memory only: never saved or logged
+        self.key_file = key_file                      # readable by this user only; never in a log
+        self.key = os.getenv("OPENAI_API_KEY") or self._saved_key()
         self.runs = runs
         self.c = None
         self.stop_flag = threading.Event()
@@ -143,7 +148,27 @@ class Session:
         from openai import OpenAI
         return OpenAI(api_key=key, max_retries=4)
 
+    def _saved_key(self) -> str | None:
+        try:
+            return self.key_file.read_text().strip() or None
+        except OSError:
+            return None
+
     # --- called by the web server -------------------------------------------------------
+    def set_key(self, key: str) -> None:
+        """Use and remember this API key; an empty one means forget it."""
+        key = key.strip()
+        if any(ch.isspace() for ch in key) or not key.isascii():
+            raise ValueError("that does not look like an API key")
+        if not key:
+            self.key_file.unlink(missing_ok=True)
+        else:
+            self.key_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.key_file.unlink(missing_ok=True)
+            with os.fdopen(os.open(self.key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
+                fh.write(key)
+        self.key = key or None
+
     def snapshot(self) -> dict:
         log = self.log
         waiting = bool(log and log.data["items"] and log.data["items"][-1].get("status") == "waiting")

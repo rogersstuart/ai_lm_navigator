@@ -30,7 +30,8 @@ Double-click **`Robot Navigator.bat`** (Windows; needs the local setup below onc
 robot (drag to aim it), press Start. The prompt log on the right shows every question sent to GPT with
 its pictures, and every answer. Runs are kept in `runs/` (log, pictures, video).
 
-The app asks for your OpenAI API key and forgets it when closed; if `OPENAI_API_KEY` is set, it uses that.
+The app asks for your OpenAI API key once and remembers it in `~/.config/ai_lm_navigator/openai_key` (readable
+only by you; "Forget key" deletes it). If `OPENAI_API_KEY` is set, it uses that instead.
 
 ## How to run locally (no Colab, no GPU box)
 

@@ -78,7 +78,7 @@ class ScriptedGPT:
 
 
 def scripted_session(runs, slow=0.0) -> Session:
-    s = Session(client_factory=lambda key: ScriptedGPT(s, slow), runs=Path(runs))
+    s = Session(client_factory=lambda key: ScriptedGPT(s, slow), runs=Path(runs), key_file=Path(runs) / "key" / "openai_key")
     return s
 
 
@@ -229,6 +229,9 @@ def test_the_key_stays_secret(base, s):
     for path in ("/api/state", "/api/room", "/api/runs"):
         assert KEY not in json.dumps(call(base, path)[1])
     assert not [p for p in s.runs.rglob("*.json") if KEY in p.read_text()]
+    assert s._saved_key() == KEY and s.key_file.stat().st_mode & 0o777 == 0o600       # remembered, privately
+    assert call(base, "/api/key", {"key": "two words"})[0] == 400 and s.key == KEY
+    assert call(base, "/api/key", {"key": ""})[0] == 200 and s.key is None and not s.key_file.exists()
     assert KEY not in explain(RuntimeError(f"bad key {KEY}"))
 
 

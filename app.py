@@ -142,7 +142,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/stop":
                 s.stop()
             elif path == "/api/key":
-                s.key = str(d["key"]).strip() or None
+                s.set_key(str(d["key"]))
             else:
                 return self._json({"error": "not found"}, 404)
         except (KeyError, TypeError, ValueError) as e:

@@ -82,7 +82,8 @@ and target, watch live, read the prompt log. Plain standard-library web server o
 page, no build step. `gui/session.py`: one thread owns the simulator; `agent.run_episode(c, args, watch)`
 streams to it. `gui/runlog.py`: `LoggedClient` wraps the OpenAI client, so the log is exactly what was
 sent. Floor plan, target markers and verdicts are for the person only and must never reach robot or GPT.
-The API key stays in memory. `tests/test_app.py` runs it all with a scripted GPT. All model-view panels
+The API key is remembered (user request) in
+`~/.config/ai_lm_navigator/openai_key`, mode 600: never in the repo, a log or an answer of the server. `tests/test_app.py` runs it all with a scripted GPT. All model-view panels
 must show the same moment.
 
 **Live view (`gui/live.py`), user rules: at least 24 fps in motion, highest render quality (never turn

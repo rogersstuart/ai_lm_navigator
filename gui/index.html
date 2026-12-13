@@ -204,9 +204,9 @@ dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
 
 <dialog id="keydlg"><form id="keyform" method="dialog">
   <h2>OpenAI API key</h2>
-  <p>The robot sends its pictures and questions to OpenAI using your key. The key is kept in memory until you close the app; it is never saved or shown in the log.</p>
+  <p>The robot sends its pictures and questions to OpenAI using your key. It is remembered on this computer, in a file only your account can read, and never shown in the log.</p>
   <input type="password" id="key" autocomplete="off" placeholder="sk-..." aria-label="OpenAI API key">
-  <div class="row"><button value="cancel" type="button" id="keycancel">Cancel</button><button value="ok" id="keyok">Use this key</button></div>
+  <div class="row"><button type="button" id="keyforget" style="margin-right:auto">Forget key</button><button value="cancel" type="button" id="keycancel">Cancel</button><button value="ok" id="keyok">Use this key</button></div>
 </form></dialog>
 <dialog id="bigdlg" class="big"></dialog>
 
@@ -661,7 +661,8 @@ function answer(item) {
 }
 
 /* ------------------------------------------------ key -------------------------------------------------- */
-$("keybtn").onclick = () => { $("key").value = ""; $("keydlg").showModal(); };
+$("keyforget").onclick = async () => { $("keydlg").close(); try { await post("/api/key", {key: ""}); } catch (e) { problem = e.message; } poll(); };
+$("keybtn").onclick = () => { $("key").value = ""; $("keyforget").hidden = !S?.has_key; $("keydlg").showModal(); };
 $("keycancel").onclick = () => { $("key").value = ""; $("keydlg").close(); };
 $("keyform").onsubmit = async () => {
   const key = $("key").value.trim(); $("key").value = "";
