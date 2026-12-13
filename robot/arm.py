@@ -32,7 +32,7 @@ GROUP = 2                                             # geom group of the robot'
 JOINTS = ("lift", "shoulder", "elbow", "yaw", "pitch", "roll")
 LOW = np.array([0.40, -1.95, -3.05, -3.00, -0.35, -1.65])
 HIGH = np.array([1.50, 1.95, 3.05, 3.00, 1.75, 1.65])
-SPEED = np.array([0.25, 1.6, 2.0, 2.5, 2.0, 2.5])     # m/s, rad/s: calm for an STS3215 (max ~5 rad/s)
+SPEED = np.array([0.25, 1.1, 1.5, 2.2, 1.8, 2.2])     # m/s, rad/s: what an STS3215 can also stop again
 # Folded for driving: upper arm across the front, forearm back under it, hand hanging down at the side.
 # High enough to swing out over any counter at once, low enough to be out of the main camera's picture.
 STOWED = np.array([1.26, -math.pi / 2, 3.05, -3.00, math.pi / 2, 0.0])

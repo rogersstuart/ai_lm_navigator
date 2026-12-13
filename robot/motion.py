@@ -84,17 +84,22 @@ def straight(grip, out, close, at, q, steps=10):
     return np.array(way)
 
 
-def timed(way, speed=1.0, settle=0.35):
-    """(path, times): the same path, sampled finely, starting and stopping gently."""
+def timed(way, speed=1.0, blend=0.50):
+    """(path, times): the same path within the servos' speed limits, starting and stopping gently and with its
+    corners rounded (over `blend` seconds). A joint cannot change its speed at once: at a sharp corner it
+    would fall behind, and that feels just like running into something."""
     way = np.atleast_2d(way)
-    legs = np.maximum(np.abs(np.diff(way, axis=0)) / (arm.SPEED * speed), 0).max(1)
+    legs = (np.abs(np.diff(way, axis=0)) / (arm.SPEED * speed)).max(1) if len(way) > 1 else np.zeros(0)
     at = np.r_[0.0, np.cumsum(legs)]
     if at[-1] < 1e-3:
         return way[-1:], np.zeros(1)
-    u = np.linspace(0, 1, max(8, int(at[-1] / 0.05)))
-    ease = min(0.5, settle / at[-1])                  # trapezoidal speed along the path
-    s = np.where(u < ease, u ** 2 / (2 * ease), np.where(u > 1 - ease, 1 - ease - (1 - u) ** 2 / (2 * ease), u - ease / 2))
-    s = s / s[-1]
-    total = at[-1] / (1 - ease / 1.0 + 1e-9) if ease < 0.5 else 2 * at[-1]
-    fine = np.array([np.interp(s * at[-1], at, way[:, k]) for k in range(6)]).T
-    return fine, u * total
+    dt = 0.02
+    n = max(3, int(round(blend / dt)) | 1)
+    t = np.arange(0, at[-1] + dt, dt)
+    fine = np.array([np.interp(t, at, way[:, k]) for k in range(6)]).T
+    fine = np.vstack([np.repeat(way[:1], n, 0), fine, np.repeat(way[-1:], n, 0)])
+    kernel = np.hanning(n + 2)[1:-1]
+    kernel /= kernel.sum()
+    smooth = np.array([np.convolve(fine[:, k], kernel, "valid") for k in range(6)]).T
+    smooth[0], smooth[-1] = way[0], way[-1]
+    return smooth, np.arange(len(smooth)) * dt

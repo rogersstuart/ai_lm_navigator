@@ -663,19 +663,25 @@ class Grabber:
     def _take(self, options) -> str:
         """Go through the ways to take hold until one has a free path. "held", "missed" or "blocked"."""
         g, at = grasps(self.thing), self._at()
-        for o in options[:8]:
+        for o in options[:5]:
             if not self._arm_to(o.q_before, o.gap, "reaching for it"):
                 continue
             grip, out, close = g.grip[o.grasp], g.out[o.grasp], g.close[o.grasp]
             now = self.c.arm()["q"]
             ahead = to_map(arm.forward(now)["grip"], at)
-            last = motion.straight(np.array([ahead, grip]), out, close, at, now)
-            if last is None:
-                continue
-            path, times = motion.timed(last, 0.6)
-            if self._run(path, times, "closing in", seconds=0.2, give=0.8)["stopped"] is not None:
+            inside = False
+            for aside in (0.0, 0.018, -0.018):        # a fingertip on its rim? feel a little to either side
+                shift = aside * close
+                last = motion.straight(np.array([ahead + shift, grip + shift]), out, close, at, now)
+                if last is None:
+                    continue
+                path, times = motion.timed(last, 0.6)
+                if self._run(path, times, "closing in", seconds=0.2, give=0.8)["stopped"] is None:
+                    inside, grip = True, grip + shift
+                    break
                 self.log("  touched something on the way in; backing off")
                 self._retreat(path)
+            if not inside:
                 continue
             self._run(None, None, "closing the hand", open=0.0, seconds=0.9)
             here = self.c.arm()["q"]
