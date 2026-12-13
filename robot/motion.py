@@ -22,7 +22,10 @@ def path(space, start, goal, at, gap=0.0, seconds=1.5, margin=MARGIN):
     ou.setLogLevel(ou.LOG_ERROR)
     start, goal = np.clip(start, arm.LOW, arm.HIGH), np.clip(goal, arm.LOW, arm.HIGH)
     # If it starts out closer to something than the margin, it may stay that close -- not go closer.
-    need = min(margin, float(room(space, start, at, gap)) - 0.003, float(room(space, goal, at, gap)) - 0.003)
+    there = float(room(space, goal, at, gap))
+    if there < 0:
+        return None                                   # the goal itself is in something
+    need = min(margin, float(room(space, start, at, gap)) - 0.003, there - 0.003)
 
     def free(qs):
         return room(space, qs, at, gap) > need

@@ -60,7 +60,8 @@ def test_the_arm_finds_its_way_round_an_obstacle():
     assert way is not None
     fine = np.vstack([np.linspace(p, q, 40) for p, q in zip(way, way[1:])])
     assert stand.room(s, fine, at, 0.0).min() > -0.004
-    _wall(s, -0.03, -1, 0.03, 1.4, 0.3, 1.64)         # up to the ceiling: no way, and it says so
+    for box in ((0.08, 0.1, 0.12, 0.7), (0.44, 0.1, 0.48, 0.7), (0.08, 0.66, 0.48, 0.7), (0.08, 0.1, 0.48, 0.14)):
+        _wall(s, *box, 0.3, 1.64)                     # the goal fenced in on all sides: it says so
     assert motion.path(s, a, b, at, seconds=1) is None
 
 
