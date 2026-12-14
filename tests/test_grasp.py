@@ -65,23 +65,35 @@ def test_the_arm_finds_its_way_round_an_obstacle():
     assert motion.path(s, a, b, at, seconds=1) is None
 
 
-def test_stereo_gives_true_distances(c):
-    """Two pictures from the moving hand against the simulator's depth, around things on a counter."""
-    mug = next(o for o in c.objects if o["type"] == "Mug")
-    c.reset(start=(0.1, -0.9, drills._facing((0.1, -0.9), mug["pos"])))
-    pics = []
+def _stereo_error(c):
+    """(share of the picture measured, median error in metres) of two pictures from the moving hand."""
+    pics, true = [], None
     for x in (-0.09, 0.09):
         q = arm.inverse([x, 0.34, 1.2], np.array([0, .93, -.37]), [1.0, 0, 0])[0]
         q = q[~np.isnan(q[:, 0])]
         now = c.arm()["q"]
         c.move_arm(*motion.timed(np.array([now, q[np.argmin(np.abs(q - now).max(1))]])), seconds=0.5)
         at = (c.x, c.z, c.yaw)
-        p, f, u = c.hand_camera()
-        pics.append((c.hand_image().copy(), stand.to_map(p, at), stand.to_map(f, at, False), stand.to_map(u, at, False)))
+        believed, real = ([stand.to_map(v, at, i == 0) for i, v in enumerate(cam)]
+                          for cam in (c.hand_camera(), arm.camera(c.real_arm()["q"])))
+        pics.append((c.hand_image().copy(), *believed))
+        true = c.camera.true_depth(*real) if true is None else true
     d = stereo.depth(pics[0][0], pics[1][0], pics[0][1:], pics[1][1:])
-    true = c.camera.true_depth(*pics[0][1:])
     ok = np.isfinite(d) & (true < 1.6) & (true > 0.4)
-    assert ok.mean() > 0.04 and np.median(np.abs(d - true)[ok]) < 0.02, (ok.mean(), np.median(np.abs(d - true)[ok]))
+    return ok.mean(), np.median(np.abs(d - true)[ok])
+
+
+def test_stereo_gives_true_distances(c):
+    """Two pictures from the moving hand against the simulator's depth, around things on a counter. Also with
+    play in the joints: the pictures themselves show how the camera was turned (stereo.level)."""
+    mug = next(o for o in c.objects if o["type"] == "Mug")
+    for loose, most in ((None, 0.01), (1, 0.017), (2, 0.017)):
+        c.reset(start=(0.1, -0.9, drills._facing((0.1, -0.9), mug["pos"])))
+        c.loosen(loose)
+        share, off = _stereo_error(c)
+        c.loosen(None)
+        print(f"     play {loose}: stereo off by {off * 100:.1f} cm")
+        assert share > 0.04 and off < most, (loose, share, off)
 
 
 def _grabber(c, kind, at):

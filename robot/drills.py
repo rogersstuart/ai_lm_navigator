@@ -294,12 +294,12 @@ def main() -> None:
                          "and the arm's joints have some play (arm)")
     ap.add_argument("--once", action="store_true", help="no second try after a failed grab")
     ap.add_argument("--landmark", action="store_true", help="correct the robot's position by the target")
-    ap.add_argument("--no-tof", action="store_true", help="take the time-of-flight sensor off the hand")
+    ap.add_argument("--tof", action="store_true", help="put a time-of-flight distance sensor in the hand")
     ap.add_argument("-v", action="store_true", help="print what the robot says (for failures)")
     args = ap.parse_args()
     c, done = None, []
     REAL["on"], RETRY["n"] = args.real, 0 if args.once else 1
-    MujocoController.has_tof = not args.no_tof
+    MujocoController.has_tof = args.tof
     from robot.grasp import Grabber
     Grabber.LANDMARK = args.landmark
     for room in args.rooms:

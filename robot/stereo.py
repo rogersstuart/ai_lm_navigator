@@ -26,6 +26,8 @@ def depth(left, right, pose_left, pose_right, near: float = 0.25, fov=90.0) -> n
     turn = K @ axes[0] @ axes[1].T @ np.linalg.inv(K)
     right = cv2.warpPerspective(np.ascontiguousarray(right), turn, right.shape[1::-1], borderMode=cv2.BORDER_REPLICATE)
     a, b = (cv2.cvtColor(np.ascontiguousarray(p), cv2.COLOR_RGB2GRAY) for p in (left, right))
+    if LEVEL:
+        b = level(a, b, f, baseline)
     count = int(np.ceil(f * baseline / near / 16)) * 16
     count = min(count, 16 * (a.shape[1] // 32))
     size = 7
@@ -38,6 +40,49 @@ def depth(left, right, pose_left, pose_right, near: float = 0.25, fov=90.0) -> n
     texture = cv2.boxFilter(np.abs(cv2.Sobel(a, cv2.CV_32F, 1, 0)), -1, (size, size))
     with np.errstate(divide="ignore"):
         return np.where((d > 1.0) & (texture > 12), f * baseline / d, np.nan)
+
+
+LEVEL = True
+PLAY = np.array([np.radians(0.4)] * 3 + [0.004] * 2)  # how much a cheap arm may be off: nod, roll, turn; up, forward (m)
+
+
+def level(a, b, f, baseline, least=40):
+    """Cheap servos have some play, so the second camera is turned a few tenths of a degree and moved a few
+    millimetres from where the encoders say; a third of a degree to the side already makes everything 2 cm too near or
+    far. The pictures themselves show it: were it all exact, every point would be at the SAME HEIGHT in both. How the
+    heights differ over a wide picture -- everywhere alike, sloping, up in opposite corners, more for near things -- tells
+    a nod from a roll, a turn and a shift. A small bundle adjustment: find all five, none further off than such an
+    arm can be, and take the turning out of `b`. Returns `b`, unchanged if there is too little to go by."""
+    sift = cv2.SIFT_create(2500, contrastThreshold=0.01)
+    (ka, da), (kb, db) = sift.detectAndCompute(a, None), sift.detectAndCompute(b, None)
+    if da is None or db is None or len(ka) < least or len(kb) < least:
+        return b
+    two = [m for m in cv2.BFMatcher().knnMatch(da, db, k=2) if len(m) == 2]
+    good = [m for m, n in two if m.distance < 0.75 * n.distance]
+    if len(good) < least:
+        return b
+    h, w = a.shape
+    p = (np.array([ka[m.queryIdx].pt for m in good]) - (w / 2, h / 2)) / f
+    q = (np.array([kb[m.trainIdx].pt for m in good]) - (w / 2, h / 2)) / f
+    ok = (np.abs(q[:, 1] - p[:, 1]) < 0.03) & (p[:, 0] - q[:, 0] > -0.01) & (p[:, 0] - q[:, 0] < baseline / 0.2)
+    p, q = p[ok], q[ok]
+    if len(p) < least:
+        return b
+    x, y, up = q[:, 0], q[:, 1], q[:, 1] - p[:, 1]
+    k, weight = np.zeros(5), np.ones(len(p))
+    for _ in range(10):
+        near = np.clip((p[:, 0] - x + (1 + x ** 2) * k[2]) / baseline, 0.1, 5)       # 1 / distance
+        X = np.stack([1 + y ** 2, x, x * y, near, y * near], 1)
+        sharp = 0.4 / f                               # how exactly a point can be found in a picture
+        W = np.sqrt(weight)[:, None] / sharp
+        k = np.linalg.lstsq(np.vstack([X * W, np.diag(1 / PLAY)]), np.concatenate([up * W[:, 0], np.zeros(5)]), rcond=None)[0]
+        off = (up - X @ k) / sharp
+        weight = 1 / (1 + (off / 2) ** 2) ** 2        # (wrong matches count for nothing)
+    if (np.abs(off) < 2.5).sum() < least or (np.abs(k) > 3.5 * PLAY).any():
+        return b
+    K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1.0]])
+    turn, _ = cv2.Rodrigues(np.array([k[0] + k[3] * np.median(near), -k[2], -k[1]]))
+    return cv2.warpPerspective(b, K @ turn @ np.linalg.inv(K), (w, h), borderMode=cv2.BORDER_REPLICATE)
 
 
 def fit(net, true, weight=None, rounds=6):

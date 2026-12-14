@@ -365,7 +365,9 @@ class MujocoController:
     _play, _loose = np.zeros(6), None                 # see `loosen`
     on_step = None                                    # called with the true (x, z, yaw) after every turn or move: for
     #                                                   simulated wheel encoders, which count all the time
-    has_tof, _tof_rng = True, np.random.default_rng(0)
+    # A distance sensor in the hand made no difference (135 grabs with realistic hardware: 104 with it, 110 without), so
+    # the robot has none. `python -m robot.drills grab ... --tof` puts it back.
+    has_tof, _tof_rng = False, np.random.default_rng(0)
 
     def _fold_arm(self):
         for name, v in zip(JOINTS, STOWED):
