@@ -43,6 +43,7 @@ class Grabber:
     # Use the target to take drift out of the robot's own position? Tried: 35 of 45 grabs with it, 40 without. Encoders
     # and a gyro drift only ~1 cm on the way to a table, less than one such sighting is off.
     LANDMARK = False
+    ARM_FROM = 1.05                                   # metres: farther away than it can reach, the arm stays folded
     TRIES = 8                                         # standing places
 
     def __init__(self, c, sensor, follower, recorder, dbg=None, log=print) -> None:
@@ -58,6 +59,9 @@ class Grabber:
         self.bumps = np.zeros((0, 3))                 # where the arm ran into something unseen
         self.been: list = []                          # where the robot has stood
         self.touched = False                          # the hand ran into something while closing in
+        self.by_head = math.inf                       # from how near the cameras on the head measured it
+        self.in_vain = 0                              # how often measuring on the way failed in a row
+        self.passing: list = []                       # pictures of the target taken while walking
         self.seen_from: list = []                     # see step_back
         self.looked: list = []                        # where it has looked for a way round from
 
@@ -232,6 +236,16 @@ class Grabber:
         self._take_head_view()                        # (before the arm gets into the picture)
         flat = math.hypot(t.line[0], t.line[1])
         guess = float(np.clip(det.distance / flat, 0.6, 5.0)) if det is not None else None
+        if guess is not None and guess * flat > self.ARM_FROM:
+            # Too far to reach it anyway: the depth model's rough distance will do to set out. On the way the fixed
+            # camera measures it (_measure_walking); unfolding the arm for that would only cost time.
+            t.p, t.slack, t.unsure = t.at(guess), 0.35 * guess, True
+            if self._measure_walking(0.5 * guess, 2.0 * guess):
+                t.slack = 0.03 + 0.05 * t.distance
+            else:
+                self.log(f"  about {guess * flat:.1f} m away: walking nearer before measuring it")
+            self._know()
+            return True
         for near, far in ([(0.55 * guess, 1.8 * guess)] if guess else []) + [(0.6, 5.0)]:
             if self._measure(near, far):
                 t.slack = 0.03 + 0.05 * t.distance
@@ -244,7 +258,7 @@ class Grabber:
         self._know()
         return True
 
-    def _stations(self, distance: float) -> list:
+    def _stations(self, distance: float, space) -> list:
         """Joint poses from which to photograph the target, the hand in front of the robot. The first two look
         the same way, one to the right of the other: a stereo pair. The others are higher and lower."""
         t, at = self.target, self._at()
@@ -264,25 +278,33 @@ class Grabber:
                     s = arm.inverse(grip, look, np.array([look[1], -look[0], 0.0]) / math.hypot(look[0], look[1]))[0]
                     s = s[~np.isnan(s[:, 0])]
                     s = s[arm.self_clearance(s) > 0.01] if len(s) else s
+                    s = s[room(space, s, at, 0.0) > 0.005] if len(s) else s      # (don't even try to go into something)
                     if len(s):
                         last = out[-1] if out else self.c.arm()["q"]
                         out.append(s[np.argmin(np.abs(s - last).max(1))])
                     elif k < 2:
                         break
                 else:
-                    if room(self._here(), np.array(out[:2]), at, 0.0).min() > 0.005:
-                        return out
+                    return out
         return out
 
     def _measure(self, near: float, far: float, pushed: float = 0.0) -> bool:
         """Photograph the target from several places and work out its distance, which is somewhere in
         `near`..`far` along the line of sight. `pushed`: it may have moved aside by so much. The first two
         pictures also show, in stereo, what is around it."""
+        if not pushed and self.target.p is not None and self._away() > self.ARM_FROM - 0.2 * self.target.unsure:
+            if self._measure_walking(near, far):
+                self.in_vain = 0
+                return True
+            self.in_vain += 1
+            if self.in_vain < 2:
+                return False
+            self.in_vain = 0                          # twice now: better to stop and use the arm than to wander about
         t, shots, pair, echoes = self.target, [], [], []
         before = t.p, t.ref, t.evidence, t.unsure
         known = t.p is not None and not t.unsure
         here = self._here()
-        for k, q in enumerate(self._stations(t.distance if t.p is not None else (near + far) / 2)):
+        for k, q in enumerate(self._stations(t.distance if t.p is not None else (near + far) / 2, here)):
             if self._arm_to(q, 0.0, "measuring: pictures from several places", here):
                 shots.append(self._shot(near, far))
                 echoes += self._echo()
@@ -370,6 +392,54 @@ class Grabber:
                 out.append((d, d))
         return out
 
+    def _measure_walking(self, near, far) -> bool:
+        """The same without the arm: the pictures the fixed camera took of the target while the robot walked are from
+        several places, too."""
+        t = self.target
+        self._take_head_view()
+        d = self._stereo_distance(near, far) if self.views and self.views[-1][5] is not None else None
+        if d is not None:                             # both cameras on the head see it
+            t.p, t.unsure = t.at(d + 0.25 * float((t.box[2] - t.box[0]) * d / t.ref.f)), False
+            self.by_head = self._away()
+            self.log(f"  measured with the cameras on the head: {self.by_head:.2f} m away")
+            return True
+        ok = len(self.passing) >= 3 and t.measure(self.passing[-6:], near, far)
+        if ok:
+            self.log(f"  measured while walking: {self._away():.2f} m away (match {t.quality:.2f})")
+        else:
+            self.log(f"  not measured on the way ({len(self.passing)} pictures)")
+        return ok
+
+    def _watching(self, walk):
+        """Do `walk()`, and take a picture of the target with the fixed camera every few steps, if it is in view."""
+        step = self.recorder.step
+
+        def watched(c, action, **kw):
+            e = step(c, action, **kw)
+            t = self.target
+            pos, fwd, up = self._head_axes()
+            if action == "MoveAhead" and t.p is not None and all(np.linalg.norm(pos - s.pos) > 0.12 for s in self.passing):
+                right, seen = np.cross(fwd, up), []
+                for d in (max(t.distance - t.slack, 0.2), t.distance, t.distance + t.slack):
+                    v = t.at(d) - pos
+                    if v @ fwd < 0.25:
+                        return e
+                    r = 0.8 * max(t.box[2:] - t.box[:2]) / t.ref.f * d / (v @ fwd) / 2
+                    x, y = 0.5 + v @ right / (v @ fwd) / 2, 0.5 - v @ up / (v @ fwd) / 2
+                    seen += [(x - r, y - r), (x + r, y + r)]
+                lo, hi = np.min(seen, 0), np.max(seen, 0)
+                if lo.min() > 0 and hi.max() < 1:
+                    half = float(np.clip((hi - lo).max() / 2, 0.06, 0.5))
+                    x, y = np.clip((lo + hi) / 2, half, 1 - half)
+                    win = (x - half, y - half, x + half, y + half)
+                    self.passing.append(Shot.make(self.c.zoom_image(win), pos, fwd, up, win))
+            return e
+        self.recorder.step = watched
+        try:
+            return walk()
+        finally:
+            self.recorder.step = step
+
     def _stereo_distance(self, near, far) -> float | None:
         """Follow the line of sight through the newest stereo picture until it meets a surface."""
         depth, pos, fwd, up, own, trust = self.views[-1]
@@ -447,6 +517,13 @@ class Grabber:
         if raw is not None:
             pos, fwd, up = self._head_axes()
             frame = self.c.last_event.frame
+            right = self.c.head_right_image() if getattr(self.c, "HEAD_PAIR", 0) else None
+            if right is not None:                     # two cameras on the head: true distances
+                aside = self.c.HEAD_PAIR * np.cross(fwd, up)
+                both = stereo.merge(raw(frame), stereo.depth(frame, right, (pos, fwd, up), (pos + aside, fwd, up), near=0.45))
+                if both is not None:
+                    self.views.append((both[0], pos, fwd, up, self._own_arm(pos, fwd, up, frame.shape[:2]), both[1]))
+                    return
             self.views.append((raw(frame), pos, fwd, up, self._own_arm(pos, fwd, up, frame.shape[:2]), None))
 
     def _scale(self, depth, pos, fwd, up, own) -> float | None:
@@ -553,8 +630,8 @@ class Grabber:
         walk = self.follower.planner.distances(self._at()[:2])
         col, row = self.follower.grid.world_to_cell(*at[:2])
         # If the way turns out much longer than it looked, stop: another side may be nearer now.
-        self.follower.goto(tuple(at[:2]), max_actions=70, log=False, arrive_m=0.06, floor=True,
-                           max_travel=1.3 * min(float(walk[row, col]), 8.0) + 0.4)
+        self._watching(lambda: self.follower.goto(tuple(at[:2]), max_actions=70, log=False, arrive_m=0.06, floor=True,
+                                                  max_travel=1.3 * min(float(walk[row, col]), 8.0) + 0.4))
         rest = math.dist(self._at()[:2], at[:2])
         if 0.04 < rest < 0.50:
             self._turn_to(at[:2])
@@ -594,12 +671,14 @@ class Grabber:
         self._stow()
         self.dbg.update(status="walking nearer for a better look", goal=tuple(at[:2]))
         before = self.recorder.path_len
-        self.follower.goto(tuple(at[:2]), max_actions=40, log=False, arrive_m=0.75, floor=True)
+        self._watching(lambda: self.follower.goto(tuple(at[:2]), max_actions=40, log=False, arrive_m=0.75, floor=True))
         if self.recorder.path_len - before < 0.2:
-            self.follower.goto(tuple(at[:2]), max_actions=40, log=False, arrive_m=0.3, floor=True)
+            self._watching(lambda: self.follower.goto(tuple(at[:2]), max_actions=40, log=False, arrive_m=0.3, floor=True))
         self._turn_to(self.thing.p)
         t = self.target
-        if self._measure(max(t.distance - t.slack, 0.2), t.distance + t.slack):
+        near, far = max(t.distance - t.slack, 0.2), t.distance + t.slack
+        pair = getattr(self.c, "HEAD_PAIR", 0)        # (then there is no need to unfold the arm yet)
+        if (pair and self._measure_walking(near, far)) or self._measure(near, far):
             t.slack = min(t.slack, 0.03 + 0.04 * self._away())
         self._know()
 
@@ -751,7 +830,7 @@ class Grabber:
         mid = (lo[i] + hi[i]) / 2 * np.array([math.cos(turns[i]), math.sin(turns[i])]) \
             + (lo[j] + hi[j]) / 2 * np.array([math.cos(turns[j]), math.sin(turns[j])])
         moved = math.dist(mid, t.p[:2])
-        if width < 0.008 or not 0.45 * side < length < max(1.9 * side, 0.14) or moved > max(0.05, 0.4 * length):
+        if width < 0.008 or not 0.6 * side < length < max(1.9 * side, 0.14) or moved > max(0.05, 0.4 * length):
             self.log(f"  its outline from above is unclear ({width * 100:.0f} cm wide, {moved * 100:.0f} cm aside); ignoring it")
             return
         if length < 1.5 * width:                      # something compact: perhaps only its lid stood out
@@ -803,17 +882,24 @@ class Grabber:
                 self._know()
                 continue
             self._turn_to(self.thing.p)
-            self._take_head_view()
             t = self.target
-            if self._measure(max(t.distance - t.slack, 0.2), t.distance + t.slack):
+            at_once = self.by_head < 1.7              # known well enough to look at it from right above
+            if at_once:
+                t.slack = 0.05
+                self._know()
+                self._look_down()
+                if self.outline is None and self._measure(t.distance - t.slack, t.distance + t.slack):
+                    self._know()                      # (not clear from above: now the arm's way of measuring)
+            elif self._measure(max(t.distance - t.slack, 0.2), t.distance + t.slack):
                 t.slack = 0.03 + 0.02 * self._away()
             elif t.slack > 0.16:
                 self.log("  cannot make it out from here")
                 self.tried.append(self._at()[:2])
                 self._know()
                 continue
-            self._know()
-            self._look_down()
+            if not at_once:
+                self._know()
+                self._look_down()
             options = self._settle()
             if not options:
                 if self.outline is not None and self.thing.width + 0.008 > arm.OPENING:
@@ -833,7 +919,7 @@ class Grabber:
             if misses >= 3:
                 break
             if got == "missed" or self.touched:       # it may have been nudged: find it again
-                self.outline = None
+                self.outline, self.by_head = None, math.inf
                 if not (self._measure(0, 0, pushed=0.06) or self._measure(0, 0, pushed=0.16)):
                     lost += 1
                     if lost >= 2:                     # reaching for where it was does not help

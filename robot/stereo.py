@@ -85,6 +85,41 @@ def level(a, b, f, baseline, least=40):
     return cv2.warpPerspective(b, K @ turn @ np.linalg.inv(K), (w, h), borderMode=cv2.BORDER_REPLICATE)
 
 
+def passing(now, before, tolerance=3.0):
+    """True distances at single points of a picture from where the SAME camera stood earlier (the robot walked in
+    between): triangulation. `now`, `before` = (rgb, pos, fwd, up), square pictures of 90 degrees. Returns metres
+    like `depth`, NaN nearly everywhere."""
+    f = now[0].shape[1] / 2
+    n = now[0].shape[1]
+    out = np.full((n, n), np.nan, np.float32)
+    sift = cv2.SIFT_create(3000, contrastThreshold=0.01)
+    grey = [cv2.cvtColor(np.ascontiguousarray(v[0]), cv2.COLOR_RGB2GRAY) for v in (now, before)]
+    (ka, da), (kb, db) = (sift.detectAndCompute(g, None) for g in grey)
+    if da is None or db is None or len(kb) < 2:
+        return out
+    good = [m for m, o in (q for q in cv2.BFMatcher().knnMatch(da, db, k=2) if len(q) == 2) if m.distance < 0.75 * o.distance]
+    if not good:
+        return out
+    p, q = np.array([ka[m.queryIdx].pt for m in good]), np.array([kb[m.trainIdx].pt for m in good])
+
+    def rays(uv, v):
+        right = np.cross(v[2], v[3])
+        return v[2] + ((uv[:, :1] - n / 2) / f) * right - ((uv[:, 1:] - n / 2) / f) * np.asarray(v[3])
+    a, b, step = rays(p, now), rays(q, before), np.asarray(before[1]) - now[1]
+    # The point on ray a nearest to ray b, and how far it would then be off in the older picture.
+    aa, bb, ab = (a * a).sum(1), (b * b).sum(1), (a * b).sum(1)
+    z = (bb * (a @ step) - ab * (b @ step)) / np.maximum(aa * bb - ab ** 2, 1e-9)
+    at = a * z[:, None] - step
+    w = at @ np.asarray(before[2])
+    u = n / 2 + f * (at @ np.cross(before[2], before[3])) / np.maximum(w, 1e-6)
+    v = n / 2 - f * (at @ np.asarray(before[3])) / np.maximum(w, 1e-6)
+    wide = np.sqrt(np.maximum(1 - ab ** 2 / (aa * bb), 0))            # the angle between both rays (its sine)
+    ok = (z > 0.2) & (z < 4) & (w > 0.1) & (np.hypot(u - q[:, 0], v - q[:, 1]) < tolerance) & (wide > 0.04)
+    for (x, y), d in zip(p[ok].astype(int), z[ok]):
+        out[max(y - 2, 0):y + 3, max(x - 2, 0):x + 3] = d
+    return out
+
+
 def fit(net, true, weight=None, rounds=6):
     """(a, b) so that 1 / (a / net + b) agrees with the `true` depths (arrays of the same length); outliers
     (edges, wrong matches) are weeded out. None if there is too little to go by."""

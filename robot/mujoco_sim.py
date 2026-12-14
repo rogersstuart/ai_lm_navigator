@@ -341,6 +341,22 @@ class MujocoController:
             self.on_photo()
         return self.camera.rgb_part(*self._axes(), window)
 
+    HEAD_PAIR = 0.12                                  # metres from the main camera to a second one on its right (0 = none)
+    _PAIR_TURN = np.radians([0.04, -0.05, 0.03])      # what calibrating the pair leaves; the robot does not know it
+
+    def head_right_image(self) -> np.ndarray | None:
+        """The picture of the second camera on the head. Both are bolted to one bar: calibrated once, for good."""
+        if not self.HEAD_PAIR:
+            return None
+        eye, fwd, up = self._axes()
+        right = np.cross(fwd, up)
+        nod, turn, roll = self._PAIR_TURN
+        fwd2 = fwd + nod * up + turn * right
+        fwd2 /= np.linalg.norm(fwd2)
+        up2 = up - nod * fwd + roll * right
+        up2 -= (up2 @ fwd2) * fwd2
+        return self.camera.rgb(eye + self.HEAD_PAIR * right, fwd2, up2 / np.linalg.norm(up2))
+
     def _sees(self, o, eye, fwd, up) -> bool:
         """Is any sampled point of the object in frame with nothing solid in front of it?"""
         group = np.array([g == VISUAL_GROUP for g in range(6)], np.uint8)
