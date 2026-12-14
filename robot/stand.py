@@ -51,11 +51,19 @@ class Grasps:
 
 def grasps(t: Thing) -> Grasps:
     rows = []
-    long = t.angle is not None and t.length is not None and t.length > 1.35 * t.width
+    oblong = t.angle is not None and t.length is not None and t.length > 1.35 * t.width
+    # Only what does not fit into the hand lengthwise dictates how to turn it. (From above, an upright salt shaker
+    # easily looks oblong: part of its side is in view. Taking that at its word left hardly any way to hold it.)
+    long = oblong and t.length + 0.015 > arm.OPENING
     top = t.p[2] + t.height / 2
 
     def add(out, close, z, cost):
-        rows.append((np.array([t.p[0], t.p[1], z]), out, close, min(arm.OPENING, t.width + SPARE), cost))
+        wide = t.width
+        if oblong and not long:                       # as wide as it is in the direction the fingers close in
+            along = abs(close[0] * math.cos(t.angle) + close[1] * math.sin(t.angle))
+            wide = max(t.width, t.length * along)
+            cost += 0.3 * along
+        rows.append((np.array([t.p[0], t.p[1], z]), out, close, min(arm.OPENING, wide + SPARE), cost))
     if t.width + 0.008 <= arm.OPENING:
         # From above. Hold it as low as the fingers reach, but never touch the table.
         z = max(t.table + TIP + 0.004, min(t.p[2], top - 0.02), top - arm.FINGER + 0.035)

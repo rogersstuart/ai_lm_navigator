@@ -45,3 +45,41 @@ class Odometry:
         dth = (dth_true * (1.0 + self.ab) + self.gyro_bias
                + self.rng.normal(0.0, self.an * abs(dth_true)))
         return d, dth
+
+
+class WheelsAndImu:
+    """Wheel encoders plus a small IMU chip (gyro + accelerometer), as a cheap real robot would have them.
+
+    Distance comes from the wheels: exact counts, but the wheel size is known to half a percent only and tyres slip
+    a little. Turning comes from the gyro, which does not care about slip. Its own errors: a scale error, and a
+    bias that creeps with TIME, not with distance; whenever the robot stands still the bias is measured afresh, so
+    what is left of it is small. The accelerometer is not used for position (integrated twice, its errors reach
+    metres within a minute); it is what tells a bump from driving on, so that wheels spinning against a table do
+    not count as distance -- here a blocked move simply counts as none. Same interface as Odometry."""
+
+    SPEED, TURN = 0.45, 75.0                          # m/s and deg/s (gui/live.py), to know how long a move takes
+
+    def __init__(self, wheel_scale: float = 0.005, slip: float = 0.01, gyro_scale: float = 0.005,
+                 gyro_bias: float = 0.03, seed: int | None = 0) -> None:
+        self.rng = np.random.default_rng(seed)
+        self.wheel = 1.0 + self.rng.normal(0.0, wheel_scale)       # calibration errors: the same all along
+        self.gyro = 1.0 + self.rng.normal(0.0, gyro_scale)
+        self.slip, self.bias = slip, gyro_bias        # share of each move; deg/s left after standing still
+        self.dn, self.an = slip, gyro_scale           # (what Localizer needs to weigh visual odometry against it)
+        self.prev: tuple[float, float, float] | None = None
+
+    def delta(self, x: float, z: float, yaw_deg: float):
+        if self.prev is None:
+            self.prev = (x, z, yaw_deg)
+            return 0.0, 0.0
+        px, pz, pyaw = self.prev
+        self.prev = (x, z, yaw_deg)
+        turned = _wrap_deg(yaw_deg - pyaw)
+        mid = math.radians(pyaw + turned / 2)         # (as the estimate does it: along the mean heading)
+        moved = (x - px) * math.sin(mid) + (z - pz) * math.cos(mid)
+        if moved == 0.0 and turned == 0.0:
+            return 0.0, 0.0
+        seconds = abs(moved) / self.SPEED + abs(turned) / self.TURN
+        d = moved * self.wheel + self.rng.normal(0.0, self.slip * abs(moved))
+        dth = turned * self.gyro + self.rng.normal(0.0, self.bias) * seconds
+        return d, math.radians(dth)

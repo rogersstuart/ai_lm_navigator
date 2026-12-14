@@ -121,6 +121,31 @@ class Target:
         shift = np.array([xy[0] - self.p[0], xy[1] - self.p[1], 0.0])
         self.ref, self.p = replace(self.ref, pos=self.ref.pos + shift), self.p + shift
 
+    # --- second opinion: the time-of-flight sensor ---------------------------------------------
+    def echo_says(self, readings, distance) -> int:
+        """Could the thing be at this `distance`? `readings`: [(pos, fwd, up, zones, fov)] of the sensor in the hand,
+        from different places. Above 0: so many of them have an echo where its front would be. Below 0: so many look
+        right through where it would be. (Too coarse to aim by, but it can't be fooled by look-alikes.)"""
+        p, yes, no = self.at(distance), 0, 0
+        wide = float(min(self.box[2:] - self.box[:2])) * distance / self.ref.f
+        for pos, fwd, up, zones, fov in readings:
+            v, n, t = p - pos, zones.shape[0], math.tan(math.radians(fov / 2))
+            z = v @ fwd
+            if not 0.12 < z < 1.3:
+                continue
+            j, i = ((1 + v @ np.cross(fwd, up) / z / t) / 2 * n, (1 - v @ up / z / t) / 2 * n)
+            if not (0 <= i < n and 0 <= j < n):
+                continue
+            z = zones[int(i), int(j)] - z             # > 0: the echo comes from behind its middle
+            if not np.isfinite(z):
+                continue
+            blur = 0.015 + 0.04 * (v @ fwd)
+            if z > wide / 2 + blur + 0.03:
+                no += 1
+            elif z > -wide / 2 - blur:
+                yes += 1                              # (nearer still: something is in the way; says nothing)
+        return yes if yes > no else -no
+
     # --- distance ------------------------------------------------------------------
     def agreement(self, shots, point, grid=None, patch=None, ref=None) -> float:
         """-1..1: how well the original picture and `shots` agree that the thing is at `point`."""

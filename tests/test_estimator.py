@@ -66,8 +66,24 @@ def test_yaw_covariance_grows_on_straight_runs():
     assert np.allclose(e.P, e.P.T)        # covariance stays symmetric
 
 
+def test_wheels_and_imu_drift_little_but_do_drift():
+    from robot.odometry import WheelsAndImu
+    off = []
+    for seed in range(40):
+        path = _gt_path()
+        odom, ekf = WheelsAndImu(seed=seed), EKF(*path[0])
+        odom.delta(*path[0])
+        for p in path[1:]:
+            ekf.predict(*odom.delta(*p))
+        x, z, yaw = ekf.pose()
+        off.append((math.hypot(x - path[-1][0], z - path[-1][1]), abs((yaw - path[-1][2] + 180) % 360 - 180)))
+    far, turned = zip(*off)
+    assert 0.002 < sorted(far)[20] < 0.06 and max(turned) < 4.0, (sorted(far)[20], max(turned))
+
+
 if __name__ == "__main__":
     test_perfect_odometry_reconstructs_truth()
     test_noise_causes_bounded_drift()
     test_yaw_covariance_grows_on_straight_runs()
+    test_wheels_and_imu_drift_little_but_do_drift()
     print("OK: all estimator tests pass")

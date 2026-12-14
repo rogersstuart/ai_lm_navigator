@@ -163,17 +163,20 @@ def make_object_source(name: str, model: str | None = None):
     return VLMObjects(model=model) if name == "vlm" else ThorObjects()
 
 
-def make_localizer(controller, enabled: bool, noise: float = 0.03, vo: bool = False):
+def make_localizer(controller, enabled, noise: float = 0.03, vo: bool = False):
     """Build an EKF localizer seeded at the agent's start pose, or None for ground-truth pose.
+    `enabled`: True, or {"seed": n} for the more realistic wheels + gyro model (odometry.WheelsAndImu).
     With vo=True, fuse monocular visual odometry to curb wheel-slip + gyro-bias drift."""
     if not enabled:
         return None
+    from robot.odometry import WheelsAndImu
     from robot.estimator import EKF
     from robot.localizer import Localizer
     from robot.odometry import Odometry
     ag = controller.last_event.metadata["agent"]
     x, z, yaw = ag["position"]["x"], ag["position"]["z"], ag["rotation"]["y"]
-    odom = Odometry(dist_noise=noise, ang_noise=noise, gyro_bias_std=noise * 0.17)
+    odom = WheelsAndImu(seed=enabled["seed"]) if isinstance(enabled, dict) else \
+        Odometry(dist_noise=noise, ang_noise=noise, gyro_bias_std=noise * 0.17)
     visodom = None
     if vo:
         from robot.vo import VisualOdometry

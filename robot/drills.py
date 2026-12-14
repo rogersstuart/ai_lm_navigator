@@ -18,6 +18,7 @@ from types import SimpleNamespace as NS
 
 import numpy as np
 
+REAL = {"on": False}                                  # --real: drifting position, loose joints
 ARGS = dict(depth="neural", depth_scale="ground", localize=False, odom_noise=0.03, vo=False, smooth=False,
             substeps=1)
 ARRIVED = 0.30                                        # m from the goal that still counts as there
@@ -107,7 +108,9 @@ def _robot(c, watch, log):
     from agent import build_robot, show_live
     if watch:
         watch.placed()
-    sensor, grid, rec, follower = build_robot(c, NS(**ARGS))
+    seed = round(1000 * abs(c.x) + 10 * abs(c.z))     # (other errors in every test, the same ones every time)
+    c.loosen(seed if REAL["on"] else None)
+    sensor, grid, rec, follower = build_robot(c, NS(**{**ARGS, "localize": {"seed": seed} if REAL["on"] else False}))
     rec.keep = False
     dbg = {"status": "looking around", "goal": None}
     if watch:
@@ -271,9 +274,14 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cases", help="grab: a file with [room, object id, start] to run instead, e.g. eval/grab_cases.json: "
                                     "the same list for every version, whatever the referee now thinks is possible")
+    ap.add_argument("--real", action="store_true", help="like real hardware: the robot knows its place only from wheel "
+                                                        "encoders and a gyro, and the arm's joints have some play")
+    ap.add_argument("--no-tof", action="store_true", help="take the time-of-flight sensor off the hand")
     ap.add_argument("-v", action="store_true", help="print what the robot says (for failures)")
     args = ap.parse_args()
     c, done = None, []
+    REAL["on"] = args.real
+    MujocoController.has_tof = not args.no_tof
     for room in args.rooms:
         if c is None:
             c = MujocoController(room, 640, 640)

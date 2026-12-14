@@ -273,11 +273,13 @@ class Grabber:
         """Photograph the target from several places and work out its distance, which is somewhere in
         `near`..`far` along the line of sight. `pushed`: it may have moved aside by so much. The first two
         pictures also show, in stereo, what is around it."""
-        t, shots, pair = self.target, [], []
+        t, shots, pair, echoes = self.target, [], [], []
+        before = t.p, t.ref, t.evidence, t.unsure
         here = self._here()
         for k, q in enumerate(self._stations(t.distance if t.p is not None else (near + far) / 2)):
             if self._arm_to(q, 0.0, "measuring: pictures from several places", here):
                 shots.append(self._shot(near, far))
+                echoes += self._echo()
                 if k < 2:
                     pair.append((self._hand_picture(), *self._hand_axes()))
         seen = len(pair) == 2 and self._add_stereo(*pair)
@@ -290,6 +292,20 @@ class Grabber:
             if d is not None and (t.p is None or t.unsure or abs(d - t.distance) < t.slack):
                 t.p, t.unsure, ok = t.at(d + 0.25 * float((t.box[2] - t.box[0]) * d / t.ref.f)), False, True
                 self.log("  (by stereo)")
+        known = before[0] is not None and not before[3]
+        jumped = not known or abs(float((t.p - before[0]) @ t.line)) > 0.05 if ok else False
+        if jumped and echoes and t.echo_says(echoes, t.distance) < 0:
+            # Now somewhere else than before, and the time-of-flight sensor finds nothing there: a look-alike. (Only
+            # then: it looks right through glass, so on its own it is no reason to doubt what the pictures agree on.)
+            self.log(f"  nothing is there, says the distance sensor ({t.distance:.2f} m along the line)")
+            t.p, t.ref, t.evidence, t.unsure = before
+            ok = False
+            if not pushed:
+                ds = [d for d in np.arange(near, far, 0.02) if t.echo_says(echoes, d) >= 2]
+                for lo, hi in self._stretches(ds):    # look again only where it does find something
+                    if t.measure(shots, lo - 0.03, hi + 0.03) and t.echo_says(echoes, t.distance) > 0:
+                        ok = True
+                        break
         if ok:
             w, h = t.size
             self.log(f"  measured: {self._away():.2f} m away, {t.p[2]:.3f} m high, about "
@@ -297,6 +313,32 @@ class Grabber:
         else:
             self.log(f"  could not measure it (match {t.quality:.2f})")
         return ok
+
+    def _echo(self) -> list:
+        """The time-of-flight sensor's reading, as Target.echo_says wants it, without our own fingers in it."""
+        zones = self.c.hand_tof() if hasattr(self.c, "hand_tof") else None
+        if zones is None:
+            return []
+        pos, fwd, up = self._hand_axes()
+        n, fov = zones.shape[0], self.c.TOF_FOV
+        own, half = self._own_arm(pos, fwd, up, (160, 160)), 80 * math.tan(math.radians(fov / 2))
+        edge = np.linspace(80 - half, 80 + half, n + 1).astype(int)
+        for i in range(n):
+            for j in range(n):
+                if own[edge[i]:edge[i + 1], edge[j]:edge[j + 1]].any():
+                    zones[i, j] = np.nan
+        return [(pos, fwd, up, zones, fov)]
+
+    @staticmethod
+    def _stretches(ds) -> list:
+        """[0.8, 0.82, 1.4] -> [(0.8, 0.82), (1.4, 1.4)]"""
+        out = []
+        for d in ds:
+            if out and d - out[-1][1] < 0.05:
+                out[-1] = out[-1][0], d
+            else:
+                out.append((d, d))
+        return out
 
     def _stereo_distance(self, near, far) -> float | None:
         """Follow the line of sight through the newest stereo picture until it meets a surface."""

@@ -360,6 +360,9 @@ class MujocoController:
         return False
 
     # --- the arm ------------------------------------------------------------------------
+    _play, _loose = np.zeros(6), None                 # see `loosen`
+    has_tof, _tof_rng = True, np.random.default_rng(0)
+
     def _fold_arm(self):
         for name, v in zip(JOINTS, STOWED):
             self.d.joint(name).qpos = v
@@ -370,7 +373,7 @@ class MujocoController:
 
     def _command_arm(self, speed=0.0):
         act = self.d.actuator
-        for name, v in zip(JOINTS, self._arm_goal["q"] + scara.TRAIL * speed):
+        for name, v in zip(JOINTS, self._arm_goal["q"] - self._play + scara.TRAIL * speed):
             act(name).ctrl = v
         for side in ("left", "right"):
             act(side).ctrl = self._arm_goal["open"] / 2
@@ -384,9 +387,31 @@ class MujocoController:
     def arm(self) -> dict:
         """What the arm's own encoders read: the six joints (robot/arm.py) and the gap between the
         fingers (m)."""
+        real = self.real_arm()
+        return {**real, "q": real["q"] + self._play}
+
+    def real_arm(self) -> dict:
+        """Where the arm really is: the same, unless `loosen` was called."""
         q = self.d.joint
         return {"q": np.array([float(q(n).qpos[0]) for n in JOINTS]),
                 "open": float(q("left").qpos[0] + q("right").qpos[0])}
+
+    def loosen(self, seed=0, zero=0.2, play=0.25) -> None:
+        """Make the arm like one built from cheap servos: every joint's zero is off by about `zero` degrees (what
+        calibration leaves), and the gears have `play` degrees of slack, lying somewhere else after every move.
+        (The lift: millimetres instead.) Its encoders know nothing of either. None = a perfect arm again."""
+        self._loose = None
+        self._play = np.zeros(6)
+        if seed is not None:
+            rng = np.random.default_rng(seed)
+            unit = np.array([0.001, *[math.radians(1.0)] * 5])
+            self._loose = rng, rng.normal(0.0, zero, 6) * unit, play * unit
+            self._shift_play()
+
+    def _shift_play(self) -> None:
+        if self._loose is not None:
+            rng, zero, play = self._loose
+            self._play = zero + rng.uniform(-play, play)
 
     def move_arm(self, path=None, times=None, open=None, seconds=0.0, film=None, give=None) -> dict:
         """Follow a path of joint positions (n, 6), being at path[i] at times[i], with real contact
@@ -399,6 +424,8 @@ class MujocoController:
         path = np.atleast_2d(self._arm_goal["q"] if path is None else path)
         times = np.zeros(1) if times is None else np.asarray(times, float)
         self._place_base()
+        if len(path) > 1:
+            self._shift_play()
         self._command_arm()
         dt = self.m.opt.timestep
         n, every, live = int((times[-1] + seconds) / dt), int(0.125 / dt), max(1, round(1 / 30 / dt))
@@ -436,7 +463,7 @@ class MujocoController:
 
     def hand_camera(self):
         """(position, forward, up) of the camera in the palm, in robot terms: (right, forward, up) axes at
-        the robot's centre. Worked out from the joints."""
+        the robot's centre. Worked out from the encoders."""
         return scara.camera(self.arm()["q"])
 
     def to_world(self, v, point=True):
@@ -449,10 +476,62 @@ class MujocoController:
         """Gripper-camera picture, or a sharp close-up of part of it."""
         if self.on_photo:
             self.on_photo()
-        pos, fwd, up = self.hand_camera()
+        pos, fwd, up = scara.camera(self.real_arm()["q"])          # (from where it really is)
         self._show()
         return self.camera.rgb_part(self.to_world(pos), self.to_world(fwd, False),
                                     self.to_world(up, False), window)
+
+    TOF_FOV, TOF_N = 45.0, 8
+
+    def hand_tof(self) -> np.ndarray | None:
+        """What a small time-of-flight sensor next to the gripper camera reads (a VL53L5CX, ~8x8 zones over 45
+        degrees): metres along the viewing direction, [row from the top, column from the left], NaN = no echo.
+        None = this robot has none. Only for robot/grasp.py; it never reaches GPT.
+
+        Worked out from the true surfaces and then made as poor as the data sheet says: within 15 mm up to 20 cm
+        and 4..11 % beyond (for 99 % of readings), worse on dark things. One zone is as wide as a tenth of its
+        distance and blends what is in it; glass gives no echo. The arm's own fingers are in view, as they would be."""
+        if not self.has_tof:
+            return None
+        n, k = self.TOF_N, 3                          # zones a side, rays a side per zone
+        pos, fwd, up = (self.to_world(v, i == 0) for i, v in enumerate(scara.camera(self.real_arm()["q"])))
+        right, t = np.cross(fwd, up), math.tan(math.radians(self.TOF_FOV / 2))
+        s = ((np.arange(n * k) + 0.5) / (n * k) * 2 - 1) * t
+        z, shine = np.full((n * k, n * k), np.nan), np.zeros((n * k, n * k))
+        group, hit = np.array([g == VISUAL_GROUP for g in range(6)], np.uint8), np.zeros(1, np.int32)
+        for i, down in enumerate(s):
+            for j, side in enumerate(s):
+                ray = fwd + side * right - down * up
+                far, hand = 0.0, int(self.m.geom("palm").bodyid[0])
+                for _ in range(8):                    # through glass, and the clear coat on a mug, to what is behind
+                    more = self._mj.mj_ray(self.m, self.d, pos + far * ray, ray, group, 1, hand, hit)
+                    far += more
+                    if more < 0 or not self._see_through[hit[0]]:
+                        break
+                    far += 0.0005
+                if more < 0 or far < 0.01 or self._see_through[hit[0]]:
+                    continue
+                mat = self.m.geom_matid[hit[0]]
+                bright = float(self.m.mat_rgba[mat][:3].mean()) if mat >= 0 else 0.5
+                z[i, j], shine[i, j] = far, np.clip(bright, 0.05, 0.9)
+        out = np.full((n, n), np.nan)
+        for i in range(n):
+            for j in range(n):
+                a = np.s_[i * k:(i + 1) * k, j * k:(j + 1) * k]
+                d, b = z[a].ravel(), shine[a].ravel()
+                ok = np.isfinite(d)
+                if ok.sum() < 2:
+                    continue
+                d, b = d[ok], b[ok]
+                echo = b / d ** 2                     # the strongest echo wins, blended with what is close to it
+                with_ = np.abs(d[:, None] - d[None]) < 0.10
+                best = with_[int((with_ @ echo).argmax())]
+                if echo[best].sum() / k ** 2 < 0.03:  # too weak
+                    continue
+                m = float(np.average(d[best], weights=echo[best]))
+                share = np.clip(0.015 + 0.02 * (0.5 - b[best].mean()), 0.012, 0.04)
+                out[i, j] = max(m + self._tof_rng.normal(0.0, max(0.0055, share * m)), 0.01)
+        return out
 
     def outside_view(self):
         """(position, forward, up) of an onlooker's camera that has a clear view of the robot."""
@@ -487,7 +566,7 @@ class MujocoController:
         """Referee: is an object of one of `types` really in the gripper and off its surface?
         `only`: just the object with this id."""
         fingers = {self.m.geom("left").id, self.m.geom("right").id}
-        grip = self.to_world(scara.forward(self.arm()["q"])["grip"])
+        grip = self.to_world(scara.forward(self.real_arm()["q"])["grip"])
         for o in self.objects:
             if o["type"] not in types or (only and o["id"] != only) or np.linalg.norm(o["pos"] - grip) > 0.18:
                 continue

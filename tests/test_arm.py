@@ -79,6 +79,25 @@ def test_balls_cover_the_arm():
             assert gap.max() < 0.014, (n, gap.max())
 
 
+def test_loose_joints_fool_the_encoders_a_little():
+    """With play in the joints the hand is some millimetres from where the encoders say, and never exactly right."""
+    from robot.mujoco_sim import MujocoController
+    from robot import motion
+    c = MujocoController("FloorPlan10", 300, 300)
+    c.loosen(3)
+    off = []
+    for k in range(4):
+        goal = arm.STOWED + np.array([0.1, 0, 0, 0.3 * (k % 2), 0, 0])
+        path, times = motion.timed(np.array([c.arm()["q"], goal]))
+        c.move_arm(path, times, seconds=0.4)
+        assert np.abs(c.arm()["q"] - goal).max() < 0.03          # it believes it has arrived
+        off.append(1000 * np.linalg.norm(arm.forward(c.arm()["q"])["grip"] - arm.forward(c.real_arm()["q"])["grip"]))
+    assert 0.1 < max(off) < 20, off
+    c.loosen(None)
+    assert np.array_equal(c.arm()["q"], c.real_arm()["q"])
+    c.stop()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
