@@ -10,6 +10,7 @@ The app runs the same drills with pictures (see gui/session.py).
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import time
@@ -268,6 +269,8 @@ def main() -> None:
     ap.add_argument("--starts", type=int, default=2)
     ap.add_argument("--only", default=None, help="grab: just these types, e.g. Mug,Cup")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--cases", help="grab: a file with [room, object id, start] to run instead, e.g. eval/grab_cases.json: "
+                                    "the same list for every version, whatever the referee now thinks is possible")
     ap.add_argument("-v", action="store_true", help="print what the robot says (for failures)")
     args = ap.parse_args()
     c, done = None, []
@@ -277,7 +280,8 @@ def main() -> None:
         else:
             c.reset(room)
         only = set(args.only.split(",")) if args.only else None
-        jobs = grab_plan(c, args.starts, only, args.seed) if args.what == "grab" else \
+        jobs = [(oid, tuple(at)) for r, oid, at in json.load(open(args.cases)) if r == room] if args.cases else \
+            grab_plan(c, args.starts, only, args.seed) if args.what == "grab" else \
             drive_plan(c, args.starts, args.seed)
         for k, job in enumerate(jobs):
             said = []

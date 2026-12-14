@@ -34,6 +34,7 @@ from robot.track import Shot, Target
 CARE = ((True, MARGIN, 0.35, 0.008, True), (False, MARGIN, 0.35, 0.008, True), (False, MARGIN, 1.0, 0.008, True),
         (False, MARGIN, 1.0, -0.02, True), (False, -0.012, 1.0, -0.02, True), (False, MARGIN, 1.0, -0.02, False))
 FROM_AFAR = ((False, -0.04, 0.85, 0.0, True), (False, -0.04, 1.0, -0.03, False))
+REACH_ENOUGH = 0.045                                  # metres short of the grip where closing the hand already holds it
 FRONT = 0.36                                          # the hand this far ahead for taking pictures
 
 
@@ -52,6 +53,7 @@ class Grabber:
         self.tried: list = []                         # places that did not work
         self.bumps = np.zeros((0, 3))                 # where the arm ran into something unseen
         self.been: list = []                          # where the robot has stood
+        self.touched = False                          # the hand ran into something while closing in
         self.looked: list = []                        # where it has looked for a way round from
 
     # --- filming --------------------------------------------------------------------
@@ -693,7 +695,7 @@ class Grabber:
         self.dbg["status"] = "locking on to the box"
         if not self.lock(box):
             return self._result(False, "could not pin down its position")
-        misses = possible = looks = 0
+        misses = possible = looks = lost = wide = 0
         for _ in range(self.TRIES):
             found = self._choose()
             possible = max(possible, len(found.options))
@@ -743,19 +745,27 @@ class Grabber:
             options = self._settle()
             if not options:
                 if self.outline is not None and self.thing.width + 0.008 > arm.OPENING:
-                    return self._result(False, f"too wide for the hand ({self.thing.width * 100:.0f} cm)")
+                    wide += 1
+                    if wide >= 2:                     # (one outline may be wrong: look again from elsewhere)
+                        return self._result(False, f"too wide for the hand ({self.thing.width * 100:.0f} cm)")
+                    self.outline = None
+                    self._know()
                 self.log("  seen from close by, this side does not work")
                 self.tried.append(self._at()[:2])
                 continue
+            self.touched = False
             got = self._take(options)
             if got == "held":
                 return self._result(True, f"picked up on attempt {misses + 1}")
             misses += got == "missed"
             if misses >= 3:
                 break
-            if got == "missed":                       # it may have been nudged: find it again
+            if got == "missed" or self.touched:       # it may have been nudged: find it again
                 self.outline = None
-                if not self._measure(0, 0, pushed=0.06):
+                if not (self._measure(0, 0, pushed=0.06) or self._measure(0, 0, pushed=0.16)):
+                    lost += 1
+                    if lost >= 2:                     # reaching for where it was does not help
+                        return self._result(False, "touched it and cannot find it again")
                     self.tried.append(self._at()[:2])
                 self._know()
             else:
@@ -773,7 +783,11 @@ class Grabber:
         """Go through the ways to take hold until one has a free path. "held", "missed" or "blocked"."""
         g, at = grasps(self.thing), self._at()
         for o in options[:5]:
-            if not self._arm_to(o.q_before, o.gap, "reaching for it"):
+            # Come in with the hand as wide open as there is room for: from above, the pump of a soap bottle may be
+            # all that was seen of it, and a hand opened for that pushes the bottle over.
+            hand = next((w for w in (arm.OPENING, (arm.OPENING + o.gap) / 2) if w > o.gap and
+                         room(self.space, np.array([o.q_before, o.q]), at, w).min() > MARGIN), o.gap)
+            if not self._arm_to(o.q_before, hand, "reaching for it"):
                 continue
             grip, out, close = g.grip[o.grasp], g.out[o.grasp], g.close[o.grasp]
             now = self.c.arm()["q"]
@@ -788,7 +802,16 @@ class Grabber:
                 if self._run(path, times, "closing in", seconds=0.2, give=0.8)["stopped"] is None:
                     inside, grip = True, grip + shift
                     break
-                self.log("  touched something on the way in; backing off")
+                self.touched = True
+                tip = to_map(arm.forward(self.c.arm()["q"])["grip"], at)
+                wedged = self.c.arm()["open"] > hand + 0.003    # it pushes the fingers apart
+                if wedged or np.linalg.norm(tip - (grip + shift)) < REACH_ENOUGH:
+                    # The fingers are round it already and it is a tight fit: backing off would drag it along
+                    # (a mug went over the edge like that). Close the hand here.
+                    self.log(f"  touched it, {'a tight fit' if wedged else 'nearly all the way there'}; closing the hand here")
+                    inside, grip = True, tip
+                    break
+                self.log(f"  touched something {np.linalg.norm(tip - grip - shift) * 100:.1f} cm short of the grip; backing off")
                 self._retreat(path)
             if not inside:
                 continue
@@ -800,7 +823,7 @@ class Grabber:
             path, times = motion.timed(up, 0.6)
             gap = self._run(path, times, "lifting it", seconds=0.8)["open"]
             self.log(f"  fingers stopped {gap * 100:.1f} cm apart")
-            if gap > max(0.006, 0.35 * min(self.thing.width, arm.OPENING)):
+            if gap > 0.006:                           # something is between the fingers
                 return "held"
             self._run(None, None, open=arm.OPENING, seconds=0.5)
             return "missed"

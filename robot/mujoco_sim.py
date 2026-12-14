@@ -129,7 +129,7 @@ class MujocoController:
             if not geoms.size:
                 continue
             lo, hi = (centre - half)[geoms].min(0), (centre + half)[geoms].max(0)
-            pts, mesh = [(lo + hi) / 2], []          # sample surface points for the visibility test
+            pts, mesh = [], []                       # sample surface points for the visibility test
             for g in geoms:
                 if m.geom_type[g] == self._mj.mjtGeom.mjGEOM_MESH:
                     k = m.geom_dataid[g]
@@ -137,6 +137,10 @@ class MujocoController:
                     mesh.append(v @ d.geom_xmat[g].reshape(3, 3).T)
                     v = v[rng.choice(len(v), min(len(v), 12), replace=False)]
                     pts.extend(v @ d.geom_xmat[g].reshape(3, 3).T + d.geom_xpos[g])
+            if len(mesh) == len(geoms):              # (the box around a tilted mesh is too big: a 10 cm mug was 19)
+                every = np.concatenate([v + d.geom_xpos[g] for v, g in zip(mesh, geoms)])
+                lo, hi = every.min(0), every.max(0)
+            pts.insert(0, (lo + hi) / 2)
             # Structural parts are named like "Sink_f2ecbf04"; drop the hash. Unnamed meshes: skip.
             kind = re.sub(r"_[0-9a-f]{8}$", "", o["category"])
             if kind.lower().startswith("mesh"):
