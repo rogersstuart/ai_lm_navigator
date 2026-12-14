@@ -331,8 +331,11 @@ class Grabber:
         flat = math.sqrt(1 - down * down)
         upright, round_ = (seen - w * down) / flat, math.sqrt(max(seen ** 2 - (w * down) ** 2, 0)) / flat
         h = max(0.012, (upright + round_) / 2)        # (a cup is one, a potato the other)
-        table = self._table_level(t.p, w)
-        if table is not None:                         # better: how far is its middle above the table?
+        levels = self._table_levels(t.p, w)
+        if levels:                                    # better: how far is its middle above the table?
+            # All pictures vote, and so does the guess above: in a single one, stereo may smear the rim of the
+            # thing over the table next to it (a 15 cm cup once became 3 cm low that way).
+            table = float(np.median(levels + [t.p[2] - h / 2]))
             h = float(np.clip(2 * (t.p[2] - table), 0.012, 1.3 * round_ + 0.01))
         # (From the side a mug's handle makes it look wider than it has to be held. The look from above will
         # tell; until then, don't rule it out.)
@@ -341,9 +344,10 @@ class Grabber:
             self.thing.angle, self.thing.length, self.thing.width = self.outline
         self._map()
 
-    def _table_level(self, p, width) -> float | None:
-        """Height of the surface the thing stands on, measured by stereo all around it."""
-        for depth, pos, fwd, up, own, trust in reversed(self.views):
+    def _table_levels(self, p, width) -> list[float]:
+        """Height of the surface the thing stands on, measured by stereo all around it, once per picture."""
+        levels = []
+        for depth, pos, fwd, up, own, trust in self.views:
             if trust is None:
                 continue
             h, w = depth.shape
@@ -360,8 +364,8 @@ class Grabber:
             count, edge = np.histogram(at[..., 2][ok], bins=np.arange(p[2] - 0.26, p[2] + 0.01, 0.008))
             k = int(np.convolve(count, (1, 1, 1), "same").argmax())
             near = np.abs(at[..., 2] - (edge[k] + 0.004)) < 0.014
-            return float(np.median(at[..., 2][ok & near]))
-        return None
+            levels.append(float(np.median(at[..., 2][ok & near])))
+        return levels
 
     # --- 2. observe: what stands around it? --------------------------------------------------------------
     def _take_head_view(self) -> None:
