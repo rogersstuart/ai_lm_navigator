@@ -84,12 +84,19 @@ all approach sides known up front ("observe; if there are things in the way try 
   behind a surface. The robot's BODY is checked in this map too -- that one fix took 4 kitchens from 65% to 88%.
 - `robot/stand.py`: every floor spot x every grasp at once (~0.1 s) = all sides it can be taken from.
 - `robot/motion.py`: OMPL RRT-Connect, wide berth first. `robot/grasp.py` ties it together.
+- `grasp.pick_up`: if a grab fails, step back, look from another side (one more box from GPT), start afresh once.
+Measured and dropped, don't retry without a new idea: a distance (ToF) sensor in the hand, the target as a landmark
+against drift, outlines from above by height instead of colour.
 Lessons: fold the arm before the body turns or moves; never trust one lucky run, use the drills; when stuck,
 let the referee say which HALF of the plan is wrong (`chosen spot: the robot CAN/CANNOT stand there ...`).
 
 **Drills (`robot/drills.py`, also "Test gripper" / "Test driving" in the app)**: one subsystem at a time,
 no GPT, the simulator hands over the box and referees. `python -m robot.drills grab FloorPlan10 --starts 2`.
-Use these to judge any change to grabbing or driving; single runs mislead.
+Use these to judge any change to grabbing or driving; single runs mislead. The exam is a fixed list of 135 grabs,
+`--cases eval/grab_cases.json` (~2.5 h in two processes; the same version varies by 5-8 cases). `--real` = like real
+hardware: position from wheel encoders + gyro (`odometry.WheelsAndImu`), play in the arm's joints
+(`MujocoController.loosen`). Always report that score too: 87% with perfect hardware, 81% with `--real` (2026-12-14).
+Play turns the camera between two pictures; `stereo.level` works that out from the pictures themselves.
 
 **The app (`app.py`, `gui/`, `Robot Navigator.bat`)**: the user's graphical front end -- choose map, start
 and target, watch live, read the prompt log. Plain standard-library web server on localhost + one HTML
