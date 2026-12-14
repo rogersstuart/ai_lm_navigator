@@ -40,7 +40,9 @@ FRONT = 0.36                                          # the hand this far ahead 
 
 
 class Grabber:
-    LANDMARK = True                                   # use the target to take drift out of the robot's own position
+    # Use the target to take drift out of the robot's own position? Tried: 35 of 45 grabs with it, 40 without. Encoders
+    # and a gyro drift only ~1 cm on the way to a table, less than one such sighting is off.
+    LANDMARK = False
     TRIES = 8                                         # standing places
 
     def __init__(self, c, sensor, follower, recorder, dbg=None, log=print) -> None:

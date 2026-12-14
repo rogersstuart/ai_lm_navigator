@@ -293,7 +293,7 @@ def main() -> None:
                     help="like real hardware: the robot knows its place only from wheel encoders and a gyro (drift), "
                          "and the arm's joints have some play (arm)")
     ap.add_argument("--once", action="store_true", help="no second try after a failed grab")
-    ap.add_argument("--no-landmark", action="store_true", help="don't correct the robot's position by the target")
+    ap.add_argument("--landmark", action="store_true", help="correct the robot's position by the target")
     ap.add_argument("--no-tof", action="store_true", help="take the time-of-flight sensor off the hand")
     ap.add_argument("-v", action="store_true", help="print what the robot says (for failures)")
     args = ap.parse_args()
@@ -301,7 +301,7 @@ def main() -> None:
     REAL["on"], RETRY["n"] = args.real, 0 if args.once else 1
     MujocoController.has_tof = not args.no_tof
     from robot.grasp import Grabber
-    Grabber.LANDMARK = not args.no_landmark
+    Grabber.LANDMARK = args.landmark
     for room in args.rooms:
         if c is None:
             c = MujocoController(room, 640, 640)
