@@ -196,8 +196,11 @@ def test_arm_moves_in_real_time(base, s):
     """Its motion comes in tiny pieces: they must play back to back, not one per reserve."""
     s.live.jump(s.c)
     s.live.awake, s.c.on_motion = True, lambda sec=None: s.live.move(s.c, sec)
+    now = s.c.arm()["q"]
+    up = now.copy()
+    up[0] += 0.1                                      # (the lift, which is free to move even when folded)
     t = time.monotonic()
-    s.c.move_arm(2.0, lift=1.3, reach=0.4)
+    s.c.move_arm(np.array([now, up]), np.array([0.0, 1.5]), seconds=0.5)
     s.live.drain()
     took = time.monotonic() - t
     s.c.on_motion, s.live.awake = None, False

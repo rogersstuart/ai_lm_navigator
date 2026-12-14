@@ -18,6 +18,7 @@ from types import SimpleNamespace as NS
 
 import numpy as np
 
+RETRY = {"n": 1}                                      # fresh starts after a failed grab
 REAL = {"on": False}                                  # --real: drifting position, loose joints
 ARGS = dict(depth="neural", depth_scale="ground", localize=False, odom_noise=0.03, vo=False, smooth=False,
             substeps=1)
@@ -127,7 +128,7 @@ def _robot(c, watch, log):
 
 def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
     """From `start` (x, z): turn to the object, get its box, and let the grabber do the rest."""
-    from robot.grasp import Grabber
+    from robot.grasp import Grabber, pick_up
     t0 = time.time()
     o = _object(c, oid)
     c.reset(start=(*start[:2], _facing(start, o["pos"])))
@@ -140,31 +141,7 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
         return {**out, "ok": False, "why": "not in view from there", "seconds": 0}
     if watch:
         watch.agent.claim = {"box": box}
-    g = Grabber(c, sensor, follower, rec, dbg=dbg, log=log)
-    aims, take, measure, outline = [], g._take, g._measure, g._trace_outline
-
-    def off():                                        # referee: how far from the truth?
-        return g.target.p - _object(c, oid)["pos"]
-
-    def watched_measure(*a, **k):
-        ok = measure(*a, **k)
-        if ok:
-            log(f"    (really off by {100 * np.linalg.norm(off()):.1f} cm)")
-        return ok
-
-    def watched_outline():
-        had = g.outline
-        outline()
-        if g.outline is not None and g.outline is not had:
-            log(f"    (really off by {100 * np.linalg.norm(off()):.1f} cm)")
-
-    def watched_take(*a, **k):
-        d = off()
-        s, w = math.sin(math.radians(c.yaw)), math.cos(math.radians(c.yaw))
-        aims.append({"right": round(100 * float(d[0] * w - d[1] * s), 1), "deep": round(100 * float(d[0] * s + d[1] * w), 1),
-                     "high": round(100 * float(d[2]), 1), "away": round(100 * g._away())})
-        return take(*a, **k)
-    truth, go, choose = {}, g._go, g._choose
+    aims, truth, g = [], {}, None
 
     def really(at):                                   # referee: could it stand there, could the arm do it?
         from robot.stand import grasps, ways
@@ -173,18 +150,51 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
             truth["space"].around(truth["thing"])
         return c._clear(at[0], at[1]), len(ways(truth["space"], truth["thing"], grasps(truth["thing"]), at))
 
-    def watched_go(at):
-        stand, arm_ways = really(at)
-        go(at)
-        here = (c.x, c.z, _facing((c.x, c.z), _object(c, oid)["pos"]))
-        note = {"stand": bool(stand), "arm": arm_ways, "short": round(math.dist((c.x, c.z), at[:2]), 2),
-                "arm_here": really(here)[1]}
-        out.setdefault("choices", []).append(note)
-        log(f"    (chosen spot: the robot {'CAN' if stand else 'CANNOT'} stand there, the arm really has {arm_ways} ways; "
-            f"ended {note['short']:.2f} m from it, {note['arm_here']} ways from there)")
-    g._go = watched_go
-    g._take, g._measure, g._trace_outline = watched_take, watched_measure, watched_outline
-    got = g.grab(box)
+    def new_grabber():
+        """With the referee looking over its shoulder."""
+        nonlocal g
+        g = Grabber(c, sensor, follower, rec, dbg=dbg, log=log)
+        take, measure, outline, go = g._take, g._measure, g._trace_outline, g._go
+
+        def off():                                        # referee: how far from the truth?
+            return g.target.p - _object(c, oid)["pos"]
+
+        def watched_measure(*a, **k):
+            ok = measure(*a, **k)
+            if ok:
+                log(f"    (really off by {100 * np.linalg.norm(off()):.1f} cm)")
+            return ok
+
+        def watched_outline():
+            had = g.outline
+            outline()
+            if g.outline is not None and g.outline is not had:
+                log(f"    (really off by {100 * np.linalg.norm(off()):.1f} cm)")
+
+        def watched_take(*a, **k):
+            d = off()
+            s, w = math.sin(math.radians(c.yaw)), math.cos(math.radians(c.yaw))
+            aims.append({"right": round(100 * float(d[0] * w - d[1] * s), 1), "deep": round(100 * float(d[0] * s + d[1] * w), 1),
+                         "high": round(100 * float(d[2]), 1), "away": round(100 * g._away())})
+            return take(*a, **k)
+        def watched_go(at):
+            stand, arm_ways = really(at)
+            go(at)
+            here = (c.x, c.z, _facing((c.x, c.z), _object(c, oid)["pos"]))
+            note = {"stand": bool(stand), "arm": arm_ways, "short": round(math.dist((c.x, c.z), at[:2]), 2),
+                    "arm_here": max(really((*here[:2], here[2] + t))[1] for t in (0, 30, -30, 60, -60))}   # (it may turn)
+            out.setdefault("choices", []).append(note)
+            log(f"    (chosen spot: the robot {'CAN' if stand else 'CANNOT'} stand there, the arm really has {arm_ways} ways; "
+                f"ended {note['short']:.2f} m from it, {note['arm_here']} ways from there)")
+        g._go = watched_go
+        g._take, g._measure, g._trace_outline = watched_take, watched_measure, watched_outline
+        return g
+
+    def look():                                       # what GPT would say, asked once more
+        truth.clear()                                 # (it may have been pushed)
+        return box_of(c, oid, np.random.default_rng(seed + 1))
+    got = pick_up(new_grabber, box, look, again=RETRY["n"])
+    out["tries"] = got.get("tries", 1)
     out["aims"] = aims
     ok = c.held({kind}, only=oid)
     if not ok and g.target is not None and g.target.p is not None:
@@ -276,11 +286,12 @@ def main() -> None:
                                     "the same list for every version, whatever the referee now thinks is possible")
     ap.add_argument("--real", action="store_true", help="like real hardware: the robot knows its place only from wheel "
                                                         "encoders and a gyro, and the arm's joints have some play")
+    ap.add_argument("--once", action="store_true", help="no second try after a failed grab")
     ap.add_argument("--no-tof", action="store_true", help="take the time-of-flight sensor off the hand")
     ap.add_argument("-v", action="store_true", help="print what the robot says (for failures)")
     args = ap.parse_args()
     c, done = None, []
-    REAL["on"] = args.real
+    REAL["on"], RETRY["n"] = args.real, 0 if args.once else 1
     MujocoController.has_tof = not args.no_tof
     for room in args.rooms:
         if c is None:

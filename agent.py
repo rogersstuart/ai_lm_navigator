@@ -26,7 +26,7 @@ import numpy as np
 
 from robot.brain import VisionAgent, VisionBrain
 from robot.controller import Follower
-from robot.grasp import Grabber
+from robot.grasp import Grabber, pick_up
 from robot.mapping import OccupancyGrid
 from robot.memory import ObjectMemory
 from robot.navigator import Navigator
@@ -198,7 +198,8 @@ def run_episode(c, args, watch=None):
             if not hasattr(c, "move_arm"):
                 raise SystemExit("--goal grab needs --sim mujoco: only that simulator has the arm.")
             # GPT's part ends here: one box. The grabbing subsystem decides how.
-            got = Grabber(c, sensor, follower, recorder, dbg=dbg, log=log).grab(agent.claim["box"])
+            got = pick_up(lambda: Grabber(c, sensor, follower, recorder, dbg=dbg, log=log), agent.claim["box"],
+                          look=getattr(agent, "find_again", lambda: None))
             result.update(reason=got["why"], claimed=got["grasped"],
                           success=c.held(accepted_types(args.target)))         # referee: really held?
             agent.trace.append({"grasp": got})

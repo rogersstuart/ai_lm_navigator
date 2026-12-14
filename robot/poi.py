@@ -254,6 +254,12 @@ class PoiAgent(VisionAgent):
         else:
             self._look_around()
 
+    def find_again(self):
+        """Is the target in the picture right now? Its box, or None. (One or two questions to GPT.)"""
+        self.claim = None
+        self._survey([self._photo()], ["VIEW 0: the same place once more; the target was here a moment ago"])
+        return self.claim["box"] if self._confirmed() and self.claim else None
+
     def _look_around(self) -> None:
         self.dbg["status"] = "looking around"
         views = self._sweep_photos()

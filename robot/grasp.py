@@ -54,6 +54,7 @@ class Grabber:
         self.bumps = np.zeros((0, 3))                 # where the arm ran into something unseen
         self.been: list = []                          # where the robot has stood
         self.touched = False                          # the hand ran into something while closing in
+        self.seen_from: list = []                     # see step_back
         self.looked: list = []                        # where it has looked for a way round from
 
     # --- filming --------------------------------------------------------------------
@@ -816,6 +817,31 @@ class Grabber:
                             "there is no side from which the arm could get at it" if not possible else
                             f"tried {len(self.tried)} places, none worked")
 
+    def step_back(self) -> bool:
+        """Away from the table, to floor from which to see the thing from a new side, and turn to it."""
+        self._stow()
+        self.follower.planner.detail = None
+        grid, here, (tx, ty) = self.follower.grid, self._at()[:2], self.thing.p[:2]
+        self.seen_from.append(here)
+        walk = self.follower.planner.distances(here)
+        row, col = np.nonzero(np.isfinite(walk) & (grid.prob() < 0.35))
+        x, y = grid.cell_to_world(col, row)
+        away = np.hypot(x - tx, y - ty)
+        ok = (away > 1.1) & (away < 2.3)
+        if not ok.any():
+            return False
+        x, y, far = x[ok], y[ok], walk[row, col][ok]
+        side = np.arctan2(x - tx, y - ty)
+        new = np.full(len(x), math.pi)                # how different a view it is from all before
+        for px, py in self.seen_from:
+            new = np.minimum(new, np.abs((side - math.atan2(px - tx, py - ty) + math.pi) % (2 * math.pi) - math.pi))
+        k = int((far - 1.5 * np.minimum(new, 1.5)).argmin())
+        self.dbg.update(status="stepping back to look at it from another side", goal=(float(x[k]), float(y[k])))
+        self.follower.goto((float(x[k]), float(y[k])), max_actions=60, log=False, arrive_m=0.15, floor=True)
+        self.seen_from.append(self._at()[:2])
+        self._turn_to((tx, ty))
+        return True
+
     def _result(self, ok, why) -> dict:
         self.follower.planner.detail = None
         self.log(f"  grabber: {'GOT IT' if ok else 'failed'} -- {why}")
@@ -871,3 +897,32 @@ class Grabber:
             return "missed"
         self.log("  found no free path for the arm from here")
         return "blocked"
+
+
+def pick_up(new_grabber, box, look, again: int = 1) -> dict:
+    """Grab what is in `box`; if that fails, do what a person would: step back, look from another side and start
+    afresh, with nothing carried over but where it was tried from. (Of the grabs that fail, nearly half work the
+    next time: a path that brushed something, one poor measurement.) `look()` = a new box in the CURRENT picture
+    of the fixed camera, or None if the thing is not in it: in the app one more question to GPT."""
+    g = new_grabber()
+    got = g.grab(box)
+    for _ in range(again):
+        if got["grasped"] or g.thing is None:
+            break
+        box = None
+        for _ in range(3):
+            if not g.step_back():
+                break
+            box = look()
+            if box is not None:
+                break
+        if box is None:
+            got["why"] += "; cannot see it any more"
+            break
+        g.log("  second try, from the start")
+        first, views_from = got["why"], g.seen_from
+        g = new_grabber()
+        g.seen_from = views_from
+        got = g.grab(box)
+        got.update(why=f"{got['why']} (second try; first: {first})", tries=2)
+    return got
