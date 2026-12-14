@@ -27,9 +27,13 @@ from robot.space import Space
 from robot.stand import BODY, MARGIN, Thing, grasps, room, search, to_map, to_robot, ways
 from robot.track import Shot, Target
 
-# How careful to be, strictest first: (is what's hidden behind things occupied?, room to insist on). What is
-# proven safe comes first; if nothing is, a little risk is better than giving up -- the arm stops at a touch.
-CARE = ((True, MARGIN), (False, MARGIN), (False, -0.012))
+# How careful to be, strictest first: (is what's hidden behind things occupied?, room the arm insists on, how much of
+# it may be in space nobody has seen, room the body insists on, only where the floor map knows a way?). What is
+# proven safe comes first; if nothing is, a little risk is better than giving up -- the arm stops at a touch, the
+# body at its bumper.
+CARE = ((True, MARGIN, 0.35, 0.008, True), (False, MARGIN, 0.35, 0.008, True), (False, MARGIN, 1.0, 0.008, True),
+        (False, MARGIN, 1.0, -0.02, True), (False, -0.012, 1.0, -0.02, True), (False, MARGIN, 1.0, -0.02, False))
+FROM_AFAR = ((False, -0.04, 0.85, 0.0, True), (False, -0.04, 1.0, -0.03, False))
 FRONT = 0.36                                          # the hand this far ahead for taking pictures
 
 
@@ -47,6 +51,8 @@ class Grabber:
         self.outline = None                           # (angle, length, width) seen from above
         self.tried: list = []                         # places that did not work
         self.bumps = np.zeros((0, 3))                 # where the arm ran into something unseen
+        self.been: list = []                          # where the robot has stood
+        self.looked: list = []                        # where it has looked for a way round from
 
     # --- filming --------------------------------------------------------------------
     def _film(self) -> None:
@@ -108,7 +114,12 @@ class Grabber:
         space, f = Space(ahead), self.sensor.read()
         pos, fwd, up = self._head_axes()
         space.add(f.depth, pos, fwd, up, mask=self._own_arm(pos, fwd, up, f.depth.shape))
+        # What the hand has seen from about here is far more exact; and where it was stopped, something is.
+        for depth, vpos, vfwd, vup, own, trust in self.views[-6:]:
+            if trust is not None and math.dist(vpos[:2], (x, y)) < 1.0:
+                space.add(depth, vpos, vfwd, vup, mask=own, trust=trust)
         space.add_floor_map(self.follower.grid, 0.97)
+        space.add_bumps(self.bumps)
         return space
 
     def _arm_to(self, q, gap=0.0, status=None, space=None) -> bool:
@@ -317,13 +328,40 @@ class Grabber:
         t = self.target
         w, seen = (float(v) for v in t.size)
         down = -float(t.line[2])                      # looking down on it, its top adds to the height seen
-        h = max(0.012, (seen - min(w, seen / max(down, .05)) * down) / math.sqrt(1 - down * down))
+        flat = math.sqrt(1 - down * down)
+        upright, round_ = (seen - w * down) / flat, math.sqrt(max(seen ** 2 - (w * down) ** 2, 0)) / flat
+        h = max(0.012, (upright + round_) / 2)        # (a cup is one, a potato the other)
+        table = self._table_level(t.p, w)
+        if table is not None:                         # better: how far is its middle above the table?
+            h = float(np.clip(2 * (t.p[2] - table), 0.012, 1.3 * round_ + 0.01))
         # (From the side a mug's handle makes it look wider than it has to be held. The look from above will
         # tell; until then, don't rule it out.)
         self.thing = Thing(t.p.copy(), min(w, arm.OPENING - 0.015), h)
         if self.outline is not None:
             self.thing.angle, self.thing.length, self.thing.width = self.outline
         self._map()
+
+    def _table_level(self, p, width) -> float | None:
+        """Height of the surface the thing stands on, measured by stereo all around it."""
+        for depth, pos, fwd, up, own, trust in reversed(self.views):
+            if trust is None:
+                continue
+            h, w = depth.shape
+            f = w / 2
+            v, u = np.mgrid[0:h:2, 0:w:2]
+            z = depth[v, u]
+            right = np.cross(fwd, up)
+            at = pos + z[..., None] * (fwd + ((u - f) / f)[..., None] * right - ((v - h / 2) / f)[..., None] * up)
+            off = np.hypot(at[..., 0] - p[0], at[..., 1] - p[1])
+            ok = (off > width / 2 + 0.02) & (off < width / 2 + 0.16) & (trust[v, u] > 0.5) & ~own[v, u] \
+                & (at[..., 2] < p[2] - 0.004) & (at[..., 2] > p[2] - 0.25)
+            if ok.sum() < 60:
+                continue
+            count, edge = np.histogram(at[..., 2][ok], bins=np.arange(p[2] - 0.26, p[2] + 0.01, 0.008))
+            k = int(np.convolve(count, (1, 1, 1), "same").argmax())
+            near = np.abs(at[..., 2] - (edge[k] + 0.004)) < 0.014
+            return float(np.median(at[..., 2][ok & near]))
+        return None
 
     # --- 2. observe: what stands around it? --------------------------------------------------------------
     def _take_head_view(self) -> None:
@@ -385,27 +423,47 @@ class Grabber:
             self.recorder.show(table=self.space.height_picture(self.thing.p[2] + 0.02))
 
     # --- 3. choose: where to stand --------------------------------------------------------------------------
+    def _body_room(self):
+        self.been = (self.been + [self._at()[:2]])[-40:]
+        return self.space.floor_room(self.been)
+
+    def _steer(self) -> None:
+        """Around the table the 3D map knows the floor to the centimetre, the driver's own map does not: let it
+        drive by the 3D map there (once stereo has seen it from near enough)."""
+        grid, s = self.follower.grid, self.space
+        self.follower.planner.detail = None
+        if self._away() > 2.0 or not any(v[5] is not None for v in self.views):
+            return
+        room_ = self._body_room()
+        row, col = np.mgrid[0:grid.n, 0:grid.n]
+        x, y = grid.cell_to_world(col, row)
+        i = np.floor((x - s.origin[0]) / s.RES).astype(int)
+        j = np.floor((y - s.origin[1]) / s.RES).astype(int)
+        inside = (i >= 0) & (i < s.shape[0]) & (j >= 0) & (j < s.shape[1])
+        i, j = np.clip(i, 0, s.shape[0] - 1), np.clip(j, 0, s.shape[1] - 1)
+        known = (s.weight > 0)[:, :, :20].any(2)      # (looked at near the floor)
+        here = inside & known[i, j]
+        self.follower.planner.detail = here, here & (room_[i, j] < BODY - 0.015)
+
     def _choose(self):
         """All places it can be picked up from, as far as is known now, best first."""
-        from scipy.ndimage import minimum_filter
+        self._steer()
         grid, walk = self.follower.grid, self.follower.planner.distances(self._at()[:2])
-        # The driver keeps a safe distance from everything. Snug against the counter is fine too: the last
-        # centimetres are driven slowly, on the bumper.
-        walk = np.minimum(walk, np.where(grid.prob() < 0.65, minimum_filter(walk, 7) + 0.25, math.inf))
+        body, here = self._body_room(), self._at()[:2]
 
-        # Does the robot's body fit there? The 3D map knows the counter's edge far better than the floor map.
-        fits = self.space.floor_room() > BODY + 0.012
-
-        def metres(x, y):
+        def metres(x, y, insist, known):
             col, row = grid.world_to_cell(x, y)
             (i, j, _), inside = self.space._index(np.array([x, y, 1.0]))
-            if inside and not fits[i, j]:
+            if (inside and body[i, j] < BODY + insist) or not (0 <= row < grid.n and 0 <= col < grid.n):
                 return math.inf
-            return float(walk[row, col]) if 0 <= row < grid.n and 0 <= col < grid.n else math.inf
+            if math.isfinite(walk[row, col]):
+                return float(walk[row, col])
+            return math.inf if known else 3.0 + 2 * math.dist(here, (x, y))      # (perhaps there is one after all)
         rough = self._away() > 1.3 or not any(v[5] is not None for v in self.views)
-        for shadows, margin in ((False, -0.04),) if rough else CARE:
+        for shadows, margin, blind, insist, known in FROM_AFAR if rough else CARE:
             self.space.strict(shadows)
-            found = search(self.space, self.thing, metres, avoid=self.tried, margin=margin)
+            found = search(self.space, self.thing, lambda x, y: metres(x, y, insist, known), avoid=self.tried,
+                           margin=margin, blind=blind)
             if len(found.options) >= 2:
                 break
         self.dbg["spots"] = [[x, y, v] for (x, y), v in found.spots.items()]
@@ -423,6 +481,35 @@ class Grabber:
         if 0.04 < rest < 0.50:
             self._turn_to(at[:2])
             self._creep(rest)
+
+    def _explore(self, at) -> bool:
+        """No way to `at` is known. What closes it off may be wrong: from afar the depth model puts walls across
+        an aisle. Walk to the nearest floor that can be reached and look that way. False if already there."""
+        grid, here = self.follower.grid, self._at()[:2]
+        walk = self.follower.planner.distances(here)
+        row, col = np.nonzero(np.isfinite(walk) & (grid.prob() < 0.35))         # (floor it has really seen)
+        if not len(row):
+            return False
+        x, y = grid.cell_to_world(col, row)
+        cost = np.hypot(x - at[0], y - at[1]) + 0.15 * walk[row, col]
+        for px, py in self.looked:
+            cost[np.hypot(x - px, y - py) < 0.35] = np.inf
+        k = int(cost.argmin())
+        if not np.isfinite(cost[k]):
+            return False
+        spot = float(x[k]), float(y[k])
+        self.looked.append(spot)
+        self.log(f"  no known way there; looking from {math.dist(spot, at[:2]):.1f} m away whether there is one")
+        self._stow()
+        self.dbg.update(status="looking for a way round", goal=spot)
+        self.follower.goto(spot, max_actions=60, log=False, arrive_m=0.12, floor=True)
+        self._turn_to(at[:2])
+        for turn in (0.0, 25.0, -50.0):
+            self._turn(turn)
+            f = self.sensor.read()
+            for _ in range(3):                        # (from near it counts for more than what it saw from afar)
+                grid.update(f)
+        return True
 
     def _approach(self, at) -> None:
         """Walk most of the way, then observe again: from nearer the map is far more exact."""
@@ -444,7 +531,7 @@ class Grabber:
         x, y, yaw = self._at()
         ahead = math.degrees(math.atan2(self.thing.p[0] - x, self.thing.p[1] - y))
         g = grasps(self.thing)
-        for shadows, margin in CARE:
+        for shadows, margin, blind, _, _ in CARE[:5]:
             self.space.strict(shadows)
             best = None
             for step in (0.0, 0.06, -0.08, 0.12, 0.18):          # (turning or stepping means folding the arm first)
@@ -452,7 +539,8 @@ class Grabber:
                 if math.dist((sx, sy), self.thing.p[:2]) < 0.28:
                     continue
                 for turn in (0.0, 30.0, -30.0, 60.0, -60.0):
-                    found = ways(self.space, self.thing, g, (sx, sy, (ahead + turn) % 360), most=12, margin=margin)
+                    found = ways(self.space, self.thing, g, (sx, sy, (ahead + turn) % 360), most=12,
+                                 margin=margin, blind=blind)
                     if found:
                         cost = found[0].cost + 0.8 * abs(step) + 0.002 * abs(turn) + 0.1 * (len(found) < 4) \
                             + 0.15 * bool(step or turn)
@@ -468,7 +556,7 @@ class Grabber:
                 self._creep(step)
             self._turn_to(self.thing.p)
             self._turn(turn)
-            found = ways(self.space, self.thing, g, self._at(), most=40, margin=margin)
+            found = ways(self.space, self.thing, g, self._at(), most=40, margin=margin, blind=blind)
             if found:
                 return found
         return []
@@ -612,6 +700,15 @@ class Grabber:
                      for o in found.options}
             self.log(f"  {len(found.options)} of {len(found.spots)} places to stand would do, on {len(sides)} sides; "
                      f"going to the best, {math.dist(best.at[:2], self._at()[:2]):.1f} m from here")
+            col, row = self.follower.grid.world_to_cell(*best.at[:2])
+            if not np.isfinite(self.follower.planner.distances(self._at()[:2])[row, col]) and len(self.looked) < 4 \
+                    and math.dist(best.at[:2], self._at()[:2]) > 0.3 and self._explore(best.at):
+                self._turn_to(self.thing.p)
+                t = self.target
+                if self._measure(max(t.distance - t.slack, 0.2), t.distance + t.slack):
+                    t.slack = min(t.slack, 0.03 + 0.04 * self._away())
+                self._know()
+                continue
             if self._away() > 1.3 and math.dist(best.at[:2], self._at()[:2]) > 0.6 and looks < 4:
                 looks += 1
                 self._approach(best.at)               # partly; then look and choose again, from nearer
@@ -664,6 +761,7 @@ class Grabber:
                             f"tried {len(self.tried)} places, none worked")
 
     def _result(self, ok, why) -> dict:
+        self.follower.planner.detail = None
         self.log(f"  grabber: {'GOT IT' if ok else 'failed'} -- {why}")
         return {"grasped": ok, "why": why}
 

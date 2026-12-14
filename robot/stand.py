@@ -130,8 +130,9 @@ class Stance:
         return len({round(math.degrees(math.atan2(*o.side)) / 45) % 8 for o in self.options if hasattr(o, "side")})
 
 
-def ways(space, thing: Thing, g: Grasps, at, most=24, margin=MARGIN) -> list[Option]:
-    """Every way to take hold of it from one place to stand, best first."""
+def ways(space, thing: Thing, g: Grasps, at, most=24, margin=MARGIN, blind=0.35) -> list[Option]:
+    """Every way to take hold of it from one place to stand, best first. `blind`: how much of the arm may be in
+    space nobody has looked into."""
     if not len(g.grip):
         return []
     grip, out, close = to_robot(g.grip, at), to_robot(g.out, at, False), to_robot(g.close, at, False)
@@ -149,9 +150,9 @@ def ways(space, thing: Thing, g: Grasps, at, most=24, margin=MARGIN) -> list[Opt
         if not len(good):
             continue
         # How much of the arm would be in space nobody has looked into? (Behind a plain wall, for example.)
-        blind = space.unseen(to_map(arm.balls(q[a[good], b[good]])[0], at)).mean(-1)
-        for n, dark in zip(good, blind):
-            if dark < (0.35 if margin > 0 else 0.85):          # (from afar that only counts against it)
+        unseen = space.unseen(to_map(arm.balls(q[a[good], b[good]])[0], at)).mean(-1)
+        for n, dark in zip(good, unseen):
+            if dark <= blind:
                 found.append(Option(tuple(at), q[a[n], b[n]], before[a[n], b[n]], int(a[n]), float(g.gap[a[n]]),
                                     float(free[n]), float(g.cost[a[n]] + 8 * max(0.0, 0.03 - free[n]) + 4 * dark)))
         if len(found) >= most:
@@ -167,7 +168,7 @@ def _room_each(space, q, at, gaps):
     return out
 
 
-def search(space, thing: Thing, walk, avoid=(), step=0.10, reach=0.95, margin=MARGIN) -> Stance:
+def search(space, thing: Thing, walk, avoid=(), step=0.10, reach=0.95, margin=MARGIN, blind=0.35) -> Stance:
     """Look at every spot of the floor around the target. `walk(x, y)` -> metres to get there (inf =
     impossible). Robot coordinates on the floor are (x, y) of the map, yaw clockwise from +y. `margin`: room
     to insist on; from afar the map is rough, so then even a little too tight may be worth a closer look."""
@@ -191,7 +192,7 @@ def search(space, thing: Thing, walk, avoid=(), step=0.10, reach=0.95, margin=MA
             best = None
             for turn in (0.0, 35.0, -35.0):           # the arm's shoulder is on one side: turning helps
                 at = (x, y, (ahead + turn) % 360)
-                w = ways(space, thing, g, at, most=6, margin=margin)
+                w = ways(space, thing, g, at, most=6, margin=margin, blind=blind)
                 if w:
                     o = w[0]
                     o.cost += far + 0.002 * abs(turn) + (0.15 if len(w) < 3 else 0.0)

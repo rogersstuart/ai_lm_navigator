@@ -27,6 +27,9 @@ class Planner:
         self.occ_thresh = occ_thresh
         self.free_thresh = free_thresh
         self.unknown_penalty = unknown_penalty
+        # A more exact map of part of the floor, if there is one: (where it applies, where the robot's body
+        # does not fit), both [row, col]. See Grabber._steer.
+        self.detail = None
 
     def _layers(self):
         """Return (blocked, unknown) boolean grids indexed [row=gz, col=gx]."""
@@ -41,6 +44,10 @@ class Planner:
             nxt[:, :-1] |= infl[:, 1:]
             infl = nxt
         unknown = (p >= self.free_thresh) & (p <= self.occ_thresh)
+        if self.detail is not None:
+            here, tight = self.detail
+            infl = np.where(here, tight, infl)
+            unknown = unknown & ~here
         return infl, unknown
 
     def _free_footprint(self, blocked, r, c) -> None:

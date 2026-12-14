@@ -133,13 +133,18 @@ class Space:
         k, inside = self._index(np.asarray(p))
         return np.where(inside, self._field[k[..., 0], k[..., 1], k[..., 2]] - self.RES / 2, 1.0)
 
-    def floor_room(self) -> np.ndarray:
+    def floor_room(self, been=()) -> np.ndarray:
         """(nx, ny): metres from each point of the floor to the nearest thing that stands or sticks out
-        anywhere up to the robot's height: can its body be there?"""
+        anywhere up to the robot's height: can its body be there? `been`: places (x, y) the robot has stood
+        on -- nothing else is there, whatever the pictures say."""
         from scipy.ndimage import distance_transform_edt
         seen = (self.weight > 0) & (self.sum < 0.05 * self.weight)
         z = self.LOW + (np.arange(self.shape[2]) + 0.5) * self.RES
         columns = seen[:, :, z < 1.6].sum(2) >= 2     # (one voxel alone is noise)
+        x = self.origin[0] + (np.arange(self.shape[0]) + 0.5) * self.RES
+        y = self.origin[1] + (np.arange(self.shape[1]) + 0.5) * self.RES
+        for bx, by in been:
+            columns &= np.hypot(x[:, None] - bx, y[None, :] - by) > 0.21
         return distance_transform_edt(~columns) * self.RES if columns.any() else np.ones(self.shape[:2])
 
     def unseen(self, p) -> np.ndarray:
