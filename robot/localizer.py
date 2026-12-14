@@ -44,3 +44,7 @@ class Localizer:
 
     def pose(self):
         return self.ekf.pose()
+
+    def correct(self, known, seen) -> bool:
+        """See EKF.correct: something that stands still shows how far the estimate has drifted."""
+        return self.ekf.correct(known, seen)

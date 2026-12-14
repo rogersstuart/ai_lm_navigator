@@ -173,10 +173,15 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
 
         def watched_take(*a, **k):
             d = off()
+            if REAL["on"] in ("both", "drift"):
+                x, z, yaw = sensor.pose_now()
+                log(f"    (its idea of where it stands is off by {100 * math.dist((x, z), (c.x, c.z)):.1f} cm, "
+                    f"{abs((yaw - c.yaw + 180) % 360 - 180):.1f} degrees)")
             s, w = math.sin(math.radians(c.yaw)), math.cos(math.radians(c.yaw))
             aims.append({"right": round(100 * float(d[0] * w - d[1] * s), 1), "deep": round(100 * float(d[0] * s + d[1] * w), 1),
                          "high": round(100 * float(d[2]), 1), "away": round(100 * g._away())})
             return take(*a, **k)
+
         def watched_go(at):
             stand, arm_ways = really(at)
             go(at)
@@ -288,12 +293,15 @@ def main() -> None:
                     help="like real hardware: the robot knows its place only from wheel encoders and a gyro (drift), "
                          "and the arm's joints have some play (arm)")
     ap.add_argument("--once", action="store_true", help="no second try after a failed grab")
+    ap.add_argument("--no-landmark", action="store_true", help="don't correct the robot's position by the target")
     ap.add_argument("--no-tof", action="store_true", help="take the time-of-flight sensor off the hand")
     ap.add_argument("-v", action="store_true", help="print what the robot says (for failures)")
     args = ap.parse_args()
     c, done = None, []
     REAL["on"], RETRY["n"] = args.real, 0 if args.once else 1
     MujocoController.has_tof = not args.no_tof
+    from robot.grasp import Grabber
+    Grabber.LANDMARK = not args.no_landmark
     for room in args.rooms:
         if c is None:
             c = MujocoController(room, 640, 640)

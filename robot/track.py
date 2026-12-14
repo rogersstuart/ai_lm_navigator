@@ -188,9 +188,8 @@ class Target:
         self.evidence = (self.evidence + [shots])[-3:]
         return True
 
-    def recentre(self, shots, sideways) -> bool:
-        """It may have been pushed: look for it up to `sideways` metres left and right of the line, at
-        about the same distance, and lay the line through where it is now."""
+    def find_near(self, shots, sideways):
+        """(agreement, place): where within `sideways` metres of `p` (level with it) the thing seems to be."""
         right = np.cross(self.line, [0, 0, 1.0])
         right /= np.linalg.norm(right)
         ahead = np.cross([0, 0, 1.0], right)
@@ -204,6 +203,12 @@ class Target:
                     p = mid + a * right + b * ahead   # thing moved = original camera moved with it
                     moved = replace(self.ref, pos=self.ref.pos + p - self.p)
                     best = max(best, (self.agreement(shots, p, grid, patch, moved), p), key=lambda q: q[0])
+        return best
+
+    def recentre(self, shots, sideways) -> bool:
+        """It may have been pushed: look for it up to `sideways` metres left and right of the line, at
+        about the same distance, and lay the line through where it is now."""
+        best = self.find_near(shots, sideways)
         self.quality = best[0]
         if self.quality < self.GOOD:
             return False

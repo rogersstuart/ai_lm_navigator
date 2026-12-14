@@ -17,6 +17,7 @@ It reports failure honestly: could not measure it, no side is possible, or close
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -39,6 +40,7 @@ FRONT = 0.36                                          # the hand this far ahead 
 
 
 class Grabber:
+    LANDMARK = True                                   # use the target to take drift out of the robot's own position
     TRIES = 8                                         # standing places
 
     def __init__(self, c, sensor, follower, recorder, dbg=None, log=print) -> None:
@@ -276,6 +278,7 @@ class Grabber:
         pictures also show, in stereo, what is around it."""
         t, shots, pair, echoes = self.target, [], [], []
         before = t.p, t.ref, t.evidence, t.unsure
+        known = t.p is not None and not t.unsure
         here = self._here()
         for k, q in enumerate(self._stations(t.distance if t.p is not None else (near + far) / 2)):
             if self._arm_to(q, 0.0, "measuring: pictures from several places", here):
@@ -283,6 +286,8 @@ class Grabber:
                 echoes += self._echo()
                 if k < 2:
                     pair.append((self._hand_picture(), *self._hand_axes()))
+        if not pushed and known and len(shots) >= 3:
+            shots, pair, echoes = self._undrift(shots, pair, echoes)
         seen = len(pair) == 2 and self._add_stereo(*pair)
         if len(shots) < 3 and not seen:
             self.log(f"  no room here to photograph it from several places ({len(shots)} worked)")
@@ -293,7 +298,6 @@ class Grabber:
             if d is not None and (t.p is None or t.unsure or abs(d - t.distance) < t.slack):
                 t.p, t.unsure, ok = t.at(d + 0.25 * float((t.box[2] - t.box[0]) * d / t.ref.f)), False, True
                 self.log("  (by stereo)")
-        known = before[0] is not None and not before[3]
         jumped = not known or abs(float((t.p - before[0]) @ t.line)) > 0.05 if ok else False
         if jumped and echoes and t.echo_says(echoes, t.distance) < 0:
             # Now somewhere else than before, and the time-of-flight sensor finds nothing there: a look-alike. (Only
@@ -314,6 +318,29 @@ class Grabber:
         else:
             self.log(f"  could not measure it (match {t.quality:.2f})")
         return ok
+
+    def _undrift(self, shots, pair, echoes):
+        """Wheels and gyro drift, the target does not: if it now seems to be somewhere else, it is the robot that is
+        not where it thinks. Correct that (robot/estimator.py), and the pictures just taken with it."""
+        loc = getattr(self.sensor, "localizer", None)
+        if loc is None or not self.LANDMARK:
+            return shots, pair, echoes
+        t, was = self.target, self._at()
+        agree, p = t.find_near(shots, 0.09)
+        if agree < t.GOOD + 0.05 or not loc.correct(t.p[:2], p[:2]):
+            return shots, pair, echoes
+        now = self._at()
+        self.log(f"  the target shows that I had drifted {math.dist(was[:2], now[:2]) * 100:.1f} cm, "
+                 f"{abs((now[2] - was[2] + 180) % 360 - 180):.1f} degrees")
+
+        def point(v):
+            return to_map(to_robot(v, was), now)
+
+        def way(v):
+            return to_map(to_robot(v, was, False), now, False)
+        return ([replace(s, pos=point(s.pos), R=way(s.R)) for s in shots],
+                [(pic, point(pos), way(fwd), way(up)) for pic, pos, fwd, up in pair],
+                [(point(pos), way(fwd), way(up), zones, fov) for pos, fwd, up, zones, fov in echoes])
 
     def _echo(self) -> list:
         """The time-of-flight sensor's reading, as Target.echo_says wants it, without our own fingers in it."""

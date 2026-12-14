@@ -55,6 +55,26 @@ class EKF:
         self.P[2, 2] += self.floor_yaw
         self.P = 0.5 * (self.P + self.P.T)        # keep symmetric (mandatory before corrections)
 
+    def correct(self, known, seen, noise: float = 0.015, gate: float = 4.0) -> bool:
+        """Something that does not move is at `known` (x, z), but by the present estimate it is seen at `seen`: so
+        the estimate is off. The standard landmark update; how much of it is put down to the heading and how
+        much to the place follows from how uncertain each is. False (and no change) if the disagreement is too big
+        to be drift: then it is more likely a mistake about the thing."""
+        x, z, th = self.s
+        f, r = np.array([math.sin(th), math.cos(th)]), np.array([math.cos(th), -math.sin(th)])
+        to, got = np.array([known[0] - x, known[1] - z]), np.array([seen[0] - x, seen[1] - z])
+        off = np.array([got @ f - to @ f, got @ r - to @ r])
+        H = np.array([[-f[0], -f[1], to @ r], [-r[0], -r[1], -(to @ f)]])
+        S = H @ self.P @ H.T + np.eye(2) * noise ** 2
+        if off @ np.linalg.solve(S, off) > gate ** 2:
+            return False
+        K = self.P @ H.T @ np.linalg.inv(S)
+        self.s = self.s + K @ off
+        self.s[2] = _wrap(self.s[2])
+        A = np.eye(3) - K @ H
+        self.P = A @ self.P @ A.T + noise ** 2 * K @ K.T
+        return True
+
     def pose(self):
         return float(self.s[0]), float(self.s[1]), math.degrees(self.s[2])
 

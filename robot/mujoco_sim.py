@@ -323,6 +323,8 @@ class MujocoController:
         elif action != "Pass":
             raise ValueError(f"MujocoController does not support the action {action!r}")
         e = self._event(ok, ret)
+        if self.on_step:
+            self.on_step(self.x, self.z, self.yaw)
         if self.on_motion and ok and action.startswith(("Rotate", "Move")):
             self.on_motion()
         return e
@@ -361,6 +363,8 @@ class MujocoController:
 
     # --- the arm ------------------------------------------------------------------------
     _play, _loose = np.zeros(6), None                 # see `loosen`
+    on_step = None                                    # called with the true (x, z, yaw) after every turn or move: for
+    #                                                   simulated wheel encoders, which count all the time
     has_tof, _tof_rng = True, np.random.default_rng(0)
 
     def _fold_arm(self):

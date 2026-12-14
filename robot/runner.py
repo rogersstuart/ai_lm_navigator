@@ -167,6 +167,7 @@ def make_localizer(controller, enabled, noise: float = 0.03, vo: bool = False):
     """Build an EKF localizer seeded at the agent's start pose, or None for ground-truth pose.
     `enabled`: True, or {"seed": n} for the more realistic wheels + gyro model (odometry.WheelsAndImu).
     With vo=True, fuse monocular visual odometry to curb wheel-slip + gyro-bias drift."""
+    controller.on_step = None
     if not enabled:
         return None
     from robot.odometry import WheelsAndImu
@@ -181,7 +182,14 @@ def make_localizer(controller, enabled, noise: float = 0.03, vo: bool = False):
     if vo:
         from robot.vo import VisualOdometry
         visodom = VisualOdometry()
-    loc = Localizer(odom, EKF(x, z, yaw), vo=visodom)
+    ekf = EKF(x, z, yaw)
+    if isinstance(odom, WheelsAndImu):                # (how uncertain such hardware really leaves it)
+        ekf = EKF(x, z, yaw, dist_var_per_m=2e-4, ang_var_per_rad=5e-5, yaw_drift_var_per_m=5e-6,
+                  floor_pos=1e-6, floor_yaw=1e-7)
+    loc = Localizer(odom, ekf, vo=visodom)
+    # Encoders count all the time, not just when somebody looks: a turn and a move between two looks must not be
+    # taken for one straight line (that alone put the robot up to 26 cm off).
+    controller.on_step = None if vo else loc.observe
     loc.observe(x, z, yaw)       # start odometry HERE, or any motion before the first read is lost
     return loc
 

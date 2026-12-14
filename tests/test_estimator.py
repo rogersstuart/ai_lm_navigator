@@ -81,9 +81,43 @@ def test_wheels_and_imu_drift_little_but_do_drift():
     assert 0.002 < sorted(far)[20] < 0.06 and max(turned) < 4.0, (sorted(far)[20], max(turned))
 
 
+def test_encoders_must_count_all_the_time():
+    """Turn, then drive: read once after both, it looks like one straight line in between. Read each time it is right."""
+    from robot.odometry import WheelsAndImu
+    perfect = dict(wheel_scale=0, slip=0, gyro_scale=0, gyro_bias=0)
+    for every in (1, 2):
+        path, p = [(0.0, 0.0, 0.0)], (0.0, 0.0, 0.0)
+        for _ in range(4):
+            for d, turn in ((0, 60), (0.3, 0)):
+                p = _unicycle(p, d, turn)
+                path.append(p)
+        odom, ekf = WheelsAndImu(**perfect), EKF(*path[0])
+        for q in path[::every]:
+            ekf.predict(*odom.delta(*q))
+        off = math.hypot(ekf.pose()[0] - path[-1][0], ekf.pose()[1] - path[-1][1])
+        assert (off < 1e-6) if every == 1 else (off > 0.05), (every, off)
+
+
+def test_a_landmark_takes_the_drift_out():
+    """True pose known, estimate off: seeing one fixed thing from two sides brings it back."""
+    e = EKF(0.04, -0.03, 1.0, floor_pos=1e-6, floor_yaw=1e-7)                  # really at (0, 0), facing 0
+    for k in range(3):
+        e.P += [[1e-3, 0, 0], [0, 1e-3, 0], [0, 0, 1e-4]]
+        for mark in ((0.2, 1.0), (-0.9, 0.5)):
+            x, z, yaw = e.s                           # where it believes to see it: true view, believed pose
+            fwd, right = mark[1], mark[0]
+            seen = (x + fwd * math.sin(yaw) + right * math.cos(yaw), z + fwd * math.cos(yaw) - right * math.sin(yaw))
+            assert e.correct(mark, seen)
+    x, z, yaw = e.pose()
+    assert math.hypot(x, z) < 0.01 and abs(yaw) < 0.5, (x, z, yaw)
+    assert not e.correct((0.2, 1.0), (1.2, 1.0))      # a metre: that is no drift
+
+
 if __name__ == "__main__":
     test_perfect_odometry_reconstructs_truth()
     test_noise_causes_bounded_drift()
     test_yaw_covariance_grows_on_straight_runs()
     test_wheels_and_imu_drift_little_but_do_drift()
+    test_encoders_must_count_all_the_time()
+    test_a_landmark_takes_the_drift_out()
     print("OK: all estimator tests pass")
