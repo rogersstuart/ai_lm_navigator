@@ -43,6 +43,7 @@ class Grabber:
     # Use the target to take drift out of the robot's own position? Tried: 35 of 45 grabs with it, 40 without. Encoders
     # and a gyro drift only ~1 cm on the way to a table, less than one such sighting is off.
     LANDMARK = False
+    TRUST_HEAD = 1.6                                  # metres: measured by the head from nearer, a big thing needs no more
     ARM_FROM = 1.05                                   # metres: farther away than it can reach, the arm stays folded
     TRIES = 8                                         # standing places
 
@@ -888,7 +889,8 @@ class Grabber:
                 t.slack = 0.05
                 self._know()
                 self._look_down()
-                if self.outline is None and self._measure(t.distance - t.slack, t.distance + t.slack):
+                if self.outline is None and (self.by_head > self.TRUST_HEAD or self.thing.width < 0.07) \
+                        and self._measure(t.distance - t.slack, t.distance + t.slack):
                     self._know()                      # (not clear from above: now the arm's way of measuring)
             elif self._measure(max(t.distance - t.slack, 0.2), t.distance + t.slack):
                 t.slack = 0.03 + 0.02 * self._away()

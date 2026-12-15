@@ -293,6 +293,7 @@ def main() -> None:
                     help="like real hardware: the robot knows its place only from wheel encoders and a gyro (drift), "
                          "and the arm's joints have some play (arm)")
     ap.add_argument("--once", action="store_true", help="no second try after a failed grab")
+    ap.add_argument("--trust-head", type=float, default=None, help="metres: see Grabber.TRUST_HEAD")
     ap.add_argument("--one-eye", action="store_true", help="only one camera on the head")
     ap.add_argument("--arm-from", type=float, default=None, help="metres: from farther away the arm stays folded")
     ap.add_argument("--landmark", action="store_true", help="correct the robot's position by the target")
@@ -306,6 +307,7 @@ def main() -> None:
         MujocoController.HEAD_PAIR = 0
     from robot.grasp import Grabber
     Grabber.LANDMARK = args.landmark
+    Grabber.TRUST_HEAD = args.trust_head if args.trust_head is not None else Grabber.TRUST_HEAD
     Grabber.ARM_FROM = args.arm_from or Grabber.ARM_FROM
     for room in args.rooms:
         if c is None:
