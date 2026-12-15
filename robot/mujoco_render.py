@@ -370,7 +370,7 @@ class SceneCamera:
 class _Filament:
     """The actual renderer; lives only inside the worker process."""
 
-    NEAR, FAR = 0.05, 30.0
+    NEAR, FAR = 0.01, 30.0                            # (a real lens sees what the hand holds 2-5 cm in front of it)
 
     def __init__(self, xml: str, width: int, height: int, fov: float) -> None:
         import mujoco

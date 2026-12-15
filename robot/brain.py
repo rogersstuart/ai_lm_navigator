@@ -157,6 +157,32 @@ class VisionBrain:
                                box=_nullable(_NUMS))}})
         return json.loads(resp.choices[0].message.content or "{}")
 
+    def in_hand(self, target: str, pictures) -> dict:
+        """After a grab: is what the robot's hand holds really the target? (Nearby things of another kind get
+        picked up now and then; nothing on the robot but GPT can tell a mug from a cup.) `pictures`: from the
+        camera on the hand, and maybe a close-up from the head."""
+        views = ["PHOTO 1: from a small camera on the hand itself, just behind the two fingers, looking along them "
+                 "at what they hold (very close)."]
+        if len(pictures) > 1:
+            views.append("PHOTO 2: the hand seen from the robot's head; the arm may hide part of it.")
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text":
+                 "A robot hand with two fingers has just lifted something off a surface. " + " ".join(views) +
+                 " First describe what the fingers hold (shape, opening, handle, neck, proportions) and say what "
+                 f"it most likely is. Then decide: is it a {describe(target)}? Judge by what people would call it "
+                 "in everyday use. The fingers are known to hold something, but it may be cut off or hidden in "
+                 "the photos, and other things may be in view behind it: judge only what is between the fingers. "
+                 "Answer false only if you can clearly see that it is something else. If it is hidden or too "
+                 "unclear to tell, answer true."},
+                *({"type": "image_url", "image_url": {
+                    "url": f"data:image/jpeg;base64,{_jpeg_b64(p)}", "detail": "high"}} for p in pictures)]}],
+            response_format={"type": "json_schema", "json_schema": {
+                "name": "in_hand", "strict": True,
+                "schema": _obj(shape=_STR, what=_STR, is_target={"type": "boolean"})}})
+        return json.loads(resp.choices[0].message.content or "{}")
+
 
 @dataclass
 class View:

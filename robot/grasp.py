@@ -1,5 +1,6 @@
 """The grabbing subsystem: "pick up what is in THIS box". One box in one picture comes in; everything else
-is decided here with standard robotics methods. No language model anywhere.
+is decided here with standard robotics methods. No language model in the loop: the one thing only GPT can do,
+say whether what is now in the hand is the right thing, comes back as a single question at the end (`check`).
 
     measure   exact place of the thing: the box gives the line of sight, pictures from several known
               positions of the gripper camera give the distance along it          robot/track.py
@@ -10,6 +11,8 @@ is decided here with standard robotics methods. No language model anywhere.
     look down from above the thing: its exact outline, which way it lies, how wide it is
     move      a collision-free path for the arm (OMPL, RRT-Connect), the last bit in a straight line;
               the arm feels if it is stopped                                       robot/motion.py
+
+    check     lift it in front of the cameras on the head: is it the right thing? If not, put it back.
 
 It reports failure honestly: could not measure it, no side is possible, or closed on nothing.
 """
@@ -65,6 +68,9 @@ class Grabber:
         self.passing: list = []                       # pictures of the target taken while walking
         self.seen_from: list = []                     # see step_back
         self.looked: list = []                        # where it has looked for a way round from
+        self.check = None                             # pictures of what the hand holds -> is it the target?
+        self.lifted = None                            # (way up, way in) of the last grab
+        self.not_it: list = []                        # where something else was picked up by mistake
 
     # --- filming --------------------------------------------------------------------
     def _film(self) -> None:
@@ -916,7 +922,11 @@ class Grabber:
             self.touched = False
             got = self._take(options)
             if got == "held":
-                return self._result(True, f"picked up on attempt {misses + 1}")
+                if self._is_it():
+                    return self._result(True, f"picked up on attempt {misses + 1}")
+                self.not_it.append(to_map(arm.forward(self.c.arm()["q"])["grip"], self._at()))
+                self._put_back()
+                return self._result(False, "picked up something else and put it back")
             misses += got == "missed"
             if misses >= 3:
                 break
@@ -933,6 +943,101 @@ class Grabber:
         return self._result(False, f"missed it {misses} times" if misses else
                             "there is no side from which the arm could get at it" if not possible else
                             f"tried {len(self.tried)} places, none worked")
+
+    # --- 5. check: is it the right thing? ----------------------------------------------------------
+    def _held_middle(self, q):
+        return to_map(arm.forward(q)["grip"], self._at()) + self.lifted[2]
+
+    def _in_picture(self, p):
+        """Where world point `p` is in the head camera's picture (0..1), or None if it is not in it."""
+        pos, fwd, up = self._head_axes()
+        v = p - pos
+        z = v @ fwd
+        if z < 0.15:
+            return None
+        x, y = 0.5 + v @ np.cross(fwd, up) / z / 2, 0.5 - v @ up / z / 2
+        return (x, y, z) if 0.05 < x < 0.95 and 0.05 < y < 0.95 else None
+
+    def _hidden(self, q) -> float:
+        """How much of what the hand holds the arm's own parts hide from the head camera, with the joints at `q`."""
+        pos, mid, w, h = self._head_axes()[0], self._held_middle(q), self.thing.width, self.thing.height
+        across = np.cross(mid - pos, [0, 0, 1.0])
+        across /= np.linalg.norm(across)
+        s = np.linspace(-0.4, 0.4, 5)[:, None]
+        points = np.vstack([mid + s * w * across, mid + s * [0, 0, h]])
+        c, r = arm.balls(q, self.c.arm()["open"])
+        c, r = to_map(c, self._at()) - pos, r + 0.012            # (balls are a rough fit of the parts)
+        ray = points - pos
+        far = np.linalg.norm(ray, axis=1)
+        d = ray / far[:, None]
+        t = d @ c.T                                   # (points, balls): how far along each line of sight
+        off = np.linalg.norm(c[None] - t[..., None] * d[:, None], axis=2)
+        return float(((t > 0) & (t < far[:, None] - 0.01) & (off < r[None])).any(1).mean())
+
+    SHOWN = 0.32                                      # metres around the hand in the picture for the check
+    HIDDEN = 0.6                                      # a head picture with more of it hidden by the arm is no help
+
+    def _hand_seen(self):
+        """Close-up from the head camera of what the hand holds; None if it is not in its picture."""
+        seen = self._in_picture(self._held_middle(self.c.arm()["q"]))
+        if seen is None:
+            return None
+        x, y, z = seen
+        half = float(np.clip(max(self.SHOWN, 1.5 * self.thing.height) / z / 4, 0.06, 0.5))
+        x, y = float(np.clip(x, half, 1 - half)), float(np.clip(y, half, 1 - half))
+        return self.c.zoom_image((x - half, y - half, x + half, y + half))
+
+    def _hand_window(self):
+        """The part of the hand camera's picture with what the fingers hold in it (that is low in the picture: the
+        camera sits above the fingers): zoomed in on that, it is sharper."""
+        pos, fwd, up = self._hand_axes()
+        v = self._held_middle(self.c.arm()["q"]) - pos
+        z = v @ fwd
+        if z < 0.03:
+            return (0.0, 0.0, 1.0, 1.0)
+        x, y = 0.5 + v @ np.cross(fwd, up) / z / 2, 0.5 - v @ up / z / 2
+        half = float(np.clip(max(self.thing.width, self.thing.height) / z / 2 / 1.2, 0.2, 0.5))
+        x, y = (float(np.clip(c, half, 1 - half)) for c in (x, y))
+        return (x - half, y - half, x + half, y + half)
+
+    def _is_it(self) -> bool:
+        """Ask (in the app: GPT) whether it is the right thing, with a picture from the hand's own camera (it looks
+        along the fingers) and one from the head, holding it up where the arm hides least of it."""
+        if self.check is None:
+            return True
+        # Higher up, as a person would hold it up to look at it: from above the arm's own links hide what the hand
+        # holds. But all the way up they are at eye level. So: the height at which they hide the least of it.
+        # Straight up is the way most likely free; something above (a cabinet) just stops it.
+        q = self.c.arm()["q"]
+        lifts = np.linspace(q[0], arm.HIGH[0], 9)
+        score = [self._hidden(np.r_[z, q[1:]]) + (self._in_picture(self._held_middle(np.r_[z, q[1:]])) is None)
+                 for z in lifts]
+        best = lifts[int(np.argmin(score))]
+        if best > q[0] + 0.01:
+            path, times = motion.timed(np.array([q, np.r_[best, q[1:]]]), 0.6)
+            self._run(path, times, "lifting it to look at it", seconds=0.3, give=0.8)
+            self.lifted = (np.vstack([self.lifted[0], self.c.arm()["q"]]), *self.lifted[1:])
+        pics = [self._hand_picture(self._hand_window())]
+        head = self._hand_seen() if min(score) < self.HIDDEN else None
+        if head is not None:
+            pics.append(head)
+        self.log(f"  looking at what the hand holds: " + (f"also from the head ({min(score) * 100:.0f}% hidden by "
+                 f"the arm)" if head is not None else "the head cannot see it, only the hand's camera" +
+                 (f" ({min(score) * 100:.0f}% hidden by the arm)" if min(score) < 1 else " (out of its picture)")))
+        self.dbg["status"] = "is it the right thing?"
+        ok = bool(self.check(pics))
+        self.log(f"  what the hand holds: {'the right thing' if ok else 'SOMETHING ELSE'}")
+        return ok
+
+    def _put_back(self) -> None:
+        """Down the way it came up, let go, and out the way the hand went in: both were free a moment ago."""
+        up, way_in, _ = self.lifted
+        q = self.c.arm()["q"]
+        path, times = motion.timed(np.vstack([q, up[::-1]]), 0.6)
+        self._run(path, times, "putting it back", seconds=0.3, give=0.8)
+        self._run(None, None, open=arm.OPENING, seconds=0.5)
+        self._retreat(way_in)
+        self.touched = True
 
     def step_back(self) -> bool:
         """Away from the table, to floor from which to see the thing from a new side, and turn to it."""
@@ -1000,6 +1105,7 @@ class Grabber:
                 self._retreat(path)
             if not inside:
                 continue
+            path_in = path                            # (the way in: also the way out)
             self._run(None, None, "closing the hand", open=0.0, seconds=0.9)
             here = self.c.arm()["q"]
             up = motion.straight(np.array([grip, grip + [0, 0, 0.12]]), out, close, at, here)
@@ -1009,6 +1115,7 @@ class Grabber:
             gap = self._run(path, times, "lifting it", seconds=0.8)["open"]
             self.log(f"  fingers stopped {gap * 100:.1f} cm apart")
             if gap > 0.006:                           # something is between the fingers
+                self.lifted = (up, path_in, self.thing.p - grip)       # (+ where its middle is, from the grip)
                 return "held"
             self._run(None, None, open=arm.OPENING, seconds=0.5)
             return "missed"
@@ -1016,12 +1123,14 @@ class Grabber:
         return "blocked"
 
 
-def pick_up(new_grabber, box, look, again: int = 1) -> dict:
+def pick_up(new_grabber, box, look, again: int = 1, check=None) -> dict:
     """Grab what is in `box`; if that fails, do what a person would: step back, look from another side and start
     afresh, with nothing carried over but where it was tried from. (Of the grabs that fail, nearly half work the
     next time: a path that brushed something, one poor measurement.) `look()` = a new box in the CURRENT picture
-    of the fixed camera, or None if the thing is not in it: in the app one more question to GPT."""
+    of the fixed camera, or None if the thing is not in it: in the app one more question to GPT. `check(picture)`:
+    is what the hand holds the right thing? (In the app GPT; None: no check.)"""
     g = new_grabber()
+    g.check = check
     got = g.grab(box)
     for _ in range(again):
         if got["grasped"] or g.thing is None:
@@ -1038,8 +1147,9 @@ def pick_up(new_grabber, box, look, again: int = 1) -> dict:
             break
         g.log("  second try, from the start")
         first, views_from = got["why"], g.seen_from
+        not_it = g.not_it
         g = new_grabber()
-        g.seen_from = views_from
+        g.seen_from, g.check, g.not_it = views_from, check, not_it
         got = g.grab(box)
         got.update(why=f"{got['why']} (second try; first: {first})", tries=2)
     return got

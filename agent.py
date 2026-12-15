@@ -197,9 +197,13 @@ def run_episode(c, args, watch=None):
         if args.goal == "grab" and result["claimed"]:
             if not hasattr(c, "move_arm"):
                 raise SystemExit("--goal grab needs --sim mujoco: only that simulator has the arm.")
-            # GPT's part ends here: one box. The grabbing subsystem decides how.
+            # GPT's part is one box. The grabbing subsystem decides how; at the end GPT says if it got the right thing.
+            def check(pictures):
+                r = agent.brain.in_hand(args.target, pictures)
+                log(f"          in the hand: {r.get('what')} -> {'yes' if r.get('is_target', True) else 'NO'}")
+                return r.get("is_target", True)
             got = pick_up(lambda: Grabber(c, sensor, follower, recorder, dbg=dbg, log=log), agent.claim["box"],
-                          look=getattr(agent, "find_again", lambda: None))
+                          look=getattr(agent, "find_again", lambda: None), check=check)
             result.update(reason=got["why"], claimed=got["grasped"],
                           success=c.held(accepted_types(args.target)))         # referee: really held?
             agent.trace.append({"grasp": got})

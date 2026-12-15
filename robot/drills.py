@@ -20,6 +20,8 @@ import numpy as np
 
 RETRY = {"n": 1}                                      # fresh starts after a failed grab
 REAL = {"on": None}                                   # --real: drifting position, loose joints
+CHECKS = {"keep": None}                               # --keep-checks: folder for the pictures of what the hand holds
+LOOK = {"around": True}                               # turn left and right before the grab (the app has a map by then)
 ARGS = dict(depth="neural", depth_scale="ground", localize=False, odom_noise=0.03, vo=False, smooth=False,
             substeps=1)
 ARRIVED = 0.30                                        # m from the goal that still counts as there
@@ -118,7 +120,7 @@ def _robot(c, watch, log):
         watch.agent = NS(dbg=dbg, claim=None)
         show_live(watch, sensor, grid, rec)
     rec.capture(c)
-    for action in ("RotateLeft", "RotateRight", "RotateRight", "RotateLeft"):       # what's around?
+    for action in ("RotateLeft", "RotateRight", "RotateRight", "RotateLeft") if LOOK["around"] else ():  # what's around?
         rec.step(c, action, degrees=90)
         f = sensor.read()
         grid.update(f)
@@ -198,7 +200,16 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
     def look():                                       # what GPT would say, asked once more
         truth.clear()                                 # (it may have been pushed)
         return box_of(c, oid, np.random.default_rng(seed + 1))
-    got = pick_up(new_grabber, box, look, again=RETRY["n"])
+    def check(pics):                                  # what GPT would say about the pictures of the hand
+        ok = c.held({kind}, only=oid)
+        out["checks"] = out.get("checks", []) + [ok]
+        if CHECKS["keep"]:
+            from PIL import Image
+            for i, pic in enumerate(pics):
+                Image.fromarray(pic).save(f"{CHECKS['keep']}/{c.scene}_{kind}_{len(out['checks'])}"
+                                          f"{'_hand' if i == 0 else '_head'}_{'yes' if ok else 'NO'}.jpg")
+        return ok
+    got = pick_up(new_grabber, box, look, again=RETRY["n"], check=check)
     out["tries"] = got.get("tries", 1)
     out["aims"] = aims
     ok = c.held({kind}, only=oid)
@@ -293,6 +304,8 @@ def main() -> None:
                     help="like real hardware: the robot knows its place only from wheel encoders and a gyro (drift), "
                          "and the arm's joints have some play (arm)")
     ap.add_argument("--once", action="store_true", help="no second try after a failed grab")
+    ap.add_argument("--keep-checks", metavar="DIR", help="save the pictures of what the hand holds")
+    ap.add_argument("--no-look-around", action="store_true", help="no turning left and right before the grab")
     ap.add_argument("--trust-head", type=float, default=None, help="metres: see Grabber.TRUST_HEAD")
     ap.add_argument("--one-eye", action="store_true", help="only one camera on the head")
     ap.add_argument("--arm-from", type=float, default=None, help="metres: from farther away the arm stays folded")
@@ -302,6 +315,8 @@ def main() -> None:
     args = ap.parse_args()
     c, done = None, []
     REAL["on"], RETRY["n"] = args.real, 0 if args.once else 1
+    LOOK["around"] = not args.no_look_around
+    CHECKS["keep"] = args.keep_checks
     MujocoController.has_tof = args.tof
     if args.one_eye:
         MujocoController.HEAD_PAIR = 0

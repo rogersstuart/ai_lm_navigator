@@ -273,6 +273,16 @@ def test_schema_is_strict():
     assert SCHEMA["properties"]["action"]["enum"] == list(ACTIONS)
 
 
+def test_gpt_checks_what_the_hand_holds():
+    """After a grab GPT gets the hand camera's picture (and the head's, if any) and says if it is the target."""
+    client = FakeClient(lambda req: {"shape": "tall, narrow", "what": "a pepper shaker", "is_target": False})
+    pic = np.zeros((64, 64, 3), np.uint8)
+    r = VisionBrain(model="m", client=client).in_hand("SaltShaker", [pic, pic])
+    content = client.requests[-1]["messages"][0]["content"]
+    assert r["is_target"] is False and sum(c["type"] == "image_url" for c in content) == 2
+    assert "PHOTO 2" in content[0]["text"] and client.requests[-1]["response_format"]["json_schema"]["strict"]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
