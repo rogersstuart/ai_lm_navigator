@@ -20,7 +20,8 @@ import numpy as np
 
 RETRY = {"n": 1}                                      # fresh starts after a failed grab
 REAL = {"on": None}                                   # --real: drifting position, loose joints
-CHECKS = {"keep": None}                               # --keep-checks: folder for the pictures of what the hand holds
+GPT = {"brain": None}                                 # --gpt: the real GPT boxes the target in the close-ups
+CHECKS = {"keep": None, "held": False}                               # --keep-checks: folder for the pictures of what the hand holds
 LOOK = {"around": True}                               # turn left and right before the grab (the app has a map by then)
 ARGS = dict(depth="neural", depth_scale="ground", localize=False, odom_noise=0.03, vo=False, smooth=False,
             substeps=1)
@@ -52,6 +53,26 @@ def box_of(c, oid, rng=None):
     if rng is not None:
         box = box + rng.normal(0, 0.0015, 4)
     return [float(q) for q in box] if box.min() > 0 and box.max() < 1 else None
+
+
+def box_in_hand(c, oid, window, rng):
+    """What GPT would say about a close-up (`window` of the hand camera's real picture): the target's box in it, or
+    None if it is not in it."""
+    from robot import arm
+    o = _object(c, oid)
+    pos, fwd, up = arm.camera(c.real_arm()["q"])
+    eye, fwd, up = c.to_world(pos), c.to_world(fwd, False), c.to_world(up, False)
+    seen = [p for p in o["points"] if c._sees({**o, "points": p[None]}, eye, fwd, up)]
+    if len(seen) < 4:
+        return None
+    v = np.array(seen) - eye
+    z = v @ fwd
+    x, y = 0.5 + v @ np.cross(fwd, up) / z / 2, 0.5 - v @ up / z / 2
+    x0, y0, x1, y1 = window
+    box = np.array([(x.min() - x0) / (x1 - x0), (y.min() - y0) / (y1 - y0), (x.max() - x0) / (x1 - x0),
+                    (y.max() - y0) / (y1 - y0)]) + rng.normal(0, 0.01, 4)      # (a box drawn by GPT is a bit off)
+    mid = (box[:2] + box[2:]) / 2
+    return [float(q) for q in np.clip(box, 0, 1)] if (mid > 0).all() and (mid < 1).all() else None
 
 
 def true_space(c, oid):
@@ -206,10 +227,25 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
         if CHECKS["keep"]:
             from PIL import Image
             for i, pic in enumerate(pics):
-                Image.fromarray(pic).save(f"{CHECKS['keep']}/{c.scene}_{kind}_{len(out['checks'])}"
+                Image.fromarray(pic).save(f"{CHECKS['keep']}/{c.scene}_{kind}_{start[0]:+.1f}{start[1]:+.1f}_{len(out['checks'])}"
                                           f"{'_hand' if i == 0 else '_head'}_{'yes' if ok else 'NO'}.jpg")
         return ok
-    got = pick_up(new_grabber, box, look, again=RETRY["n"], check=check)
+    close_rng = np.random.default_rng(seed + 2)
+
+    def look_close(pic, window):                      # what GPT would say about the close-up
+        b = box_in_hand(c, oid, window, close_rng)
+        if GPT["brain"]:                              # ask the real one instead
+            r = GPT["brain"].find_close(kind, pic)
+            said = r.get("box") if r.get("is_target") and len(r.get("box") or []) == 4 else None
+            log(f"    (close look, GPT: {r.get('seen')} -> {said}; really {b})")
+            b = said
+        out["close"] = out.get("close", []) + [b is not None]
+        if CHECKS["keep"]:
+            from PIL import Image
+            Image.fromarray(pic).save(f"{CHECKS['keep']}/{c.scene}_{kind}_{start[0]:+.1f}{start[1]:+.1f}_close"
+                                      f"{len(out['close'])}_{'yes' if b else 'NO'}.jpg")
+        return b
+    got = pick_up(new_grabber, box, look, again=RETRY["n"], check=check if CHECKS["held"] else None, look_close=look_close)
     out["tries"] = got.get("tries", 1)
     out["aims"] = aims
     ok = c.held({kind}, only=oid)
@@ -304,6 +340,9 @@ def main() -> None:
                     help="like real hardware: the robot knows its place only from wheel encoders and a gyro (drift), "
                          "and the arm's joints have some play (arm)")
     ap.add_argument("--once", action="store_true", help="no second try after a failed grab")
+    ap.add_argument("--gpt", action="store_true", help="the real GPT looks at the close-ups, not the simulator "
+                    "(costs a few cents; needs OPENAI_API_KEY)")
+    ap.add_argument("--check-held", action="store_true", help="after lifting, the simulator says if it is the right thing")
     ap.add_argument("--keep-checks", metavar="DIR", help="save the pictures of what the hand holds")
     ap.add_argument("--no-look-around", action="store_true", help="no turning left and right before the grab")
     ap.add_argument("--trust-head", type=float, default=None, help="metres: see Grabber.TRUST_HEAD")
@@ -316,7 +355,10 @@ def main() -> None:
     c, done = None, []
     REAL["on"], RETRY["n"] = args.real, 0 if args.once else 1
     LOOK["around"] = not args.no_look_around
-    CHECKS["keep"] = args.keep_checks
+    CHECKS["keep"], CHECKS["held"] = args.keep_checks, args.check_held
+    if args.gpt:
+        from robot.brain import VisionBrain
+        GPT["brain"] = VisionBrain(model="gpt-6-luna")
     MujocoController.has_tof = args.tof
     if args.one_eye:
         MujocoController.HEAD_PAIR = 0

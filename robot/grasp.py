@@ -12,6 +12,8 @@ say whether what is now in the hand is the right thing, comes back as a single q
     move      a collision-free path for the arm (OMPL, RRT-Connect), the last bit in a straight line;
               the arm feels if it is stopped                                       robot/motion.py
 
+    aim       just before closing in, a close-up from the hand camera: where in it is the target? If that is not
+              where the hand aims, correct the aim and look again (`look_close`).
     check     lift it in front of the cameras on the head: is it the right thing? If not, put it back.
 
 It reports failure honestly: could not measure it, no side is possible, or closed on nothing.
@@ -42,6 +44,16 @@ REACH_ENOUGH = 0.045                                  # metres short of the grip
 FRONT = 0.36                                          # the hand this far ahead for taking pictures
 
 
+def on_line(eye, ray, p) -> np.ndarray:
+    """The point on the line of sight `ray` from `eye` that fits an earlier estimate `p` best: at the same height if
+    the camera looks down on it, else the nearest one."""
+    if ray[2] < -0.35:
+        d = (p[2] - eye[2]) / ray[2]
+        if d > 0.03:
+            return eye + d * ray
+    return eye + max(float((p - eye) @ ray), 0.03) * ray
+
+
 class Grabber:
     # Use the target to take drift out of the robot's own position? Tried: 35 of 45 grabs with it, 40 without. Encoders
     # and a gyro drift only ~1 cm on the way to a table, less than one such sighting is off.
@@ -69,6 +81,10 @@ class Grabber:
         self.seen_from: list = []                     # see step_back
         self.looked: list = []                        # where it has looked for a way round from
         self.check = None                             # pictures of what the hand holds -> is it the target?
+        self.look_close = None                        # (close-up, its window) -> box of the target in it, or None
+        self.reaimed = 0                              # how often a close look has corrected the aim
+        self.cut = False                              # the box it was corrected by was cut off by the picture's edge
+        self.confirmed = None                         # where the target was when a close look last confirmed it
         self.lifted = None                            # (way up, way in) of the last grab
         self.not_it: list = []                        # where something else was picked up by mistake
 
@@ -404,7 +420,11 @@ class Grabber:
         several places, too."""
         t = self.target
         self._take_head_view()
-        d = self._stereo_distance(near, far) if self.views and self.views[-1][5] is not None else None
+        # While only the depth model's rough guess is known, the near limit comes from that guess, and it can be far
+        # off (once 3.9 m for a mug 1.5 m away). Stereo is the better measurement: from close by, the first surface
+        # on the line of sight is what the box looks at.
+        start, end = (0.3, max(far, 5.0)) if t.unsure else (near, far)
+        d = self._stereo_distance(start, end) if self.views and self.views[-1][5] is not None else None
         if d is not None:                             # both cameras on the head see it
             t.p, t.unsure = t.at(d + 0.25 * float((t.box[2] - t.box[0]) * d / t.ref.f)), False
             self.by_head = self._away()
@@ -921,6 +941,14 @@ class Grabber:
                 continue
             self.touched = False
             got = self._take(options)
+            if got == "re-aimed":                     # (it may be another thing than was outlined from above)
+                self.outline = None
+                self.tried.pop()                      # nothing wrong with this place: it may well be the best again
+                self._know()
+                continue
+            if got == "not there":
+                self.not_it.append(self.thing.p.copy())
+                return self._result(False, "close up, it is not where the hand was about to take it")
             if got == "held":
                 if self._is_it():
                     return self._result(True, f"picked up on attempt {misses + 1}")
@@ -943,6 +971,55 @@ class Grabber:
         return self._result(False, f"missed it {misses} times" if misses else
                             "there is no side from which the arm could get at it" if not possible else
                             f"tried {len(self.tried)} places, none worked")
+
+    # --- 4b. aim: is the hand about to take the right thing, at the right spot? ----------------------------
+    REAIM = 3                                         # corrections per try
+    AIM_OK = 0.025                                    # metres from where the hand aims to the middle of the box, plus
+                                                      # a fifth of its size (seen at a slant, a box's middle is not
+                                                      # quite its middle); the fingers allow for more than that
+
+    def _aim(self) -> str:
+        """A close-up from the hand camera, nothing in the hand and nothing in the way, and the target's box in it
+        (in the app from GPT). "yes", "re-aimed" (corrected: look again from there) or "not there"."""
+        p = self.thing.p
+        if self.look_close is None or (self.confirmed is not None and np.linalg.norm(p - self.confirmed) < 0.02):
+            return "yes"
+        pos, fwd, up = self._hand_axes()
+        v = p - pos
+        z = v @ fwd
+        if z < 0.05:
+            return "yes"
+        x, y = 0.5 + v @ np.cross(fwd, up) / z / 2, 0.5 - v @ up / z / 2
+        half = float(np.clip(0.75 * max(self.thing.width, self.thing.height, 0.06) / z, 0.1, 0.5))  # ~3x its size
+        cx, cy = (float(np.clip(c, half, 1 - half)) for c in (x, y))
+        win = (cx - half, cy - half, cx + half, cy + half)
+        self.dbg["status"] = "a close look: is it the right thing?"
+        pic = self._hand_picture(win)
+        box = self.look_close(pic, win)
+        if box is None:
+            # (Going on regardless was tried, as GPT wrongly says "no" to 5% of such pictures: it took a glass for an egg.)
+            self.log("  close up, there is no such thing where the hand is about to take it")
+            return "not there"
+        shot = Shot.make(pic, pos, fwd, up, win)
+        px = np.asarray(box, float) * np.tile([pic.shape[1], pic.shape[0]], 2)
+        seen = shot.ray((px[:2] + px[2:]) / 2)
+        off = float(np.linalg.norm(np.cross(v, seen)))
+        self.log(f"  close up, the middle of its box is {off * 100:.1f} cm from where the hand aims")
+        cut = min(box) < 0.01 or max(box) > 0.99      # partly outside the picture: its size is not known yet
+        whole_at_last, self.cut = self.cut and not cut, cut
+        if off < self.AIM_OK + 0.2 * max(self.thing.width, self.thing.height) and not whole_at_last:
+            self.confirmed = p.copy()
+            return "yes"
+        self.reaimed += 1
+        if self.reaimed > self.REAIM:
+            self.log("  still not where the hand aims")
+            return "not there"
+        # No new measurement (pictures from other places look too different from one taken this close: 19 of 25 failed):
+        # its height is known, the box tells the direction. The next close-up, from the new place, checks that.
+        t = self.target = Target(shot, px)
+        t.p, t.slack = on_line(pos, seen, p), 0.05
+        self.log(f"  aiming anew: {np.linalg.norm(t.p - p) * 100:.0f} cm from where I thought")
+        return "re-aimed"
 
     # --- 5. check: is it the right thing? ----------------------------------------------------------
     def _held_middle(self, q):
@@ -1079,6 +1156,9 @@ class Grabber:
                          room(self.space, np.array([o.q_before, o.q]), at, w).min() > MARGIN), o.gap)
             if not self._arm_to(o.q_before, hand, "reaching for it"):
                 continue
+            aim = self._aim()
+            if aim != "yes":
+                return aim
             grip, out, close = g.grip[o.grasp], g.out[o.grasp], g.close[o.grasp]
             now = self.c.arm()["q"]
             ahead = to_map(arm.forward(now)["grip"], at)
@@ -1123,14 +1203,15 @@ class Grabber:
         return "blocked"
 
 
-def pick_up(new_grabber, box, look, again: int = 1, check=None) -> dict:
+def pick_up(new_grabber, box, look, again: int = 1, check=None, look_close=None) -> dict:
     """Grab what is in `box`; if that fails, do what a person would: step back, look from another side and start
     afresh, with nothing carried over but where it was tried from. (Of the grabs that fail, nearly half work the
     next time: a path that brushed something, one poor measurement.) `look()` = a new box in the CURRENT picture
     of the fixed camera, or None if the thing is not in it: in the app one more question to GPT. `check(picture)`:
-    is what the hand holds the right thing? (In the app GPT; None: no check.)"""
+    is what the hand holds the right thing? `look_close(close-up, window)`: the target's box in a close-up from the
+    hand camera, or None. (Both in the app GPT; None: no such check.)"""
     g = new_grabber()
-    g.check = check
+    g.check, g.look_close = check, look_close
     got = g.grab(box)
     for _ in range(again):
         if got["grasped"] or g.thing is None:
@@ -1149,7 +1230,7 @@ def pick_up(new_grabber, box, look, again: int = 1, check=None) -> dict:
         first, views_from = got["why"], g.seen_from
         not_it = g.not_it
         g = new_grabber()
-        g.seen_from, g.check, g.not_it = views_from, check, not_it
+        g.seen_from, g.check, g.look_close, g.not_it = views_from, check, look_close, not_it
         got = g.grab(box)
         got.update(why=f"{got['why']} (second try; first: {first})", tries=2)
     return got

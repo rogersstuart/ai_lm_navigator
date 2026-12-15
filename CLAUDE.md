@@ -85,10 +85,14 @@ all approach sides known up front ("observe; if there are things in the way try 
 - `robot/stand.py`: every floor spot x every grasp at once (~0.1 s) = all sides it can be taken from.
 - `robot/motion.py`: OMPL RRT-Connect, wide berth first. `robot/grasp.py` ties it together.
 - `grasp.pick_up`: if a grab fails, step back, look from another side (one more box from GPT), start afresh once.
-- After lifting, GPT checks what the hand holds (`check`, `brain.in_hand`; user decision: no classifier on board):
-  a close-up from the hand camera plus, if the arm hides little of it, one from the head (the lift goes to the height
-  where the arm hides least). Wrong thing: set it down the way it came up, back out, second try. In the drills the
-  referee answers, so they show the mechanics, not how well GPT reads the pictures (`--keep-checks DIR` saves them).
+- Just before the hand closes in, GPT boxes the target once more in a close-up from the hand camera (`look_close`,
+  `brain.find_close`; the user's idea). Box off from where the hand aims: correct the aim (known height + new line of
+  sight) and look again; do NOT measure anew from several places, that failed 19 of 25 times. Not in the picture: step
+  back, second try. Real gpt-6-luna on 150 saved close-ups (2026-12-15): finds the target in 95%, boxes are tight. It
+  cannot tell salt from pepper shakers.
+- Asking GPT after lifting what the hand holds (`brain.in_hand`, drills `--check-held`) is OFF: with the real GPT it
+  rejected 14 of 114 right grabs and caught 0 of 2 wrong ones. Held things are too close and cut off.
+- In the drills the simulator plays GPT, always right. `--gpt` lets the real one look at the close-ups (a few cents).
   The renderer's near plane is 1 cm: at 5 cm it cut away the near side of what the hand held (an apple was a shell).
 Measured and dropped, don't retry without a new idea: a distance (ToF) sensor in the hand, the target as a landmark
 against drift, outlines from above by height instead of colour.
@@ -100,8 +104,8 @@ no GPT, the simulator hands over the box and referees. `python -m robot.drills g
 Use these to judge any change to grabbing or driving; single runs mislead. The exam is a fixed list of 135 grabs,
 `--cases eval/grab_cases.json` (~2.5 h in two processes; the same version varies by 5-8 cases). `--real` = like real
 hardware: position from wheel encoders + gyro (`odometry.WheelsAndImu`), play in the arm's joints
-(`MujocoController.loosen`). Always report that score too: 87% with perfect hardware, 81% with `--real` (2026-12-14); 92% with `--real`
-since the head cameras and the in-hand check (2026-12-15, 0 grabs wrongly sure, was 5).
+(`MujocoController.loosen`). Always report that score too: 87% with perfect hardware, 81% with `--real` (2026-12-14); 90-92% with `--real`
+since the head cameras and the close look (2026-12-15: 124 and 122 of 135, 0 grabs wrongly sure, was 5).
 Play turns the camera between two pictures; `stereo.level` works that out from the pictures themselves.
 
 **The app (`app.py`, `gui/`, `Robot Navigator.bat`)**: the user's graphical front end -- choose map, start

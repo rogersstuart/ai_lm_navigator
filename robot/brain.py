@@ -157,6 +157,25 @@ class VisionBrain:
                                box=_nullable(_NUMS))}})
         return json.loads(resp.choices[0].message.content or "{}")
 
+    def find_close(self, target: str, crop) -> dict:
+        """Just before the hand closes in: where in this close-up from the hand camera is the target? Its box lets
+        the robot check that it is aiming at the right thing, and at the right spot of it."""
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text":
+                 "This close-up comes from a camera on a robot's hand, which is about to pick something up. "
+                 f"Is there a {describe(target)} in it? Judge by what people would call it in everyday use; "
+                 "something of a different kind that merely looks similar does not count. First describe what "
+                 "you see near the middle. If there is one, give its tight `box` [x0, y0, x1, y1] in this photo "
+                 "(0..1, x from the left, y from the top); if there are several, the one nearest the middle."},
+                {"type": "image_url", "image_url": {
+                    "url": f"data:image/jpeg;base64,{_jpeg_b64(crop)}", "detail": "high"}}]}],
+            response_format={"type": "json_schema", "json_schema": {
+                "name": "find_close", "strict": True,
+                "schema": _obj(seen=_STR, is_target={"type": "boolean"}, box=_nullable(_NUMS))}})
+        return json.loads(resp.choices[0].message.content or "{}")
+
     def in_hand(self, target: str, pictures) -> dict:
         """After a grab: is what the robot's hand holds really the target? (Nearby things of another kind get
         picked up now and then; nothing on the robot but GPT can tell a mug from a cup.) `pictures`: from the

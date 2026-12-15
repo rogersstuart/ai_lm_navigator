@@ -140,7 +140,17 @@ def test_feels_an_obstacle(c):
     assert r["stopped"] is not None and r["stopped"] < 1.0
 
 
+def test_a_close_look_corrects_the_aim():
+    """The box in a close-up gives a new line of sight; with the known height that is a place."""
+    eye, true = np.array([0.0, 0.0, 1.2]), np.array([0.10, 0.05, 0.95])
+    ray = (true - eye) / np.linalg.norm(true - eye)
+    assert np.allclose(grasp.on_line(eye, ray, np.array([0.02, 0.12, 0.95])), true)      # looking down: exact
+    level = np.array([0.0, 1.0, 0.0])
+    assert np.allclose(grasp.on_line(eye, level, np.array([0.08, 0.3, 1.2])), [0, 0.3, 1.2])
+
+
 if __name__ == "__main__":
+    test_a_close_look_corrects_the_aim()
     test_gpt_has_no_part_in_grabbing()
     test_every_side_is_known_and_a_blocked_one_drops_out()
     test_the_arm_finds_its_way_round_an_obstacle()

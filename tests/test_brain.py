@@ -283,6 +283,12 @@ def test_gpt_checks_what_the_hand_holds():
     assert "PHOTO 2" in content[0]["text"] and client.requests[-1]["response_format"]["json_schema"]["strict"]
 
 
+def test_gpt_boxes_the_target_close_up():
+    client = FakeClient(lambda req: {"seen": "a mug", "is_target": True, "box": [0.4, 0.3, 0.6, 0.7]})
+    r = VisionBrain(model="m", client=client).find_close("Mug", np.zeros((64, 64, 3), np.uint8))
+    assert r["box"] == [0.4, 0.3, 0.6, 0.7] and client.requests[-1]["response_format"]["json_schema"]["strict"]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
