@@ -147,6 +147,8 @@ class MujocoController:
                 continue
             self.objects.append({"body": b, "home": d.xpos[b].copy(), "id": name, "type": kind, "root": root[b],
                                  "size": hi - lo, "pos": (lo + hi) / 2, "points": np.array(pts)[:60],
+                                 "turned": d.xmat[b].reshape(3, 3).copy(),
+                                 "shape": every if m.body_dofnum[b] == 6 and len(mesh) == len(geoms) else None,
                                  "narrow": _narrowest(np.concatenate(mesh)) if len(geoms) == len(mesh)
                                  else float(min((hi - lo)[:2]))})
 
@@ -478,10 +480,19 @@ class MujocoController:
     def _sync_objects(self):
         """Follow things that physics (or a reset) has moved."""
         for o in self.objects:
-            shift = self.d.xpos[o["body"]] - o["home"]
-            if np.abs(shift).max() > 1e-3:
-                o["pos"], o["points"] = o["pos"] + shift, o["points"] + shift
-                o["home"] = self.d.xpos[o["body"]].copy()
+            at, turned = self.d.xpos[o["body"]], self.d.xmat[o["body"]].reshape(3, 3)
+            if o["shape"] is not None and np.abs(turned - o["turned"]).max() > 0.01:      # tipped over, rolled, turned
+                turn = turned @ o["turned"].T
+                for k in ("points", "shape"):
+                    o[k] = at + (o[k] - o["home"]) @ turn.T
+                lo, hi = o["shape"].min(0), o["shape"].max(0)
+                o.update(size=hi - lo, pos=(lo + hi) / 2, narrow=_narrowest(o["shape"]), home=at.copy(), turned=turned.copy())
+            elif np.abs(at - o["home"]).max() > 1e-3:
+                shift = at - o["home"]
+                for k in ("pos", "points", "shape"):
+                    if o[k] is not None:
+                        o[k] = o[k] + shift
+                o["home"] = at.copy()
 
     def hand_camera(self):
         """(position, forward, up) of the camera in the palm, in robot terms: (right, forward, up) axes at

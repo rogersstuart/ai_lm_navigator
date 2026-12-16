@@ -157,24 +157,47 @@ class VisionBrain:
                                box=_nullable(_NUMS))}})
         return json.loads(resp.choices[0].message.content or "{}")
 
-    def find_close(self, target: str, crop) -> dict:
-        """Just before the hand closes in: where in this close-up from the hand camera is the target? Its box lets
-        the robot check that it is aiming at the right thing, and at the right spot of it."""
+    def find_close(self, target: str, crop, chosen, knocked: bool = False) -> dict:
+        """Just before the hand closes in: where in this close-up from the hand camera is the thing GPT chose? Its box
+        lets the robot check that it is aiming at the right thing, and at the right spot of it. `chosen`: the picture
+        it was chosen in, with its box drawn (grasp.chosen_picture). Asked for the SAME thing and not for its name:
+        from this close a ladle is a stick and a cup seen from above is anything. `knocked`: the hand has just
+        knocked against it, and this is the picture to find it in again."""
+        near = ("The hand has just knocked against it: it may have fallen over, turned or rolled away, so it may lie "
+                "on its side, anywhere in the picture. If several things fit, take the one that is not standing where "
+                "it stood in PHOTO 1.") if knocked else (
+                "If several things fit (twins like salt and pepper, two potatoes), take the one nearest the middle, "
+                "where the hand is aiming, unless its neighbours clearly show that it is the other one; left and "
+                "right may be swapped from where the hand looks.")
+        photo = lambda p: {"type": "image_url", "image_url": {
+            "url": f"data:image/jpeg;base64,{_jpeg_b64(p)}", "detail": "high"}}
         resp = self.client.chat.completions.create(
             model=self.model,
             messages=[{"role": "user", "content": [
                 {"type": "text", "text":
-                 "This close-up comes from a camera on a robot's hand, which is about to pick something up. "
-                 f"Is there a {describe(target)} in it? Judge by what people would call it in everyday use; "
-                 "something of a different kind that merely looks similar does not count. First describe what "
-                 "you see near the middle. If there is one, give its tight `box` [x0, y0, x1, y1] in this photo "
-                 "(0..1, x from the left, y from the top); if there are several, the one nearest the middle."},
-                {"type": "image_url", "image_url": {
-                    "url": f"data:image/jpeg;base64,{_jpeg_b64(crop)}", "detail": "high"}}]}],
+                 f"A robot wants to pick up the {describe(target)} marked with the magenta box in PHOTO 1, taken by "
+                 "the camera on its head. PHOTO 2 is a close-up from the camera on its hand, which should now be near "
+                 "that object, usually above it. But the robot may have gone to the wrong thing: you are the check. "
+                 "Is the very same object in PHOTO 2, and where? Compare colour, material and shape, part by part. "
+                 "A different angle, only a part in view or glass being see-through explains a different outline; "
+                 "nothing explains a different colour or material. Whether the marked object deserves its name is "
+                 f"settled; only compare what you see. {near} "
+                 "The robot's dark fingers may show at the lower corners."},
+                {"type": "text", "text": "PHOTO 1:"}, photo(chosen),
+                {"type": "text", "text": "PHOTO 2:"}, photo(crop),
+                {"type": "text", "text":
+                 "First `marked`: the marked object's colour, material, shape and parts, and its neighbours in PHOTO 1. "
+                 "Then `seen`: the same for the things in PHOTO 2, without assuming that one of them is the marked "
+                 "object. Then `same`: which of them fits, and what speaks for and against it. Then its tight `box` "
+                 "[x0, y0, x1, y1] in PHOTO 2 (0..1, x from the left, y from the top), around all of it that is in "
+                 "view, or null if none of them can be the marked object."}]}],
             response_format={"type": "json_schema", "json_schema": {
                 "name": "find_close", "strict": True,
-                "schema": _obj(seen=_STR, is_target={"type": "boolean"}, box=_nullable(_NUMS))}})
-        return json.loads(resp.choices[0].message.content or "{}")
+                "schema": _obj(marked=_STR, seen=_STR, same=_STR, box=_nullable(_NUMS))}})
+        r = json.loads(resp.choices[0].message.content or "{}")
+        if len(r.get("box") or []) != 4:
+            r["box"] = None
+        return r
 
     def in_hand(self, target: str, pictures) -> dict:
         """After a grab: is what the robot's hand holds really the target? (Nearby things of another kind get

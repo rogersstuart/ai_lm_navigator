@@ -81,7 +81,10 @@ class Grabber:
         self.seen_from: list = []                     # see step_back
         self.looked: list = []                        # where it has looked for a way round from
         self.check = None                             # pictures of what the hand holds -> is it the target?
-        self.look_close = None                        # (close-up, its window) -> box of the target in it, or None
+        self.look_close = None                        # (close-up, its window, `chosen`) -> box of the target in it, or None
+        self.find_lost = None                         # the same question after it was knocked: -> its box, or None
+        self.chosen = None                            # the picture the target was chosen in, its box drawn
+        self.vague = 0                                # how often it was not sure enough of the place to grab
         self.reaimed = 0                              # how often a close look has corrected the aim
         self.cut = False                              # the box it was corrected by was cut off by the picture's edge
         self.confirmed = None                         # where the target was when a close look last confirmed it
@@ -160,7 +163,15 @@ class Grabber:
         """Move to joints `q` by a collision-free path. False if there is none or it was stopped."""
         now = self.c.arm()
         space, at, wide = space or self._here(), self._at(), max(gap, now["open"])
-        way = motion.path(space, now["q"], q, at, gap=wide)
+        # For the hand closing in, the target is no obstacle (Space.around). On the way there it is: the arm used to
+        # sweep light things over without feeling it. If there is no way past it, then at least past its core.
+        way = None
+        for part in (1.0, 0.5, 0.0):
+            space.guard = self._body_of_it(part)
+            way = motion.path(space, now["q"], q, at, gap=wide)
+            if way is not None or space.guard is None:
+                break
+        space.guard = None
         if way is None:
             self.log(f"  no path for the arm (room where it is {room(space, now['q'], at, wide) * 100:.0f} cm, "
                      f"where it should go {room(space, q, at, wide) * 100:.0f} cm)")
@@ -172,6 +183,13 @@ class Grabber:
         self._remember_bump(path)
         self._retreat(path)
         return False
+
+    def _body_of_it(self, part):
+        """The target as an obstacle for the arm: a cylinder around it, `part` of its radius (None: no obstacle)."""
+        t = self.thing
+        if t is None or not part or self.lifted is not None:
+            return None
+        return (*t.p[:2], part * max(t.width, t.length or 0) / 2, t.table, t.p[2] + t.height / 2)
 
     def _remember_bump(self, path) -> None:
         """Something is just ahead of where the arm was stopped. Mark that in the map, so that the next path
@@ -252,6 +270,7 @@ class Grabber:
         cx, cy = (float(np.clip(v, half, 1 - half)) for v in ((x0 + x1) / 2, (y0 + y1) / 2))
         win = (cx - half, cy - half, cx + half, cy + half)
         pic = self.c.zoom_image(win)
+        self.chosen = chosen_picture(self.c, box) if self.look_close or self.find_lost else None
         n = pic.shape[0] / (2 * half)
         ref = Shot.make(pic, *self._head_axes(), win)
         t = self.target = Target(ref, [(x0 - win[0]) * n, (y0 - win[1]) * n, (x1 - win[0]) * n, (y1 - win[1]) * n])
@@ -499,7 +518,7 @@ class Grabber:
         t = self.target
         w, seen = (float(v) for v in t.size)
         down = -float(t.line[2])                      # looking down on it, its top adds to the height seen
-        flat = math.sqrt(1 - down * down)
+        flat = max(math.sqrt(1 - down * down), 0.35)  # (seen from right above its height does not show)
         upright, round_ = (seen - w * down) / flat, math.sqrt(max(seen ** 2 - (w * down) ** 2, 0)) / flat
         h = max(0.012, (upright + round_) / 2)        # (a cup is one, a potato the other)
         levels = self._table_levels(t.p, w)
@@ -660,9 +679,13 @@ class Grabber:
         self._watching(lambda: self.follower.goto(tuple(at[:2]), max_actions=70, log=False, arrive_m=0.06, floor=True,
                                                   max_travel=1.3 * min(float(walk[row, col]), 8.0) + 0.4))
         rest = math.dist(self._at()[:2], at[:2])
-        if 0.04 < rest < 0.50:
-            self._turn_to(at[:2])
-            self._creep(rest)
+        if 0.04 < rest < 0.50:                        # forwards or backwards, whichever takes less turning
+            x, y, yaw = self._at()
+            way, then = (math.degrees(math.atan2(p[0] - x, p[1] - y)) for p in (at, self.thing.p))
+            wrap = lambda a: (a + 180) % 360 - 180
+            ahead, back = (abs(wrap(h - yaw)) + abs(wrap(then - h)) for h in (way, way + 180))
+            self._turn(wrap(way + (180 if back < ahead else 0) - yaw))
+            self._creep(-rest if back < ahead else rest)
 
     def _explore(self, at) -> bool:
         """No way to `at` is known. What closes it off may be wrong: from afar the depth model puts walls across
@@ -738,11 +761,16 @@ class Grabber:
             if step:
                 self._turn_to(self.thing.p)
                 self._creep(step)
-            self._turn_to(self.thing.p)
-            self._turn(turn)
-            found = ways(self.space, self.thing, g, self._at(), most=40, margin=margin, blind=blind)
-            if found:
-                return found
+            x, y, yaw = self._at()
+            ahead = math.degrees(math.atan2(self.thing.p[0] - x, self.thing.p[1] - y))
+            self._turn((ahead + turn - yaw + 180) % 360 - 180)
+            # What was only just possible may, half a degree off, only just not be. Then less strictly from here,
+            # and not turning back and forth to try the same again for every degree of care (up to ten times).
+            for shadows, margin, blind, _, _ in CARE[:5]:
+                self.space.strict(shadows)
+                found = ways(self.space, self.thing, g, self._at(), most=40, margin=margin, blind=blind)
+                if found:
+                    return found
         return []
 
     def _creep(self, distance: float) -> None:
@@ -754,7 +782,7 @@ class Grabber:
                 break
 
     # --- 4. look at it from above ------------------------------------------------------------------------------
-    def _look_down(self) -> bool:
+    def _look_down(self, trace=True) -> bool:
         """Bring the gripper camera over the target, as straight above as there is room for."""
         t, at = self.thing, self._at()
         best = None
@@ -779,6 +807,8 @@ class Grabber:
                         best = (cost, q[i[n], k[n]])
         if best is None or not self._arm_to(best[1], 0.0, "looking at it from above"):
             return False
+        if not trace:
+            return True
         self._trace_outline()
         # and a stereo pair from up here: the true heights of everything around it
         f = arm.forward(self.c.arm()["q"])
@@ -910,16 +940,19 @@ class Grabber:
                 continue
             self._turn_to(self.thing.p)
             t = self.target
-            at_once = self.by_head < 1.7              # known well enough to look at it from right above
+            at_once, sure = self.by_head < 1.7, False  # (known well enough to look at it from right above?)
             if at_once:
                 t.slack = 0.05
                 self._know()
                 self._look_down()
-                if self.outline is None and (self.by_head > self.TRUST_HEAD or self.thing.width < 0.07) \
-                        and self._measure(t.distance - t.slack, t.distance + t.slack):
-                    self._know()                      # (not clear from above: now the arm's way of measuring)
+                if self.outline is None:              # not clear from above: now the arm's way of measuring
+                    was = t.p.copy()
+                    sure = self._measure(t.distance - t.slack, t.distance + t.slack)
+                    self._know()
+                    if sure and np.linalg.norm(t.p - was) > 0.02:
+                        self._look_down()
             elif self._measure(max(t.distance - t.slack, 0.2), t.distance + t.slack):
-                t.slack = 0.03 + 0.02 * self._away()
+                t.slack, sure = 0.03 + 0.02 * self._away(), True
             elif t.slack > 0.16:
                 self.log("  cannot make it out from here")
                 self.tried.append(self._at()[:2])
@@ -928,6 +961,12 @@ class Grabber:
             if not at_once:
                 self._know()
                 self._look_down()
+            if self.outline is None and not sure and self.vague < 2:
+                # Nothing to be seen where it should be, and not measured either. Grabbing all the same missed 10 of 14
+                # times, and knocks it over: first look from another side.
+                self.vague += 1
+                self.log("  not sure enough where it is to reach for it; looking from another side first")
+                continue
             options = self._settle()
             if not options:
                 if self.outline is not None and self.thing.width + 0.008 > arm.OPENING:
@@ -958,6 +997,13 @@ class Grabber:
             misses += got == "missed"
             if misses >= 3:
                 break
+            if (got == "missed" or self.touched) and self.find_lost is not None:
+                found = self._look_for_it()
+                if found is False:
+                    return self._result(False, "knocked it out of sight" if got == "missed" else
+                                        "touched something, and cannot see it any more")
+                if found:
+                    continue
             if got == "missed" or self.touched:       # it may have been nudged: find it again
                 self.outline, self.by_head = None, math.inf
                 if not (self._measure(0, 0, pushed=0.06) or self._measure(0, 0, pushed=0.16)):
@@ -971,6 +1017,57 @@ class Grabber:
         return self._result(False, f"missed it {misses} times" if misses else
                             "there is no side from which the arm could get at it" if not possible else
                             f"tried {len(self.tried)} places, none worked")
+
+    # --- 4a. it was knocked: where is it now, and how does it lie? ---------------------------------------------
+    def _wait_until_still(self) -> None:
+        """Things roll. Look until two pictures half a second apart are the same."""
+        last = self._hand_picture().astype(np.int16)
+        for _ in range(6):
+            self._run(None, None, "waiting until it lies still", seconds=0.5)
+            now = self._hand_picture().astype(np.int16)
+            if (np.abs(now - last).max(-1) > 25).mean() < 0.0005:
+                return
+            last = now
+
+    def _look_for_it(self):
+        """After a miss: up, look down on where it was (that shows 30 cm around it), and have it boxed once more
+        (in the app by GPT). It may have fallen over or rolled away, so nothing of its old place and shape is kept.
+        True: found, and known anew. False: it is not there. None: could not look."""
+        self.outline = self.confirmed = None
+        if not self._look_down(trace=False):
+            return None
+        self._wait_until_still()
+        pic, (pos, fwd, up) = self._hand_picture(), self._hand_axes()
+        box = self.find_lost(pic, (0.0, 0.0, 1.0, 1.0), self.chosen)
+        if box is None:
+            return False
+        t, table, was = self.target, self.thing.table, self.thing.p.copy()
+        shot = Shot.make(pic, pos, fwd, up)
+        px = np.asarray(box, float) * np.tile([pic.shape[1], pic.shape[0]], 2)
+
+        def on_table(uv, z):                          # where that line of sight comes down to height z
+            ray = shot.ray(uv)
+            return pos + ray * ((z - pos[2]) / min(ray[2], -0.2))
+        a, b = on_table(px[:2], table + 0.02), on_table(px[2:], table + 0.02)
+        small = float(np.clip(np.abs(a - b)[:2].min(), 0.02, 0.15))
+        t = self.target = Target(shot, px)
+        t.p, t.slack, t.unsure = on_table((px[:2] + px[2:]) / 2, table + small / 2), 0.05, False
+        self.thing = Thing(t.p.copy(), min(small, arm.OPENING - 0.015), min(small, 0.10))
+        self.views = self.views[-4:]                  # (older pictures show it where it no longer is)
+        self._map()
+        if self._look_down():                         # its outline, and true heights by stereo
+            top = self._stereo_distance(0.10, 0.60)
+            if top is not None:
+                z = float(np.clip(t.at(top)[2], table + 0.012, table + 0.30))
+                t.p = on_line(t.ref.pos, t.line, np.array([*t.p[:2], (table + z) / 2]))
+                self._know()
+        self.by_head, self.cut = 1.0, False
+        moved = float(np.linalg.norm(t.p[:2] - was[:2]))
+        if moved > 0.04:
+            self.tried = []                           # what did not work for the old place may for the new one
+        self.log(f"  found it again {moved * 100:.0f} cm from where it was, about {self.thing.width * 100:.0f} cm wide "
+                 f"and {self.thing.height * 100:.0f} cm high as it lies now")
+        return True
 
     # --- 4b. aim: is the hand about to take the right thing, at the right spot? ----------------------------
     REAIM = 3                                         # corrections per try
@@ -995,7 +1092,7 @@ class Grabber:
         win = (cx - half, cy - half, cx + half, cy + half)
         self.dbg["status"] = "a close look: is it the right thing?"
         pic = self._hand_picture(win)
-        box = self.look_close(pic, win)
+        box = self.look_close(pic, win, self.chosen)
         if box is None:
             # (Going on regardless was tried, as GPT wrongly says "no" to 5% of such pictures: it took a glass for an egg.)
             self.log("  close up, there is no such thing where the hand is about to take it")
@@ -1203,15 +1300,31 @@ class Grabber:
         return "blocked"
 
 
-def pick_up(new_grabber, box, look, again: int = 1, check=None, look_close=None) -> dict:
+def chosen_picture(c, box):
+    """A close-up of what is in `box` in the fixed camera's current picture, the box drawn in it and enough around it
+    to tell it from its neighbours: shows GPT later on what it was that it chose."""
+    from PIL import Image, ImageDraw
+    x0, y0, x1, y1 = box
+    half = float(np.clip(2.5 * max(x1 - x0, y1 - y0), 0.1, 0.5))
+    cx, cy = (float(np.clip(v, half, 1 - half)) for v in ((x0 + x1) / 2, (y0 + y1) / 2))
+    im = Image.fromarray(c.zoom_image((cx - half, cy - half, cx + half, cy + half)))
+    n, gap = im.width / (2 * half), 0.01 * im.width
+    ImageDraw.Draw(im).rectangle([(x0 - cx + half) * n - gap, (y0 - cy + half) * n - gap,
+                                  (x1 - cx + half) * n + gap, (y1 - cy + half) * n + gap],
+                                 outline=(255, 0, 255), width=max(2, im.width // 200))
+    return np.asarray(im)
+
+
+def pick_up(new_grabber, box, look, again: int = 1, check=None, look_close=None, find_lost=None) -> dict:
     """Grab what is in `box`; if that fails, do what a person would: step back, look from another side and start
     afresh, with nothing carried over but where it was tried from. (Of the grabs that fail, nearly half work the
     next time: a path that brushed something, one poor measurement.) `look()` = a new box in the CURRENT picture
     of the fixed camera, or None if the thing is not in it: in the app one more question to GPT. `check(picture)`:
-    is what the hand holds the right thing? `look_close(close-up, window)`: the target's box in a close-up from the
-    hand camera, or None. (Both in the app GPT; None: no such check.)"""
+    is what the hand holds the right thing? `look_close(close-up, window, chosen_picture)`: the target's box in a
+    close-up from the hand camera, or None. `find_lost(picture, window, chosen_picture)`: the same from a little higher
+    up, after the hand has knocked it. (All in the app GPT; None: no such check.)"""
     g = new_grabber()
-    g.check, g.look_close = check, look_close
+    g.check, g.look_close, g.find_lost = check, look_close, find_lost
     got = g.grab(box)
     for _ in range(again):
         if got["grasped"] or g.thing is None:
@@ -1230,7 +1343,7 @@ def pick_up(new_grabber, box, look, again: int = 1, check=None, look_close=None)
         first, views_from = got["why"], g.seen_from
         not_it = g.not_it
         g = new_grabber()
-        g.seen_from, g.check, g.look_close, g.not_it = views_from, check, look_close, not_it
+        g.seen_from, g.check, g.look_close, g.not_it, g.find_lost = views_from, check, look_close, not_it, find_lost
         got = g.grab(box)
         got.update(why=f"{got['why']} (second try; first: {first})", tries=2)
     return got

@@ -33,6 +33,7 @@ class Space:
         self.shadows = False                          # treat what is hidden (and never seen) as occupied?
         self.bumps = np.zeros((0, 3))                 # where the arm was stopped by something
         self.ignore: list = []                        # [(x, y, radius, z0, z1)]: see `around`
+        self.guard = None                             # (x, y, radius, z0, z1): an upright cylinder to keep away from
         self._field = self._known = None
 
     # --- observing ---------------------------------------------------------------------
@@ -131,7 +132,12 @@ class Space:
             self._field = (distance_transform_edt(~occ) * self.RES).astype(np.float32) if occ.any() else \
                 np.ones(self.shape, np.float32)
         k, inside = self._index(np.asarray(p))
-        return np.where(inside, self._field[k[..., 0], k[..., 1], k[..., 2]] - self.RES / 2, 1.0)
+        far = np.where(inside, self._field[k[..., 0], k[..., 1], k[..., 2]] - self.RES / 2, 1.0)
+        if self.guard is not None:
+            p, (x, y, r, z0, z1) = np.asarray(p), self.guard
+            aside, above = np.hypot(p[..., 0] - x, p[..., 1] - y) - r, np.maximum(z0 - p[..., 2], p[..., 2] - z1)
+            far = np.minimum(far, np.hypot(np.maximum(aside, 0), np.maximum(above, 0)) + np.minimum(np.maximum(aside, above), 0))
+        return far
 
     def floor_room(self, been=()) -> np.ndarray:
         """(nx, ny): metres from each point of the floor to the nearest thing that stands or sticks out

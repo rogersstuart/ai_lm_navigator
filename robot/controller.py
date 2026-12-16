@@ -109,7 +109,10 @@ class Follower:
             if abs(err) > self.break_gate:            # only re-align on a LARGE error (hysteresis)
                 state = "ALIGN"
                 continue
-            e = self._step("MoveAhead")
+            # The last step only as long as there is way left. (Always 25 cm, it went past a spot it had to reach to
+            # 6 cm, turned round, went past it again ...: several full turns for one grab.)
+            step = self.move_step if wi < len(path) - 1 else min(self.move_step, max(0.03, math.dist(cur, wp)))
+            e = self._step("MoveAhead", moveMagnitude=step)
             if not e.metadata["lastActionSuccess"]:
                 stuck += 1
                 self.grid.mark_bump(f.pose)           # remember the contact, or we'd replan into it
@@ -121,7 +124,7 @@ class Follower:
                     return {"status": "stuck", "actions": i, "dist": dist}
                 continue
             stuck = 0
-            travelled += self.move_step
+            travelled += step
             if travelled >= max_travel:
                 return {"status": "timeout", "actions": i + 1, "dist": dist}
         p = self.sensor.read().pose

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import sys
 import time
 from types import SimpleNamespace as NS
 
@@ -21,7 +22,7 @@ import numpy as np
 RETRY = {"n": 1}                                      # fresh starts after a failed grab
 REAL = {"on": None}                                   # --real: drifting position, loose joints
 GPT = {"brain": None}                                 # --gpt: the real GPT boxes the target in the close-ups
-CHECKS = {"keep": None, "held": False}                               # --keep-checks: folder for the pictures of what the hand holds
+CHECKS = {"keep": None, "held": False, "close": True}                               # --keep-checks: folder for the pictures of what the hand holds
 LOOK = {"around": True}                               # turn left and right before the grab (the app has a map by then)
 ARGS = dict(depth="neural", depth_scale="ground", localize=False, odom_noise=0.03, vo=False, smooth=False,
             substeps=1)
@@ -152,6 +153,7 @@ def _robot(c, watch, log):
 def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
     """From `start` (x, z): turn to the object, get its box, and let the grabber do the rest."""
     from robot.grasp import Grabber, pick_up
+    from robot.stand import to_map, to_robot
     t0 = time.time()
     o = _object(c, oid)
     c.reset(start=(*start[:2], _facing(start, o["pos"])))
@@ -165,6 +167,19 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
     if watch:
         watch.agent.claim = {"box": box}
     aims, truth, g = [], {}, None
+    step = rec.step
+
+    def counted(ctrl, action, **kw):                  # how much does it turn, and for what?
+        if action.startswith("Rotate"):
+            f, names = sys._getframe(1), []
+            while f is not None and f.f_code.co_name != "pick_up":
+                names.append(f.f_code.co_name)
+                f = f.f_back
+            what = next((n for n in names if n in ("_go", "_approach", "_explore", "_settle", "step_back", "_look_down")), "grab")
+            what += "/driving" if "goto" in names else "/facing"
+            out.setdefault("turned", {}).setdefault(what, []).append(round(kw.get("degrees", 30.0)))
+        return step(ctrl, action, **kw)
+    rec.step = counted
 
     def really(at):                                   # referee: could it stand there, could the arm do it?
         from robot.stand import grasps, ways
@@ -180,7 +195,8 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
         take, measure, outline, go = g._take, g._measure, g._trace_outline, g._go
 
         def off():                                        # referee: how far from the truth?
-            return g.target.p - _object(c, oid)["pos"]
+            # As seen from the robot: that it is mistaken about where it stands itself does not matter to the arm.
+            return to_map(to_robot(g.target.p, sensor.pose_now()), (c.x, c.z, c.yaw)) - _object(c, oid)["pos"]
 
         def watched_measure(*a, **k):
             ok = measure(*a, **k)
@@ -214,7 +230,19 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
             out.setdefault("choices", []).append(note)
             log(f"    (chosen spot: the robot {'CAN' if stand else 'CANNOT'} stand there, the arm really has {arm_ways} ways; "
                 f"ended {note['short']:.2f} m from it, {note['arm_here']} ways from there)")
-        g._go = watched_go
+        run = g._run
+
+        def watched_run(path, times, status=None, **k):   # referee: does the arm knock it about?
+            before = _object(c, oid)["pos"].copy()
+            r = run(path, times, status, **k)
+            if not c.held({kind}, only=oid):
+                moved = 100 * float(np.linalg.norm(_object(c, oid)["pos"] - before))
+                if moved > 1:
+                    doing = status or dbg.get("status")
+                    log(f"    (the arm knocked it {moved:.1f} cm while: {doing})")
+                    out.setdefault("knocked", []).append([doing, round(moved, 1)])
+            return r
+        g._go, g._run = watched_go, watched_run
         g._take, g._measure, g._trace_outline = watched_take, watched_measure, watched_outline
         return g
 
@@ -232,20 +260,21 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
         return ok
     close_rng = np.random.default_rng(seed + 2)
 
-    def look_close(pic, window):                      # what GPT would say about the close-up
+    def look_close(pic, window, chosen):                      # what GPT would say about the close-up
         b = box_in_hand(c, oid, window, close_rng)
         if GPT["brain"]:                              # ask the real one instead
-            r = GPT["brain"].find_close(kind, pic)
-            said = r.get("box") if r.get("is_target") and len(r.get("box") or []) == 4 else None
-            log(f"    (close look, GPT: {r.get('seen')} -> {said}; really {b})")
-            b = said
+            r = GPT["brain"].find_close(kind, pic, chosen)
+            log(f"    (close look, GPT: {r.get('seen')} -> {r['box']}; really {b})")
+            b = r["box"]
         out["close"] = out.get("close", []) + [b is not None]
         if CHECKS["keep"]:
             from PIL import Image
             Image.fromarray(pic).save(f"{CHECKS['keep']}/{c.scene}_{kind}_{start[0]:+.1f}{start[1]:+.1f}_close"
                                       f"{len(out['close'])}_{'yes' if b else 'NO'}.jpg")
         return b
-    got = pick_up(new_grabber, box, look, again=RETRY["n"], check=check if CHECKS["held"] else None, look_close=look_close)
+    got = pick_up(new_grabber, box, look, again=RETRY["n"], check=check if CHECKS["held"] else None,
+                  look_close=look_close if CHECKS["close"] else None,
+                  find_lost=lambda pic, window, chosen: box_in_hand(c, oid, window, close_rng))
     out["tries"] = got.get("tries", 1)
     out["aims"] = aims
     ok = c.held({kind}, only=oid)
@@ -342,6 +371,7 @@ def main() -> None:
     ap.add_argument("--once", action="store_true", help="no second try after a failed grab")
     ap.add_argument("--gpt", action="store_true", help="the real GPT looks at the close-ups, not the simulator "
                     "(costs a few cents; needs OPENAI_API_KEY)")
+    ap.add_argument("--no-close-look", action="store_true", help="grab without the close look just before")
     ap.add_argument("--check-held", action="store_true", help="after lifting, the simulator says if it is the right thing")
     ap.add_argument("--keep-checks", metavar="DIR", help="save the pictures of what the hand holds")
     ap.add_argument("--no-look-around", action="store_true", help="no turning left and right before the grab")
@@ -355,7 +385,7 @@ def main() -> None:
     c, done = None, []
     REAL["on"], RETRY["n"] = args.real, 0 if args.once else 1
     LOOK["around"] = not args.no_look_around
-    CHECKS["keep"], CHECKS["held"] = args.keep_checks, args.check_held
+    CHECKS["keep"], CHECKS["held"], CHECKS["close"] = args.keep_checks, args.check_held, not args.no_close_look
     if args.gpt:
         from robot.brain import VisionBrain
         GPT["brain"] = VisionBrain(model="gpt-6-luna")
@@ -385,6 +415,8 @@ def main() -> None:
             extra = f"{r['distance']:.1f} m" if "distance" in r else \
                 f"{r.get('walked')} m walked, {r.get('shortest')} m shortest, {r.get('bumps')} bumps"
             off = f", position off by {r['off_cm']} cm" if args.what == "grab" and "off_cm" in r else ""
+            off += f" <turned {sum(map(sum, r['turned'].values()))} degrees>" if r.get("turned") else ""
+            off += "".join(f" <knocked {cm:.0f} cm: {what}>" for what, cm in r.get("knocked", []))
             off += "".join(f" [{a['right']:+.0f} right {a['deep']:+.0f} deep {a['high']:+.0f} high at {a['away']}]"
                            for a in r.get("aims", []))
             print(f"{room:12s} {r['what']:13s} {'OK ' if r['ok'] else 'no '} {extra}  {r['why']}{off}  "

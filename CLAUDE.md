@@ -90,10 +90,22 @@ all approach sides known up front ("observe; if there are things in the way try 
   sight) and look again; do NOT measure anew from several places, that failed 19 of 25 times. Not in the picture: step
   back, second try. Real gpt-6-luna on 150 saved close-ups (2026-12-15): finds the target in 95%, boxes are tight. It
   cannot tell salt from pepper shakers.
+  Full exams (2026-12-15, of 135): 122 with the simulator answering, 113 with the real GPT asked "is there a <target> in
+  it?" (from that close it won't call a ladle's handle a ladle), 115 with the real GPT given the picture it chose the
+  target in as well and asked for that same thing, 120 WITHOUT the close look (drills `--no-close-look`). So it gains
+  nothing in simulation, even with perfect answers; the user has yet to decide whether the app keeps it.
 - Asking GPT after lifting what the hand holds (`brain.in_hand`, drills `--check-held`) is OFF: with the real GPT it
   rejected 14 of 114 right grabs and caught 0 of 2 wrong ones. Held things are too close and cut off.
 - In the drills the simulator plays GPT, always right. `--gpt` lets the real one look at the close-ups (a few cents).
   The renderer's near plane is 1 cm: at 5 cm it cut away the near side of what the hand held (an apple was a shell).
+- Why grabs miss (2026-12-16, 25 hardest cases): (1) the map left the target out as an obstacle for EVERY arm move, so the
+  arm swept light things over on the way there: now only the last straight move ignores it (`Space.guard`). (2) It grabbed
+  although the look from above showed nothing there: 4 of 14 held, against 21 of 30 after a clear look; now it looks from
+  another side first. (3) Needless turning, up to 10 full circles per grab, and with it heading errors: going past the
+  spot in fixed 25 cm steps, and swinging back and forth in `_settle`. All three changed, the effect NOT yet measured.
+- After a miss (`_look_for_it`): things tip over and ROLL (user), so wait until it lies still, look down from above, one
+  new box, measure it anew as it lies. The real GPT has not been tried on that question. The simulator used to treat what
+  had tipped over as still upright; runs before 2026-12-16 have that flaw.
 Measured and dropped, don't retry without a new idea: a distance (ToF) sensor in the hand, the target as a landmark
 against drift, outlines from above by height instead of colour.
 Lessons: fold the arm before the body turns or moves; never trust one lucky run, use the drills; when stuck,
@@ -105,7 +117,7 @@ Use these to judge any change to grabbing or driving; single runs mislead. The e
 `--cases eval/grab_cases.json` (~2.5 h in two processes; the same version varies by 5-8 cases). `--real` = like real
 hardware: position from wheel encoders + gyro (`odometry.WheelsAndImu`), play in the arm's joints
 (`MujocoController.loosen`). Always report that score too: 87% with perfect hardware, 81% with `--real` (2026-12-14); 90-92% with `--real`
-since the head cameras and the close look (2026-12-15: 124 and 122 of 135, 0 grabs wrongly sure, was 5).
+since the head cameras and the close look (2026-12-15: 124 and 122 of 135, 0 grabs wrongly sure, was 5; simulator in GPT's place).
 Play turns the camera between two pictures; `stereo.level` works that out from the pictures themselves.
 
 **The app (`app.py`, `gui/`, `Robot Navigator.bat`)**: the user's graphical front end -- choose map, start

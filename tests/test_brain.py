@@ -284,9 +284,16 @@ def test_gpt_checks_what_the_hand_holds():
 
 
 def test_gpt_boxes_the_target_close_up():
-    client = FakeClient(lambda req: {"seen": "a mug", "is_target": True, "box": [0.4, 0.3, 0.6, 0.7]})
-    r = VisionBrain(model="m", client=client).find_close("Mug", np.zeros((64, 64, 3), np.uint8))
-    assert r["box"] == [0.4, 0.3, 0.6, 0.7] and client.requests[-1]["response_format"]["json_schema"]["strict"]
+    """It gets the picture it chose the target in as well, and is asked for that same thing."""
+    answer = {"marked": "a mug", "seen": "a mug from above", "box": [0.4, 0.3, 0.6, 0.7]}
+    client, pic = FakeClient(lambda req: answer), np.zeros((64, 64, 3), np.uint8)
+    brain = VisionBrain(model="m", client=client)
+    assert brain.find_close("Mug", pic, pic)["box"] == [0.4, 0.3, 0.6, 0.7]
+    req = client.requests[-1]
+    assert req["response_format"]["json_schema"]["strict"]
+    assert sum(c["type"] == "image_url" for c in req["messages"][0]["content"]) == 2
+    answer["box"] = None
+    assert brain.find_close("Mug", pic, pic)["box"] is None
 
 
 if __name__ == "__main__":
