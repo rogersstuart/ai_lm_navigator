@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Robot Navigator · Quest 3</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 40 40" aria-hidden="true">
+        <rect width="40" height="40" rx="11" fill="#69e1c1"/>
+        <path d="M20 7 33 31 20 25 7 31Z" fill="#102521"/><circle cx="20" cy="19" r="3" fill="#69e1c1"/>
+      </svg>
+      Robot Navigator <span>Quest 3</span>
+    </div>
+    <div class="source"><span id="scene">Connecting</span> <b>Simulator</b></div>
+  </header>
+  <main>
+    <section class="viewer" aria-label="Camera preview">
+      <div class="bar">
+        <strong id="title">Stereo eyes</strong>
+        <span id="status" role="status">Connecting</span>
+      </div>
+      <div class="stage">
+        <canvas id="feed" width="640" height="640"></canvas>
+        <div id="message">Waiting for video…</div>
+      </div>
+      <div class="bar footer">
+        <span id="format">Left eye preview</span><span id="rate"></span>
+      </div>
+    </section>
+    <aside>
+      <section>
+        <h2>Camera</h2>
+        <div id="views">
+          <button data-view="eyes" aria-pressed="true"><svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="5"/><circle cx="8" cy="12" r="2"/><circle cx="16" cy="12" r="2"/></svg>Stereo eyes</button>
+          <button data-view="gripper" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M9 3h6v5H9zM9 7 4 12l3 8h3M15 7l5 5-3 8h-3M12 8v5"/></svg>Gripper</button>
+          <button data-view="outside" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="2" y="6" width="14" height="12" rx="3"/><path d="m16 10 6-3v10l-6-3"/></svg>Outside</button>
+          <button data-view="overhead" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5M12 7l5 10-5-2-5 2Z"/></svg>Overhead</button>
+          <button data-view="god" aria-pressed="false"><svg viewBox="0 0 24 24"><circle cx="13" cy="4" r="2"/><path d="M5 12l3-4 5-1 2 5 4 1M12 8l-2 6 5 3 1 5M10 14l-2 5-4 2"/></svg>God mode</button>
+        </div>
+        <div id="patrol" hidden>
+          <p>Walk around while the robot inspects the kitchen. Your controls move only your viewpoint.</p>
+          <div><button id="pause">Pause patrol</button><button id="find">Find robot</button></div>
+        </div>
+      </section>
+      <section class="readings">
+        <label>Head depth map <input type="checkbox" id="depth" role="switch"></label>
+        <div id="depthBox" hidden>
+          <canvas id="map" width="256" height="256"></canvas>
+          <div class="scale"><span>0.25 m</span><i></i><span>4 m+</span></div>
+          <small>Black pixels have no depth estimate.</small>
+        </div>
+        <label>Telemetry <input type="checkbox" id="data" role="switch"></label>
+        <dl id="metrics" hidden></dl>
+      </section>
+      <section>
+        <h2>Controls</h2>
+        <div id="guide">
+          <p><span>Enable motion</span><kbd>Hold Space</kbd></p>
+          <p><span>Drive / turn</span><kbd>W S / A D</kbd></p>
+          <p><span>Tilt head</span><kbd>↑ ↓</kbd></p>
+        </div>
+      </section>
+      <button id="enter" disabled>
+        <svg viewBox="0 0 24 24"><path d="M3 6h18l1 10c0 2-4 3-6 1l-2-2h-4l-2 2c-2 2-6 1-6-1Z"/><path d="M7 11h1m8 0h1"/></svg>
+        Enter VR
+      </button>
+      <small id="hint">Checking headset support…</small>
+    </aside>
+  </main>
+</body>
+</html>
