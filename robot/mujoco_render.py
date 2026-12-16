@@ -382,7 +382,7 @@ class _Filament:
         spec = mujoco.MjSpec.from_file(xml)
         arrange(spec, os.path.basename(xml).replace("_physics.xml", ""))
         add_arm(spec)
-        m = relight(spec).compile()
+        m = self._lights(relight(spec)).compile()
         d = mujoco.MjData(m)
         self._m, self._d, self._mj = m, d, mujoco
         mujoco.mj_forward(m, d)
@@ -395,6 +395,10 @@ class _Filament:
         self._scene = ModelScene(ctx, m, self._r.scene("room"))
         let_light_through_glass(self._scene, m)
         self._scene.update(d)
+
+    def _lights(self, spec):
+        """(The headset's renderer saves on shadows here.)"""
+        return spec
 
     def _render(self, target, pos, forward, up, window=(0, 0, 1, 1), **kw):
         x0, y0, x1, y1 = (2 * self._top * (v - 0.5) for v in window)      # at the near plane

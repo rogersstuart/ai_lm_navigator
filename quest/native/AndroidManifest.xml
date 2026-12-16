@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.robotnavigator.quest" android:versionCode="4" android:versionName="1.3">
+    package="org.robotnavigator.quest" android:versionCode="5" android:versionName="1.4">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34"/>
     <uses-feature android:name="android.hardware.vr.headtracking" android:version="1" android:required="true"/>
     <uses-feature android:glEsVersion="0x00030000" android:required="true"/>

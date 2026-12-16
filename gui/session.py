@@ -91,7 +91,7 @@ class _Watch:
     def __init__(self, session, client, log: RunLog, grab: bool) -> None:
         self.session, self.runlog, self.grab = session, log, grab
         self.client = LoggedClient(client, log, self.stand_still) if client else None
-        self.agent, self.grabbing = None, False
+        self.agent, self.grabbing, self.grabber = None, False, None
 
     def check_stop(self) -> None:
         if self.session.stop_flag.is_set():
@@ -139,6 +139,9 @@ class Session:
         self.stop_flag = threading.Event()
         self._todo: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
+        self.sim = threading.RLock()                  # whoever moves the robot holds this: a job, or the headset's controllers
+        self.grabber = None                           # after a grab from the headset: knows how to put the thing back
+        self.quest = None                             # quest/link.py, once switched on
         self._pics: dict[str, bytes] = {}
         self._count = 0
         self.log: RunLog | None = None
@@ -146,7 +149,7 @@ class Session:
         self.live_on = True
         self.room: dict | None = None
         self._s = {"phase": "idle", "message": "", "room": None, "robot": None, "pins": [], "trail": [],
-                   "status": "", "pics": {}, "sight": None, "spots": [], "results": [], "drill": None, "aim": None, "run": None, "outcome": None, "goal": None, "target": None}
+                   "status": "", "pics": {}, "sight": None, "spots": [], "results": [], "drill": None, "aim": None, "aim_id": None, "holding": None, "run": None, "outcome": None, "goal": None, "target": None}
         threading.Thread(target=self._work, daemon=True, name="simulator").start()
 
     @staticmethod
@@ -179,7 +182,7 @@ class Session:
         log = self.log
         waiting = bool(log and log.data["items"] and log.data["items"][-1].get("status") == "waiting")
         with self._lock:
-            return {**self._s, "waiting_for_gpt": waiting, "live_error": self.live.error, "live_on": self.live_on, "has_key": bool(self.key) or not self.needs_key,
+            return {**self._s, "quest": self.quest.state() if self.quest else None, "waiting_for_gpt": waiting, "live_error": self.live.error, "live_on": self.live_on, "has_key": bool(self.key) or not self.needs_key,
                     "log_version": log.version if log else 0}
 
     def picture(self, name) -> bytes | None:
@@ -238,11 +241,42 @@ class Session:
         self.stop_flag.clear()
         self._todo.put((self._drill, (what, jobs, starts, bool(live))))
 
+    def ask_grab(self, oid: str) -> None:
+        """Pick this up, from where the robot is now (somebody pointed at it in the headset)."""
+        if not self.room or oid not in {t["id"] for t in self.room["targets"] if t["can_grab"]}:
+            raise ValueError("that can't be picked up")
+        self._claim("running", "Starting")
+        self.stop_flag.clear()
+        self._todo.put((self._grab, (oid,)))
+
+    def ask_put_back(self) -> None:
+        if self.grabber is None:
+            raise ValueError("there is nothing in the hand")
+        self._claim("running", "Starting")
+        self.stop_flag.clear()
+        self._todo.put((self._put_back, ()))
+
+    def steered(self) -> None:
+        """The headset's controllers have moved the robot (they hold `sim`)."""
+        self.live.follow(self.c)
+        with self._lock:
+            self._s.update(robot=[self.c.x, self.c.z, self.c.yaw], outcome=None)
+
+    def ask_quest(self, on: bool, profile="smooth") -> None:
+        """Let a Quest 3 join, or no longer."""
+        if self.quest is not None:
+            self.quest.close()
+            self.quest = None
+        if on:
+            from quest.link import QuestLink
+            self.quest = QuestLink(self, profile)
+
     def stop(self) -> None:
         self.stop_flag.set()
 
     def close(self) -> None:
         self.stop_flag.set()
+        self.ask_quest(False)
         self.live.close()
         if self.c is not None:
             self.c.camera.close()
@@ -287,7 +321,8 @@ class Session:
             if job == self._place and not self._todo.empty():
                 continue                              # a newer request is already waiting
             try:
-                job(*args)
+                with self.sim:
+                    job(*args)
             except Exception as e:                    # keep the app alive; say what went wrong
                 traceback.print_exc()
                 self._set(phase="ready" if self.room else "error", message=explain(e))
@@ -296,6 +331,7 @@ class Session:
         from robot.mujoco_sim import GRID, MujocoController
         from robot.mujoco_sim import scenes_dir
         self.room = None
+        self._hand_empty()
         self._set(room=None, robot=None, pins=[], trail=[], outcome=None, status="", pics={})
         self.live.load(scenes_dir() / "scenes" / "ithor" / f"{room}_physics.xml")      # side by side
         try:
@@ -328,7 +364,12 @@ class Session:
         self._set(pins=[], trail=[], spots=[], status="", message="")
         self._show_start()
 
+    def _hand_empty(self) -> None:
+        self.grabber = None
+        self._set(holding=None, aim_id=None)
+
     def _place(self, x, z, yaw) -> None:
+        self._hand_empty()
         self.c.reset(start=(x, z, yaw))
         self._set(outcome=None, pics={}, results=[], drill=None, aim=None)
         self.fresh_start()
@@ -342,6 +383,7 @@ class Session:
         self.log = log
         self._set(run=log.id, outcome=None, pins=[], trail=[], goal=goal, target=target, pics={}, results=[],
                   drill=None, aim=None, status="getting ready", message="")
+        self._hand_empty()
 
         def job():
             self.c.reset(start=start)
@@ -361,6 +403,7 @@ class Session:
         log = RunLog(self.runs, room=self.room["name"], target={"grab": "GripperTest", "drive": "DrivingTest"}[what],
                      goal="test", start=None, drill=what)
         self.log = log
+        self._hand_empty()
         self._set(run=log.id, outcome=None, pins=[], trail=[], goal="test", target=None, pics={}, results=[],
                   drill=what, aim=None, status="getting ready", message="")
 
@@ -389,6 +432,51 @@ class Session:
                             detail=r["why"].capitalize() + ".")
             return dict(ok=good == len(done), title=f"{good} of {len(done)} worked", detail="See the table for each test.")
         self._filmed(log, job, live)
+
+    def _grab(self, oid) -> None:
+        from robot import drills
+        name = self._name(oid)
+        log = self.log = RunLog(self.runs, room=self.room["name"], target="PointedAt", goal="test", start=None, drill="grab")
+        at = [float(v) for v in next(o["pos"] for o in self.c.objects if o["id"] == oid)[:2]]      # (it may have moved)
+        self._set(run=log.id, outcome=None, pins=[], trail=[], goal="test", target=None, pics={}, results=[],
+                  drill="grab", aim=at, aim_id=oid, status="getting ready", message="")
+
+        def job():
+            watch = self._watch_robot(None, log, True)
+            if self.grabber is not None:
+                self._let_go(watch)
+            watch.log(f"Somebody pointed at: {name}")
+            r = drills.grab(self.c, oid, watch=watch, log=watch.log)
+            self.live.drain(watch.check_stop)
+            self.grabber = watch.grabber
+            self._set(holding=name.lower() if r["ok"] else None,
+                      results=[{q: r.get(q) for q in ("start", "goal", "ok", "what")}])
+            log.result(**r)
+            return dict(ok=r["ok"], title=f"Picked up the {name.lower()}" if r["ok"] else f"Could not pick up the {name.lower()}",
+                        detail=r["why"].capitalize() + ".", drill="grab", at=time.time())
+        self._filmed(log, job)
+        self._set(aim_id=None)
+
+    def _let_go(self, watch) -> None:
+        g, self.grabber = self.grabber, None
+        g.dbg["status"] = "putting it back"
+        g.recorder.show, g.recorder.look = watch.show, None       # (this run's log, not the last one's)
+        g.log = watch.log
+        g.put_back()
+        self._set(holding=None)
+
+    def _put_back(self) -> None:
+        log = self.log = RunLog(self.runs, room=self.room["name"], target="PutBack", goal="test", start=None, drill="grab")
+        self._set(run=log.id, outcome=None, pins=[], trail=[], goal="test", target=None, results=[], drill="grab",
+                  aim=None, status="putting it back", message="")
+
+        def job():
+            watch = self._watch_robot(None, log, True)
+            watch.grabbing = True
+            self.live.choose("outside")
+            self._let_go(watch)
+            return dict(ok=True, title="Put it back", detail="", drill="grab", at=time.time())
+        self._filmed(log, job)
 
     def _at(self, oid):
         return next(t["at"][:2] for t in self.room["targets"] if t["id"] == oid)

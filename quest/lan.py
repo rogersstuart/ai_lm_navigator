@@ -1,4 +1,10 @@
-"""Windows LAN endpoint for the standalone Quest client. Only /frame crosses into WSL."""
+"""The bridge between the Quest (on Wi-Fi) and the app (inside WSL). Started by quest/link.py with Windows' Python:
+
+    python -m quest.lan PORT        PORT = where the app listens on this computer
+
+It answers the headset's search for a PC, checks that it is the paired one, and passes its requests on to the app:
+nothing else of the app can be reached this way. It ends when its standard input closes.
+"""
 
 import hashlib
 import hmac
@@ -19,7 +25,6 @@ import time
 
 PORT = 8774
 HOME = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".local" / "share") / "RobotNavigator" / "Quest"
-ROOT = Path(__file__).resolve().parent.parent
 PROBE = re.compile(rb"RNQ2 ([0-9a-f]{32})")
 TOKEN = re.compile(rb"[0-9a-f]{64}")
 
@@ -62,7 +67,8 @@ def certificate(folder):
                     command[0] = str(openssl)
                 else:
                     command = ["wsl.exe", "--cd", temp, "--", *command]
-            subprocess.run(command, cwd=temp, check=True, stdout=subprocess.DEVNULL)
+            # (not our own standard input: that is the line to the app, and the two would wait for each other)
+            subprocess.run(command, cwd=temp, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=30)
             (Path(temp) / key.name).replace(key)
             (Path(temp) / cert.name).replace(cert)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -83,13 +89,13 @@ def receive(conn, size):
 
 
 class Relay:
-    def __init__(self, fingerprint, port=8773, pairing=None):
+    def __init__(self, fingerprint, port, pairing=None):
         self.fingerprint = fingerprint
         self.port = port
         self.pairing = pairing
         self.digest = pairing.read_bytes() if pairing and pairing.exists() else None
 
-    def session(self, conn, approve):
+    def session(self, conn, approve, live=None):
         if conn.family == socket.AF_INET:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
@@ -122,6 +128,8 @@ class Relay:
                 pending.replace(self.pairing)
             self.digest = digest
         conn.sendall(b"+")
+        if live is not None:
+            live.set()
         conn.settimeout(8)
         backend = http.client.HTTPConnection("127.0.0.1", self.port, timeout=6)
         try:
@@ -130,7 +138,7 @@ class Relay:
                 if not 0 < size <= 2048:
                     return
                 payload = receive(conn, size)
-                backend.request("POST", "/frame", payload, {"Content-Type": "application/json"})
+                backend.request("POST", "/quest/frame", payload, {"Content-Type": "application/json"})
                 response = backend.getresponse()
                 packet = response.read()
                 if response.status != 200:
@@ -142,81 +150,76 @@ class Relay:
             backend.close()
 
 
-def approve():
-    return input("Enter the 6 characters shown inside your Quest (blank to reject): ").strip().upper().encode()
+class App:
+    """What the bridge and the app tell each other."""
+
+    def __init__(self, port):
+        self.port = port
+
+    def tell(self, timeout=5, **what):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request("POST", "/quest/bridge", json.dumps(what), {"Content-Type": "application/json"})
+            return json.loads(conn.getresponse().read())
+        except (OSError, ValueError, http.client.HTTPException):
+            return {}
+        finally:
+            conn.close()
+
+    def code(self):
+        """The six characters the headset shows, typed into the app by somebody who sees them."""
+        return str(self.tell(timeout=115, event="code").get("code", "")).encode()
 
 
-def run_host(child):
-    context, fingerprint = certificate(HOME)
-    relay = Relay(fingerprint, pairing=HOME / "paired.sha256")
-    if relay.digest:
-        print("Waiting for the paired Quest. Use Forget Quest.bat to switch headsets.")
-    stop = threading.Event()
+def run(app, home, stop, port=PORT, host=""):
+    context, fingerprint = certificate(home)
+    relay = Relay(fingerprint, app.port, pairing=home / "paired.sha256")
+    live = threading.Event()
+
+    def report():
+        while not stop.is_set():
+            if app.tell(event="state", connected=live.is_set(), paired=relay.digest is not None).get("forget"):
+                relay.pairing.unlink(missing_ok=True)
+                relay.digest = None
+            stop.wait(1)
     with socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-        tcp.bind(("", PORT))
-        udp.bind(("", PORT))
+        tcp.bind((host, port))
+        udp.bind((host, port))
         tcp.listen(3)
         tcp.settimeout(.5)
-        threading.Thread(target=discover, args=(udp, fingerprint, stop), daemon=True).start()
-        print(f"Open Robot Navigator on Quest. Waiting on LAN port {PORT} (UDP + TCP).", flush=True)
-        try:
-            while child.poll() is None:
-                try:
-                    conn, addr = tcp.accept()
-                except socket.timeout:
+        for job in (report, lambda: discover(udp, fingerprint, stop)):
+            threading.Thread(target=job, daemon=True).start()
+        while not stop.is_set():
+            try:
+                conn, addr = tcp.accept()
+            except socket.timeout:
+                continue
+            with conn:
+                if not private(addr[0]):
                     continue
-                with conn:
-                    if not private(addr[0]):
-                        continue
-                    conn.settimeout(5)
-                    try:
-                        with context.wrap_socket(conn, server_side=True) as secure:
-                            relay.session(secure, approve)
-                    except (EOFError, OSError, http.client.HTTPException):
-                        pass
-        finally:
-            stop.set()
-
-
-def start_backend(check, watch=False, bench=False):
-    profile = os.getenv("NAV_QUEST_PROFILE", "balanced")
-    if profile not in ("smooth", "balanced", "detail"):
-        raise ValueError("Unknown Quest profile")
-    module = "quest.bench" if bench else "quest.watch" if watch else "quest.check" if check else "quest.server"
-    args = [sys.executable, "-B", "-m", module]
-    if os.name == "nt":
-        args = ["wsl.exe", "--cd", str(ROOT), "--", "bash", "-c",
-                'export NAV_QUEST_PIPE=1 NAV_QUEST_PROFILE=' + profile +
-                '; exec "${NAV_VENV:-$HOME/.venvs/ai_lm_navigator}/bin/python" -B -m ' + module]
-    # Refuse to forward an unrelated service that already owns the local port.
-    with socket.socket() as probe:
-        if probe.connect_ex(("127.0.0.1", 8773)) == 0:
-            sys.exit("Port 8773 is busy. Close the other Quest console first.")
-    return subprocess.Popen(args, cwd=ROOT, stdin=subprocess.PIPE, env={**os.environ, "NAV_QUEST_PIPE":"1"})
+                conn.settimeout(5)
+                try:
+                    with context.wrap_socket(conn, server_side=True) as secure:
+                        relay.session(secure, app.code, live)
+                except (EOFError, OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    live.clear()
 
 
 def main():
-    if "--forget" in sys.argv:
-        (HOME / "paired.sha256").unlink(missing_ok=True)
-        print("Pairing cleared. Restart the LAN host to pair again.")
-        return
-    child = start_backend("--check" in sys.argv[1:], "--watch" in sys.argv[1:], "--bench" in sys.argv[1:])
+    stop = threading.Event()
+
+    def watch():
+        sys.stdin.buffer.read()
+        stop.set()
+        time.sleep(3)
+        os._exit(0)                                   # (a headset may still be holding on)
+    threading.Thread(target=watch, daemon=True).start()
     try:
-        while child.poll() is None:
-            try:
-                with socket.create_connection(("127.0.0.1", 8773), .4):
-                    break
-            except OSError:
-                time.sleep(.3)
-        if child.poll() is None:
-            run_host(child)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        child.stdin.close()
-        child.wait()
-    if child.returncode:
-        raise SystemExit(child.returncode)
+        run(App(int(sys.argv[1])), HOME, stop)
+    except OSError as e:
+        sys.exit(f"port {PORT} is in use, or blocked ({e})")
 
 
 if __name__ == "__main__":

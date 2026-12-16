@@ -120,12 +120,34 @@ class Handler(BaseHTTPRequestHandler):
         self._send(data, mimetypes.guess_type(name)[0] or "application/octet-stream", code,
                    "no-store" if name == "log.json" else "max-age=86400", Accept_Ranges="bytes", **extra)
 
+    def _quest(self, what, body):
+        """From quest/lan.py, which brings the headset over from Wi-Fi: its pictures, and its state."""
+        quest = self.session.quest
+        if quest is None:
+            return self._json({"error": "the Quest is switched off"}, 404)
+        try:
+            d = json.loads(body or b"{}")
+            if what == "frame":
+                return self._send(quest.headset.frame(d), "application/octet-stream")
+            if what == "bridge":
+                return self._json(quest.bridge(d))
+        except PermissionError as e:
+            return self._json({"error": str(e)}, 409)
+        except (KeyError, TypeError, ValueError) as e:
+            return self._json({"error": str(e)}, 400)
+        except Exception as e:
+            print(f"[quest] {type(e).__name__}: {e}")
+            return self._json({"error": "no picture"}, 503)
+        self._json({"error": "not found"}, 404)
+
     def do_POST(self):
         size = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(min(size, 100_000))
         if not self._local() or self.headers.get("Content-Type") != "application/json":
             return self._json({"error": "not allowed"}, 403)
         s = self.session
+        if self.path.startswith("/quest/"):
+            return self._quest(self.path[7:], body)
         try:
             d = json.loads(body or b"{}")
             path = urlparse(self.path).path
@@ -145,17 +167,24 @@ class Handler(BaseHTTPRequestHandler):
                 s.live.choose(d["view"])
             elif path == "/api/stop":
                 s.stop()
+            elif path == "/api/quest":
+                s.ask_quest(bool(d["on"]), d.get("profile", "smooth"))
+            elif path == "/api/quest/code":
+                s.quest.enter(str(d["code"]))
+            elif path == "/api/quest/forget":
+                s.quest.forget()
             elif path == "/api/key":
                 s.set_key(str(d["key"]))
             else:
                 return self._json({"error": "not found"}, 404)
-        except (KeyError, TypeError, ValueError) as e:
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
             return self._json({"error": f"missing: {e}" if isinstance(e, KeyError) else str(e)}, 400)
         self._json({"ok": True})
 
 
 def serve(session: Session, port: int) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer(("127.0.0.1", port), type("H", (Handler,), {"session": session}))
+    session.port = server.server_port                 # (where the Quest's Wi-Fi bridge finds us)
     server.daemon_threads = True
     return server
 

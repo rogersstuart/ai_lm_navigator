@@ -1,11 +1,10 @@
-"""Free spectator and a simulator-only kitchen inspection route."""
+"""The person in the headset: where they stand in the room, and what they point at."""
 
 import math
-from collections import deque
 
 import numpy as np
 
-from robot.mujoco_sim import CAM_HEIGHT, GRID, _STRUCTURE
+from robot.mujoco_sim import GRID, VISUAL_GROUP
 
 
 def controls(raw):
@@ -20,7 +19,8 @@ def controls(raw):
 
     out = {key: number(raw.get(key, 0), 1) for key in ("forward", "side", "turn", "tilt")}
     out.update(reset=number(raw.get("reset", 0), 1e6), snap=number(raw.get("snap", 0), 1e6),
-               pause=raw.get("pause") is True, ipd=number(raw.get("ipd", .064), .09))
+               pick=number(raw.get("pick", 0), 1e6), stop=number(raw.get("stop", 0), 1e6),
+               ipd=number(raw.get("ipd", .064), .09))
     out["extent"] = number(raw.get("extent", 1.7), 2.5)
     if out["extent"] < 1:
         raise ValueError("Invalid camera extent")
@@ -33,6 +33,14 @@ def controls(raw):
                 or abs(right @ up) > .001 or out["ipd"] < .04):
             raise ValueError("Invalid eye geometry")
         out["pose"] = (position, right, up)
+        aim = raw.get("aim")                          # the right controller: where it is, and which way it points
+        if aim is not None:
+            if not isinstance(aim, list) or len(aim) != 6:
+                raise ValueError("Invalid pointer")
+            at, way = np.array([number(v, 100) for v in aim]).reshape(2, 3)
+            if abs(np.linalg.norm(way) - 1) > .01:
+                raise ValueError("Invalid pointer")
+            out["aim"] = (at, way)
     return out
 
 
@@ -82,7 +90,7 @@ class Observer:
                     self.point = step
 
     def update(self, robot, command, dt):
-        tracked = "pose" in command
+        tracked, self.beam = "pose" in command, None
         key = (command["reset"], tracked)
         if self.reset != key:
             self.spawn(robot)
@@ -113,7 +121,10 @@ class Observer:
         s, c = math.sin(self.yaw), math.cos(self.yaw)
         stick = np.array([command["side"], command["forward"]])
         self.walk(np.array([[c, s], [-s, c]]) @ stick * (dt * 1.15 / max(1, np.linalg.norm(stick))))
-        centre = np.array([*self.point, height])
+        centre = self.centre = np.array([*self.point, height])
+        if "aim" in command:                          # the hand, as far from the eyes as it really is
+            at, way = command["aim"]
+            self.beam = centre + world @ (at - pos), world @ way
         offsets = (-.5, .5) if tracked else (0,)
         # Overscan lets the headset reproject the previous stereo frame during head turns.
         margin = (command["extent"] - 1) / 2 if tracked else 0
@@ -121,73 +132,35 @@ class Observer:
         self.eyes = [(centre + right * command["ipd"] * d, forward, up) for d in offsets]
 
 
-class Inspection:
-    """Visit distant walkable cells, face visible objects and take an inspection image."""
+NEAR = math.tan(math.radians(2.5))                    # pointing this close past a small thing still means it
 
-    def __init__(self, robot):
-        self.floor = sorted(robot._free_cells())
-        self.route = deque()
-        self.index = 0
-        self.wait = 0
-        self.target = None
-        self.label = "Starting inspection"
 
-    def plan(self, robot):
-        at = (robot.x, robot.z)
-        choices = [p for p in self.floor if math.dist(at, (p[0]*GRID, p[1]*GRID)) > 1.6]
-        choices = choices or self.floor
-        # Cycle through different sections of the floor instead of bouncing between two corners.
-        i = int(((self.index * .618034 + .5) % 1) * len(choices))
-        self.index += 1
-        path = robot._path_to(np.array(choices[i]) * GRID)
-        self.route.extend(path)
-        self.label = "On patrol"
+def in_sight(robot, eye, place) -> bool:
+    """Nothing in between?"""
+    hit, group = np.zeros(1, np.int32), np.array([g == VISUAL_GROUP for g in range(6)], np.uint8)
+    far = robot._mj.mj_ray(robot.m, robot.d, np.asarray(eye, float), np.subtract(place, eye), group, 1, -1, hit)
+    return far < 0 or far > 0.97
 
-    @staticmethod
-    def face(robot, point, dt):
-        dx, dz = point[0] - robot.x, point[1] - robot.z
-        angle = math.degrees(math.atan2(dx, dz))
-        diff = (angle - robot.yaw + 180) % 360 - 180
-        robot.yaw = (robot.yaw + max(-75 * dt, min(75 * dt, diff))) % 360
-        return abs(diff) <= 75 * dt
 
-    def tick(self, robot, dt):
-        if self.wait > 0:
-            self.wait -= dt
-            return False
-        if self.target is not None:
-            name, point = self.target
-            if self.face(robot, point, dt):
-                distance = math.dist((robot.x, robot.z), point[:2])
-                robot.horizon = min(60., max(-30., math.degrees(math.atan2(CAM_HEIGHT - point[2], distance))))
-                robot._show()
-                robot.camera.rgb(*robot._axes())
-                self.label = "Inspecting " + name
-                self.wait, self.target = 2., None
-            return True
-        robot.horizon = 0.
-        if not self.route:
-            self.plan(robot)
-        while self.route and math.dist((robot.x, robot.z), self.route[0]) < .001:
-            self.route.popleft()
-        if self.route:
-            point = self.route[0]
-            if self.face(robot, point, dt):
-                at = np.array([robot.x, robot.z])
-                step = np.array(point) - at
-                step *= min(1., .4 * dt / np.linalg.norm(step))
-                try:
-                    robot.place(*(at + step), robot.yaw)
-                except ValueError:
-                    self.route.clear()  # diagonal corner was too tight, choose another route
-            return True
-        eye = np.array([robot.x, robot.z, CAM_HEIGHT])
-        candidates = [o for o in robot.objects if not _STRUCTURE.search(o["type"])
-                      and .75 < math.dist(eye[:2], o["pos"][:2]) < 3.]
-        offset = self.index % max(1, len(candidates))
-        for obj in candidates[offset:] + candidates[:offset]:
-            if robot._in_line(obj, eye):
-                self.target = obj["type"], obj["pos"]
-                break
-        self.label = "Looking around"
-        return True
+def pointed_at(robot, start, way, things):
+    """(object or None, the place hit, how far). `things`: ids of what can be picked up; they are small, so a near miss
+    counts, unless something is in front."""
+    hit = np.zeros(1, np.int32)
+    group = np.array([g == VISUAL_GROUP for g in range(6)], np.uint8)
+    far = robot._mj.mj_ray(robot.m, robot.d, start, way, group, 1, robot.m.body("base").id, hit)
+    root = robot._geom_root[hit[0]] if far >= 0 else -1
+    reach = far if far >= 0 else 6.0
+    best = None
+    for o in robot.objects:
+        if o["id"] not in things:
+            continue
+        along = float((o["pos"] - start) @ way)
+        if o["root"] == root or 0.2 < along < reach + 0.15:
+            aside = 0.0 if o["root"] == root else \
+                max(0.0, float(np.linalg.norm(o["pos"] - start - along * way)) - o["size"].max() / 2) / along
+            if aside < NEAR and (best is None or aside < best[0]):
+                best = aside, o
+    if best:
+        o = best[1]
+        return o, o["pos"].copy(), float(max(0.1, (o["pos"] - start) @ way))
+    return next((o for o in robot.objects if o["root"] == root), None), start + reach * way, float(reach)

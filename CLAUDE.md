@@ -129,6 +129,16 @@ The API key is remembered (user request) in
 `~/.config/ai_lm_navigator/openai_key`, mode 600: never in the repo, a log or an answer of the server. `tests/test_app.py` runs it all with a scripted GPT. All model-view panels
 must show the same moment.
 
+**Quest 3 (`quest/`, read `quest/README.md`)**: the headset joins the app's ONE robot and room (`Headset.frame`, with
+`session.sim` as the lock on who moves the robot). Pointing + trigger = `session.ask_grab`: the person says WHAT, like GPT's box;
+`drills.grab(c, oid)` without a start does the rest from where the robot is. The box then comes from the simulator. `native/hands.h`
+draws the controllers with finger positions on the headset (user request). While somebody looks, the app's live view shows what they
+see (`LiveView.guest`) instead of drawing its own: three renderers were too much. Shadow maps cost most, pixels next to nothing:
+22-24 pictures/s on "smooth". Windows' Python runs the Wi-Fi bridge (`quest/lan.py`), as nothing from Wi-Fi reaches WSL.
+Tests play the headset (`tests/test_quest.py`); never yet tried on a real one since the rewrite. Still to come, agreed with the user: menus
+in the headset, taking over in the middle of a run and handing back, recording takeovers as test cases. The old separate modes
+(kitchen, practice room, browser version) are in commit 78af0af.
+
 **Live view (`gui/live.py`), user rules: at least 24 fps in motion, highest render quality (never turn
 quality down for speed), and the robot must not look faster than it could be.** A second renderer plays
 each step as sub-steps at SPEED/TURN on a fixed clock, a few frames ahead; the simulator waits for it.

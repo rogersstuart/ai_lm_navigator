@@ -1213,6 +1213,12 @@ class Grabber:
         self._retreat(way_in)
         self.touched = True
 
+    def put_back(self) -> None:
+        """Set down what the hand holds, where it was, and fold the arm."""
+        self._put_back()
+        self.lifted = None
+        self._stow()
+
     def step_back(self) -> bool:
         """Away from the table, to floor from which to see the thing from a new side, and turn to it."""
         self._stow()

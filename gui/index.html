@@ -194,6 +194,7 @@ dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
   <label class="field" data-mode="grab drive" data-amount="all"><span id="countname">Starts each</span><input id="count" type="number" min="1" max="30" value="2"></label>
   <label class="check" data-mode="grab drive" data-amount="all" title="Without the live view the robot does not wait for the picture, so a batch takes about half the time"><input type="checkbox" id="watch" checked>Watch live</label>
   <button id="go" disabled>Start</button>
+  <button id="questbtn">Quest 3</button>
   <button id="keybtn">API key</button>
 </header>
 
@@ -211,7 +212,7 @@ dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
     <div class="status" id="status" role="status"></div>
     <div class="watch">
       <div>
-        <div class="cap2"><b>Live view</b><span id="fps"></span>
+        <div class="cap2"><b id="livename">Live view</b><span id="fps"></span>
           <div class="seg" role="radiogroup" aria-label="Live view from">
             <label><input type="radio" name="view" value="eyes" checked>Robot's eyes</label>
             <label><input type="radio" name="view" value="outside">From outside</label>
@@ -236,6 +237,14 @@ dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
   <p>The robot sends its pictures and questions to OpenAI using your key. It is remembered on this computer, in a file only your account can read, and never shown in the log.</p>
   <input type="password" id="key" autocomplete="off" placeholder="sk-..." aria-label="OpenAI API key">
   <div class="row"><button type="button" id="keyforget" style="margin-right:auto">Forget key</button><button value="cancel" type="button" id="keycancel">Cancel</button><button value="ok" id="keyok">Use this key</button></div>
+</form></dialog>
+<dialog id="questdlg"><form id="questform" method="dialog">
+  <h2>Quest 3</h2>
+  <p id="questsays" role="status"></p>
+  <div id="questcode" hidden style="margin-bottom:12px"><label for="qcode">Type the six characters shown in the headset</label>
+    <div class="row" style="justify-content:flex-start"><input id="qcode" maxlength="6" autocomplete="off" spellcheck="false" style="width:9em;text-transform:uppercase;letter-spacing:.15em"><button type="button" id="qpair">Pair</button></div></div>
+  <label class="field"><span>Picture</span><select id="qprofile"><option value="smooth">Smooth (about 24 pictures a second)</option><option value="balanced">Nicer shadows (about 13)</option><option value="sharp">Best quality (about 6)</option></select></label>
+  <div class="row"><button type="button" id="qforget" style="margin-right:auto">Forget headset</button><button type="button" id="qclose">Close</button><button type="button" id="qswitch">Switch on</button></div>
 </form></dialog>
 <dialog id="bigdlg" class="big"></dialog>
 
@@ -604,7 +613,9 @@ async function showLive() {
     const p = await pic;
     $("live").getContext("2d").drawImage(p, 0, 0, 960, 720); p.close();
     seen = about.robot;
-    document.querySelector(`[name=view][value=${about.view}]`).checked = true;
+    const guest = about.view === "headset";            // somebody is in the room: the window shows what they see
+    $("livename").textContent = guest ? "Live view: what the headset sees" : "Live view";
+    for (const b of document.querySelectorAll("[name=view]")) { b.checked = b.value === about.view; b.disabled = guest; }
     beats.push(performance.now());
     if (S?.phase === "running") draw();
   } catch {}
@@ -650,6 +661,33 @@ function controls() {
   $("covertitle").textContent = loading ? "Loading the map" : S.phase === "error" ? "This map could not be loaded" : "Choose a map to begin";
   $("covertext").textContent = loading ? "This takes about ten seconds." : S.phase === "error" ? S.message : "";
 }
+/* ---------------------------------------------- Quest 3 ---------------------------------------------- */
+$("qprofile").value = localStorage.questPicture || "smooth";
+$("questbtn").onclick = () => { $("questdlg").showModal(); quest(); };
+$("qclose").onclick = () => $("questdlg").close();
+$("qprofile").onchange = async () => { localStorage.questPicture = $("qprofile").value; if (S?.quest) await questDo("/api/quest", {on: true, profile: $("qprofile").value}); };
+$("qswitch").onclick = () => questDo("/api/quest", {on: !S?.quest, profile: $("qprofile").value});
+$("qforget").onclick = () => questDo("/api/quest/forget");
+$("qpair").onclick = async () => { await questDo("/api/quest/code", {code: $("qcode").value}); $("qcode").value = ""; };
+$("questform").onsubmit = e => { e.preventDefault(); if (!$("questcode").hidden) $("qpair").click(); };
+let questProblem = "";
+async function questDo(url, data) { questProblem = ""; try { await post(url, data); } catch (e) { questProblem = e.message; } await poll(); quest(); }
+function quest() {
+  const q = S?.quest, b = $("questbtn");
+  b.textContent = !q ? "Quest 3" : {starting: "Quest 3: starting", waiting: "Quest 3: waiting", code: "Quest 3: enter code", connected: "Quest 3: connected", error: "Quest 3: problem"}[q.phase];
+  if (q?.phase === "code" && b.dataset.was !== "code" && !$("questdlg").open) $("questdlg").showModal();
+  b.dataset.was = q?.phase || "";
+  if (!$("questdlg").open) return;
+  $("questsays").textContent = questProblem ? cap(questProblem) + "." : !q ? "The headset joins the robot and the room that are open here. Put both on the same Wi-Fi, switch this on, and open Robot Navigator in the headset."
+    : {starting: S.room ? "Getting the room ready for the headset." : "Choose a map first.", waiting: q.paired ? "Waiting for your headset. Open Robot Navigator in it." : "Waiting for a headset. Open Robot Navigator in it; it will show a code.",
+       code: "A headset wants to join.", connected: `Connected${q.fps ? `, ${q.fps} pictures a second` : ""}. Point at something and pull the trigger: the robot picks it up.`, error: q.error}[q.phase];
+  const asks = q?.phase === "code", fresh = asks && $("questcode").hidden;
+  $("questcode").hidden = !asks;
+  if (fresh) $("qcode").focus();
+  $("qswitch").textContent = q ? "Switch off" : "Switch on";
+  $("qforget").hidden = !q?.paired;
+}
+
 let timer, offline = false, polling = false;
 async function poll() {
   if (polling) return;
@@ -663,7 +701,7 @@ async function poll() {
     if (S.phase !== "loading" && S.room && room?.name !== S.room) await roomLoaded();
     if (S.phase === "running" && was?.phase !== "running") { showRun = null; if (S.target) $("target").value = S.target; }
     if (was?.phase === "running" && S.phase !== "running") listRuns();
-    controls(); sightKnown(); showViews(); status(); draw();
+    controls(); sightKnown(); showViews(); status(); draw(); quest();
     await showLog();
   } catch (e) {
     offline = true; problem = "The app is not answering. Is its console window still open?";

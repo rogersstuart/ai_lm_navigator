@@ -22,6 +22,7 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-echo Installed. Start Quest 3.bat and choose G for Grasp Lab or S then L for the kitchen.
-echo Open Robot Navigator under Unknown Sources in the headset.
+echo Installed. You can unplug the cable.
+echo Now start Robot Navigator.bat, choose a map and press Quest 3. Then open
+echo Robot Navigator in the headset, under Unknown Sources.
 pause

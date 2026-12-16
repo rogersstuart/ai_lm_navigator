@@ -75,6 +75,7 @@ class LiveView:
         self._count, self._cold = 0, False
         self._drawn_to = 0.0                          # the motion up to here is already drawn
         self.sinks: list = []                         # called with (jpeg, when to show it)
+        self._guest_until = 0.0                       # see guest()
         threading.Thread(target=self._run, daemon=True, name="live view: draw").start()
         threading.Thread(target=self._arrive, daemon=True, name="live view: arrivals").start()
 
@@ -103,6 +104,31 @@ class LiveView:
             self._base, self._at, self._shown, self._dirty = base, self.state_of(c), None, True
             self._last_push = None
             self._cond.notify_all()
+
+    def follow(self, c) -> None:
+        """The robot is being steered by hand: it is simply where it is now."""
+        with self._cond:
+            if not self.error and self._at is not None:
+                self._flush()
+                self._at, self._dirty = self.state_of(c), True
+                self._cond.notify_all()
+
+    def guest(self, jpeg, robot) -> None:
+        """Somebody is in the room with a headset on: show what they see, and draw nothing here meanwhile. Both at once
+        is too much for one graphics chip."""
+        now = time.monotonic()
+        with self._cond:
+            self._guest_until = now + 1.0
+            self._count += 1
+            self._frames.append((self._count, now, {"robot": robot, "view": "headset"}, jpeg))
+            self._cond.notify_all()
+        for sink in list(self.sinks):
+            sink(jpeg, now)
+
+    def now(self) -> dict | None:
+        """Where everything is at this moment on the screen (see state_of), or None."""
+        with self._cond:
+            return self._state_at(time.monotonic()) if self._at is not None else None
 
     def move(self, c, seconds=None, check=lambda: None) -> None:
         """The robot (or, with `seconds`, its arm) has just moved to where `c` is now. Returns once the
@@ -156,7 +182,7 @@ class LiveView:
         """Called before the robot takes a picture: both use the same graphics chip, and while something
         moves on screen the live view goes first (its reserve must not run dry)."""
         end = time.monotonic() + 0.3
-        while (self._legs and self._drawn_to - time.monotonic() < (AHEAD - 3) / FPS and not self.error
+        while (self._legs and time.monotonic() > self._guest_until and self._drawn_to - time.monotonic() < (AHEAD - 3) / FPS and not self.error
                and time.monotonic() < end):
             time.sleep(0.002)
 
@@ -214,7 +240,12 @@ class LiveView:
                 def busy():
                     return (self._at is not None and not self.error and self._loaded.is_set()
                             and (self.awake or self._dirty or pending or (self._legs and self._legs[-1].end > self._drawn_to)))
-                self._cond.wait_for(lambda: self._job or self.error == "closed" or busy())
+                if time.monotonic() < self._guest_until and not self._job and self.error != "closed":
+                    pending, self._dirty = None, True # (so that its own picture is back when the guest has left)
+                    self._cond.wait(0.1)
+                    continue
+                if not self._cond.wait_for(lambda: self._job or self.error == "closed" or busy(), 0.5):
+                    continue
                 job, self._job = self._job, None
             try:
                 if job:

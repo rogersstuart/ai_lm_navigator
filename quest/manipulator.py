@@ -1,5 +1,6 @@
-"""Rate-limited manual control of the simulated SCARA and parallel fingers."""
+"""Moving the robot's arm and fingers by hand, within its speed limits."""
 import math
+import time
 
 import numpy as np
 
@@ -61,14 +62,13 @@ class Manipulator:
     def __init__(self, robot):
         self.c = robot
         self.key = None
-        self.started = False
+        self.last = -9.                               # when it was last told to move
         self.status = "Hold right grip"
         self.remainder = 0.
 
     def folded(self):
-        return (not self.started or
-                (np.max(np.abs(self.c.real_arm()["q"]-arm.STOWED)) < .045 and
-                 np.max(np.abs(self.c._arm_goal["q"]-arm.STOWED)) < .045))
+        return (np.max(np.abs(self.c.real_arm()["q"]-arm.STOWED)) < .045 and
+                np.max(np.abs(self.c._arm_goal["q"]-arm.STOWED)) < .045)
 
     def step(self, command, dt):
         c = self.c
@@ -89,8 +89,8 @@ class Manipulator:
                     self.basis = np.array([[co, 0, -s], [-s, 0, -co], [0, 1, 0]])
                 self.status = "Engaged"
                 return False
-            self.started = True
-        if not self.started or dt <= 0:
+            self.last = time.monotonic()
+        if dt <= 0 or time.monotonic() - self.last > 2.:      # (what was let go of may still fall or roll)
             return False
         tick = c.m.opt.timestep
         self.remainder += min(dt, .1)

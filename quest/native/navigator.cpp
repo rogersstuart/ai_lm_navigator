@@ -14,8 +14,11 @@
 #include <string>
 #include <vector>
 #include <unistd.h>
+#include "hands.h"
 
 namespace {
+// What Navigator.sample gets: see frame() and pollControls().
+constexpr int VALUES=37;
 void check(XrResult result, const char* call) {
     if (XR_FAILED(result)) throw std::runtime_error(std::string(call)+" failed ("+std::to_string(result)+")");
 }
@@ -111,6 +114,14 @@ struct App {
     XrActionSet actions{};
     XrAction left{},right{},trigger{},grip{},buttons[6]{},clutch{},openJaw{},handPose{};
     XrSpace handSpace{};
+    XrAction aim{},leftPose{},touches[10]{};
+    XrSpace aimSpace{},leftSpace{};
+    Hand hands[2];                                    // left, right
+    bool pointing=false;
+    V3 aimAt{},aimWay{};
+    HandPainter painter;
+    Surface handPanels[2];
+    jfieldID reach,hoverGood;
     XrSessionState state=XR_SESSION_STATE_UNKNOWN;
     bool running=false, floor=false, anchored=false, haveHud=false;
     int current=-1, priorButtons=0;
@@ -146,6 +157,8 @@ struct App {
         settings=env->GetFieldID(type,"settings","Z");
         menuUpdate=env->GetFieldID(type,"menuUpdate","Landroid/graphics/Bitmap;");
         hudDistance=env->GetFieldID(type,"hudDistance","F");
+        reach=env->GetFieldID(type,"reach","F");
+        hoverGood=env->GetFieldID(type,"hoverGood","Z");
         hudScale=env->GetFieldID(type,"hudScale","F");
         sample=env->GetMethodID(type,"sample","([F)Lorg/robotnavigator/quest/Navigator$Frame;");
         dispose=env->GetMethodID(frame,"dispose","()V");
@@ -153,7 +166,7 @@ struct App {
         rotation=env->GetFieldID(frame,"rotation","[F");
         const char* names[]={"left","right","hud"};
         for(int i=0;i<3;i++) bitmaps[i]=env->GetFieldID(frame,names[i],"Landroid/graphics/Bitmap;");
-        values=env->NewFloatArray(31);
+        values=env->NewFloatArray(VALUES);
         if(env->ExceptionCheck()) throw std::runtime_error("JNI initialization failed");
 
         JavaVM* vm;
@@ -221,6 +234,13 @@ struct App {
         format=std::find(formats.begin(),formats.end(),GL_SRGB8_ALPHA8)!=formats.end()
             ? GL_SRGB8_ALPHA8 : GL_RGBA8;
         panels[2].create(session,1280,896,format);
+        uint32_t eyes=0;
+        XrViewConfigurationView config2[2]={{XR_TYPE_VIEW_CONFIGURATION_VIEW},{XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+        XR(xrEnumerateViewConfigurationViews(instance,system,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,2,&eyes,config2));
+        int w=std::min(config2[0].recommendedImageRectWidth,2048u),h=std::min(config2[0].recommendedImageRectHeight,2208u);
+        for(auto& panel:handPanels) panel.create(session,w,h,format);
+        painter.init();
+        painter.size(w,h,format);
         bindActions();
     }
 
@@ -255,11 +275,23 @@ struct App {
         add(clutch,XR_ACTION_TYPE_FLOAT_INPUT,"clutch","/user/hand/right/input/squeeze/value");
         add(openJaw,XR_ACTION_TYPE_FLOAT_INPUT,"open_jaw","/user/hand/left/input/trigger/value");
         add(handPose,XR_ACTION_TYPE_POSE_INPUT,"right_hand","/user/hand/right/input/grip/pose");
+        add(leftPose,XR_ACTION_TYPE_POSE_INPUT,"left_hand","/user/hand/left/input/grip/pose");
+        add(aim,XR_ACTION_TYPE_POSE_INPUT,"point","/user/hand/right/input/aim/pose");
+        // Where the fingers rest: per hand the trigger, stick, lower and upper button, and the bare plate.
+        const char* spots[]={"/user/hand/left/input/trigger/touch","/user/hand/left/input/thumbstick/touch",
+            "/user/hand/left/input/x/touch","/user/hand/left/input/y/touch",
+            "/user/hand/right/input/trigger/touch","/user/hand/right/input/thumbstick/touch",
+            "/user/hand/right/input/a/touch","/user/hand/right/input/b/touch",
+            "/user/hand/left/input/thumbrest/touch","/user/hand/right/input/thumbrest/touch"};
+        for(int i=0;i<10;i++) add(touches[i],XR_ACTION_TYPE_BOOLEAN_INPUT,("touch_"+std::to_string(i)).c_str(),spots[i]);
         XrInteractionProfileSuggestedBinding profile{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
         profile.interactionProfile=path("/interaction_profiles/oculus/touch_controller");
         profile.countSuggestedBindings=bindings.size();
         profile.suggestedBindings=bindings.data();
-        XR(xrSuggestInteractionProfileBindings(instance,&profile));
+        if(XR_FAILED(xrSuggestInteractionProfileBindings(instance,&profile))) {
+            profile.countSuggestedBindings-=2;        // (perhaps it knows no thumb rest: then without)
+            XR(xrSuggestInteractionProfileBindings(instance,&profile));
+        }
         XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
         attach.actionSets=&actions; attach.countActionSets=1;
         XR(xrAttachSessionActionSets(session,&attach));
@@ -267,6 +299,10 @@ struct App {
         space.action=handPose;
         space.poseInActionSpace=identity;
         XR(xrCreateActionSpace(session,&space,&handSpace));
+        space.action=leftPose;
+        XR(xrCreateActionSpace(session,&space,&leftSpace));
+        space.action=aim;
+        XR(xrCreateActionSpace(session,&space,&aimSpace));
     }
 
     int pollControls(float* v,XrTime at) {
@@ -315,11 +351,81 @@ struct App {
             if(s.isActive && s.currentState) bits |= (i>=4 ? 2<<i : 1<<i);
         }
         v[1]=bits;
+        feel(v,bits,at);
         return bits;
     }
 
+    // For drawing the controllers and fingers, and where the right one points.
+    void feel(float* v,int bits,XrTime at) {
+        XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
+        auto on=[&](int i) {
+            get.action=touches[i];
+            XrActionStateBoolean s{XR_TYPE_ACTION_STATE_BOOLEAN};
+            return XR_SUCCEEDED(xrGetActionStateBoolean(session,&get,&s)) && s.isActive && s.currentState;
+        };
+        auto much=[&](XrAction action) {
+            get.action=action;
+            XrActionStateFloat s{XR_TYPE_ACTION_STATE_FLOAT};
+            return XR_SUCCEEDED(xrGetActionStateFloat(session,&get,&s)) && s.isActive ? s.currentState : 0.f;
+        };
+        auto where=[&](XrSpace space,XrPosef& pose) {
+            constexpr auto valid=XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            XrSpaceLocation found{XR_TYPE_SPACE_LOCATION};
+            if(XR_FAILED(xrLocateSpace(space,base,at,&found)) || (found.locationFlags & valid)!=valid) return false;
+            pose=found.pose;
+            return true;
+        };
+        hands[0].tracked=where(leftSpace,hands[0].pose);
+        hands[1].tracked=where(handSpace,hands[1].pose);
+        for(int k=0;k<2;k++) {
+            Hand& h=hands[k];
+            h.index=on(4*k); h.stick=on(4*k+1); h.low=on(4*k+2); h.high=on(4*k+3); h.rest=on(8+k);
+            h.stickX=v[2+2*k]; h.stickY=v[3+2*k];
+        }
+        hands[0].pull=much(openJaw); hands[0].squeeze=much(grip);
+        hands[1].pull=much(trigger); hands[1].squeeze=much(clutch);
+        hands[0].lowDown=bits&4; hands[0].highDown=bits&8; hands[0].stickDown=bits&64;
+        hands[1].lowDown=bits&1; hands[1].highDown=bits&2; hands[1].stickDown=bits&32;
+        XrPosef ray;
+        pointing=where(aimSpace,ray);
+        if(pointing) {
+            V3 way=HandPainter::turned(ray.orientation,{0,0,-1});
+            aimAt={ray.position.x,ray.position.y,ray.position.z};
+            aimWay=way;
+            float pointer[]={aimAt.x,aimAt.y+(floor?0.f:1.62f),aimAt.z,way.x,way.y,way.z};
+            std::copy(pointer,pointer+6,v+31);
+        }
+    }
+
+    // Both controllers, and in the room the pointing beam, as a see-through layer over the picture from the PC.
+    void paintHands(const XrView* eyes,XrCompositionLayerProjectionView* out) {
+        bool beam=pointing && current==4;
+        float length=beam ? env->GetFloatField(activity,reach) : 0.f;
+        bool good=beam && env->GetBooleanField(activity,hoverGood);
+        for(int i=0;i<2;i++) {
+            Surface& panel=handPanels[i];
+            uint32_t index;
+            XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            XR(xrAcquireSwapchainImage(panel.chain,&acquire,&index));
+            XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            wait.timeout=XR_INFINITE_DURATION;
+            XR(xrWaitSwapchainImage(panel.chain,&wait));
+            painter.begin(eyes[i]);
+            for(int k=0;k<2;k++) painter.hand(hands[k],k==1);
+            if(beam && length>0) painter.beam(aimAt,aimWay,length,good);
+            painter.end(panel.images[index].image);
+            XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            XR(xrReleaseSwapchainImage(panel.chain,&release));
+            out[i].type=XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+            out[i].pose=eyes[i].pose;
+            out[i].fov=eyes[i].fov;
+            out[i].subImage.swapchain=panel.chain;
+            out[i].subImage.imageRect.extent={panel.width,panel.height};
+        }
+    }
+
     void update(float* v) {
-        env->SetFloatArrayRegion(values,0,31,v);
+        env->SetFloatArrayRegion(values,0,VALUES,v);
         jobject packet=env->CallObjectMethod(activity,sample,values);
         if(env->ExceptionCheck()) throw std::runtime_error("Frame processing failed");
         jobject menu=env->GetObjectField(activity,menuUpdate);
@@ -361,10 +467,12 @@ struct App {
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
         end.displayTime=timing.predictedDisplayTime;
         end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        XrCompositionLayerQuad layers[4];
+        XrCompositionLayerQuad layers[6];
+        XrCompositionLayerProjection holding{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        XrCompositionLayerProjectionView handViews[2]{};
         XrCompositionLayerProjection world{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         XrCompositionLayerProjectionView projections[2]{};
-        const XrCompositionLayerBaseHeader* refs[4];
+        const XrCompositionLayerBaseHeader* refs[6];
         auto submit=[&](XrCompositionLayerQuad layer) {
             unsigned i=end.layerCount++;
             layers[i]=layer;
@@ -382,7 +490,8 @@ struct App {
         constexpr auto valid=XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
         bool tracked=count==2 && (head.locationFlags & valid)==valid &&
             (views.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT);
-        float v[31]{};
+        float v[VALUES]{};
+        pointing=hands[0].tracked=hands[1].tracked=false;
         if(tracked && timing.shouldRender && state==XR_SESSION_STATE_FOCUSED && env->GetBooleanField(activity,resumed)) {
             v[0]=1;
             int bits=pollControls(v,timing.predictedDisplayTime);
@@ -437,6 +546,14 @@ struct App {
                     submit(layer);
                 }
             } else if(current>=0) submit(panels[0].quad(base,anchor,1.92f,1.45f,XR_EYE_VISIBILITY_BOTH));
+            if(hands[0].tracked || hands[1].tracked) {
+                paintHands(eyes,handViews);
+                holding.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                holding.space=base;
+                holding.viewCount=2;
+                holding.views=handViews;
+                refs[end.layerCount++]=reinterpret_cast<XrCompositionLayerBaseHeader*>(&holding);
+            }
             bool locked=god || current<0;
             float distance=god ? env->GetFloatField(activity,hudDistance) : 1.45f;
             float width=god ? 3.55f*std::sqrt(distance/2.4f)*env->GetFloatField(activity,hudScale)

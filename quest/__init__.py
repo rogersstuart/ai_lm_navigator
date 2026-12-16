@@ -1,1 +1,1 @@
-"""Standalone Quest 3 console. Run from the project root with python -m quest.server."""
+"""A Quest 3 joins the app's robot and room: see quest/README.md."""

@@ -129,7 +129,7 @@ def possible(c, oid):
                   lambda x, y: 0.0 if (round(x / 0.1), round(y / 0.1)) in free else math.inf)
 
 
-def _robot(c, watch, log):
+def _robot(c, watch, log, fold=False):
     from agent import build_robot, show_live
     if watch:
         watch.placed()
@@ -142,6 +142,9 @@ def _robot(c, watch, log):
         watch.agent = NS(dbg=dbg, claim=None)
         show_live(watch, sensor, grid, rec)
     rec.capture(c)
+    if fold:
+        from robot.grasp import Grabber
+        Grabber(c, sensor, follower, rec, dbg=dbg, log=log)._stow()
     for action in ("RotateLeft", "RotateRight", "RotateRight", "RotateLeft") if LOOK["around"] else ():  # what's around?
         rec.step(c, action, degrees=90)
         f = sensor.read()
@@ -150,20 +153,51 @@ def _robot(c, watch, log):
     return sensor, grid, rec, follower, dbg
 
 
-def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
-    """From `start` (x, z): turn to the object, get its box, and let the grabber do the rest."""
+def _where_it_sees(c, oid, follower, rec, sensor, grid, seed, log):
+    """Somebody has pointed at the object (from the headset): go to where it is in plain view, not too far. Its box, or
+    None. Uses only the place that was pointed at and the robot's own map."""
+    been = []
+    for near in (None, 1.7, 1.3, 2.2, 1.7):
+        if near is not None:
+            log("  can't see it from here; going to where I can")
+            x, z, _ = sensor.pose_now()
+            been.append((x, z))
+            follower.goto(tuple(_object(c, oid)["pos"][:2]), max_actions=60, log=False, beside=(0.8, 2.8, near),
+                          avoid=been[1:])
+        x, z, yaw = sensor.pose_now()
+        turn = (_facing((x, z), _object(c, oid)["pos"]) - yaw + 180) % 360 - 180
+        rec.step(c, "RotateRight" if turn > 0 else "RotateLeft", degrees=abs(turn))
+        grid.update(sensor.read())
+        box = box_of(c, oid, np.random.default_rng(seed))
+        if box is not None and math.dist(sensor.pose_now()[:2], _object(c, oid)["pos"][:2]) < 3.3:
+            return box
+    return None
+
+
+def grab(c, oid, start=None, watch=None, log=print, seed=0) -> dict:
+    """From `start` (x, z): turn to the object, get its box, and let the grabber do the rest. Without `start`: from
+    where the robot is now, with everything left as it is."""
     from robot.grasp import Grabber, pick_up
     from robot.stand import to_map, to_robot
     t0 = time.time()
     o = _object(c, oid)
-    c.reset(start=(*start[:2], _facing(start, o["pos"])))
+    here = start is None
+    if here:
+        start = (c.x, c.z)
+    else:
+        c.reset(start=(*start[:2], _facing(start, o["pos"])))
     kind, distance = o["type"], math.dist(start[:2], o["pos"][:2])
-    sensor, grid, rec, follower, dbg = _robot(c, watch, log)
+    sensor, grid, rec, follower, dbg = _robot(c, watch, log, fold=here)
     out = {"test": "grab", "what": kind, "id": oid, "start": [float(v) for v in start[:2]],
            "goal": [float(v) for v in o["pos"][:2]], "distance": round(distance, 2)}
-    box = box_of(c, oid, np.random.default_rng(seed))
+    if here:
+        dbg.update(status="going to where it can see it", goal=tuple(float(v) for v in o["pos"][:2]))
+        box = _where_it_sees(c, oid, follower, rec, sensor, grid, seed, log)
+    else:
+        box = box_of(c, oid, np.random.default_rng(seed))
     if box is None:
-        return {**out, "ok": False, "why": "not in view from there", "seconds": 0}
+        return {**out, "ok": False, "why": "found no place from which it can see it" if here else "not in view from there",
+                "seconds": round(time.time() - t0)}
     if watch:
         watch.agent.claim = {"box": box}
     aims, truth, g = [], {}, None
@@ -278,6 +312,10 @@ def grab(c, oid, start, watch=None, log=print, seed=0) -> dict:
     out["tries"] = got.get("tries", 1)
     out["aims"] = aims
     ok = c.held({kind}, only=oid)
+    if here and not ok:
+        g._stow()
+    if watch:
+        watch.grabber = g if ok else None             # (it knows how to put the thing back)
     if not ok and g.target is not None and g.target.p is not None:
         out["off_cm"] = round(100 * float(np.linalg.norm(g.target.p[:2] - _object(c, oid)["pos"][:2])), 1)
     why = got["why"] if ok == got["grasped"] else f"it says: {got['why']}, but it is " + \

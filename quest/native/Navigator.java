@@ -38,9 +38,13 @@ public final class Navigator extends Activity {
     private int pairingGeneration;
     private WifiManager.MulticastLock wifi;
     private static final String[] VIEWS = {"eyes","gripper","outside","overhead","god"};
-    private static final String[] TITLES = {"Stereo eyes","Gripper","Outside","Overhead","God mode"};
-    private int view, snap, reset, previous;
-    private boolean depth, data, pause, snapped, released, settings, adjusting;
+    private static final String[] TITLES = {"Robot's eyes","Gripper","Outside","Overhead","In the room"};
+    private int view=4, snap, reset, previous, pick, stop;   // (starts in the room, next to the robot)
+    private boolean triggerReady;
+    // For the native side: how far the pointing beam goes, and whether it is on something to pick up.
+    private volatile float reach;
+    private volatile boolean hoverGood;
+    private boolean depth, data, snapped, released, settings, adjusting;
     private volatile boolean readOnly, hasArm;
     private final ArmControls armControls=new ArmControls();
     private float hudDistance, hudScale;
@@ -89,8 +93,8 @@ public final class Navigator extends Activity {
     @Override protected void onDestroy() { destroyed = true; rightEye.shutdown(); super.onDestroy(); }
 
     private static final class Input {
-        int view, snap, reset, mode, epoch;
-        boolean depth, data, pause, held;
+        int view, snap, reset, mode, epoch, pick, stop;
+        boolean depth, data, held;
         float[] state;
         long time;
         JSONObject request(String client, String ticket) throws JSONException {
@@ -99,9 +103,15 @@ public final class Navigator extends Activity {
             if (view == 4) {
                 JSONArray pose = new JSONArray();
                 for (int i=7;i<16;i++) pose.put((double)state[i]);
-                q.put("observer",new JSONObject().put("pose",pose).put("ipd",state[16]).put("extent",state[21])
+                JSONObject observer=new JSONObject().put("pose",pose).put("ipd",state[16]).put("extent",state[21])
                     .put("side",axis(state[2])).put("forward",axis(state[3]))
-                    .put("snap",snap).put("reset",reset).put("pause",pause));
+                    .put("snap",snap).put("reset",reset).put("pick",pick).put("stop",stop);
+                if (state[34]!=0 || state[35]!=0 || state[36]!=0) {
+                    JSONArray aim=new JSONArray();
+                    for (int i=31;i<37;i++) aim.put((double)state[i]);
+                    observer.put("aim",aim);
+                }
+                q.put("observer",observer);
             } else if (mode!=ArmControls.DRIVE && held && ticket!=null) {
                 int buttons=(int)state[1];
                 boolean hand=mode==ArmControls.HAND, modifier=(buttons&16)!=0;
@@ -154,7 +164,7 @@ public final class Navigator extends Activity {
         p.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
         p.setTextAlign(Paint.Align.CENTER);
         p.setColor(Frame.MINT); p.setTextSize(34);
-        c.drawText("GOD MODE   /   DISPLAY",400,67,p);
+        c.drawText("DISPLAY",400,67,p);
         p.setColor(Frame.WHITE); p.setTextSize(39);
         c.drawText(String.format(Locale.US,"←   Distance    %.1f m   →",hudDistance),400,152,p);
         c.drawText("↓   HUD size    "+Math.round(hudScale*100)+"%   ↑",400,222,p);
@@ -210,12 +220,19 @@ public final class Navigator extends Activity {
                 view = (view+1)%VIEWS.length;
                 reset++;
                 armControls.cancel();
-                pause = released = false;
+                released = triggerReady = false;
             }
             if ((edge & 2)!=0) depth = !depth;
             if ((edge & 4)!=0) data = !data;
             if ((edge & 8)!=0) reset++;
-            if (!readOnly && view==4 && (edge & 16)!=0) pause = !pause;
+            if (view==4 && (edge & 16)!=0) stop++;
+            // In the room the trigger means: this one. Only a fresh pull counts.
+            if (v[6]>=0 && v[6]<.25f) triggerReady=true;
+            if (v[6]<0 || settings) triggerReady=false;
+            if (view==4 && triggerReady && v[6]>.7f) {
+                triggerReady=false;
+                if (connected && now-lastFresh<=350) pick++;
+            }
             if (view==4 && !snapped && Math.abs(v[4])>.7f) {
                 snap += v[4]>0 ? 1 : -1;
                 snapped = true;
@@ -225,7 +242,7 @@ public final class Navigator extends Activity {
             if (v[6]<0) released = false;
             Input i = new Input();
             i.view=view; i.snap=snap; i.reset=reset;
-            i.depth=depth; i.data=data; i.pause=pause;
+            i.depth=depth; i.data=data; i.pick=pick; i.stop=stop;
             i.mode=view==4 ? ArmControls.DRIVE : armControls.mode;
             boolean canMove=connected && !readOnly && view!=4 && !settings && now-lastFresh<=350;
             boolean engaged=armControls.sample(v,canMove && hasArm,buttons);
@@ -330,6 +347,9 @@ public final class Navigator extends Activity {
                     readOnly=head.optBoolean("live");
                     hasArm=head.optJSONObject("arm")!=null && !readOnly;
                     ticket=head.getString("ticket");
+                    reach=(float)head.optDouble("reach",0);
+                    JSONObject hover=head.optJSONObject("hover");
+                    hoverGood=hover!=null && hover.optBoolean("ok");
                     Input completed=requested;
                     long start=sent;
                     requested=null;
@@ -402,7 +422,7 @@ public final class Navigator extends Activity {
             panel(160,274,960,348);
             text("ROBOT  NAVIGATOR",640,355,36,MINT);
             text(message,640,460,Math.min(42,1500/Math.max(1,message.length())),WHITE);
-            text("On your PC, open Quest 3 and select LAN mode.",640,550,26,DIM);
+            text("On your PC, open Robot Navigator and press Quest 3.",640,550,26,DIM);
         }
         Bitmap image(byte[] packet,int offset,int size,int slot) throws IOException {
             if (offset<0 || size<1 || size>packet.length-offset) throw new IOException("Truncated image");
@@ -449,8 +469,8 @@ public final class Navigator extends Activity {
             panel(256,0,768,60);
             text(TITLES[view]+"   ·   "+head.getString("scene")+"   ·   "+status,640,40,27,MINT);
             panel(150,837,980,59);
-            String controls=manipulating ? "L3  Mode    A  Camera    B  Depth    X  Data    Y  Center" : live ? "A  Camera    Y  Recenter    B  Depth    X  Data" :
-                    god ? "A  Exit    Y  Find robot    Grip  Pause    B  Depth    X  Data" :
+            String controls=manipulating ? "L3  Mode    A  Camera    B  Depth    X  Data    Y  Center" : god ? "Trigger  Pick up    A  Cameras    Y  Find robot    B  Depth    X  Data" :
+                    live ? "A  Camera    Y  Recenter    B  Depth    X  Data" :
                     (arm!=null ? "L3  Arm    " : "")+"A  Camera    B  Depth    X  Data    RT  Drive";
             text(controls+"    ·    R3  Settings",640,875,23,WHITE);
             if (i.depth) {

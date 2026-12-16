@@ -36,6 +36,9 @@ route, or a whole batch with a table of results. Any test can be set up again wi
 The app asks for your OpenAI API key once and remembers it in `~/.config/ai_lm_navigator/openai_key` (readable
 only by you; "Forget key" deletes it). If `OPENAI_API_KEY` is set, it uses that instead.
 
+**Quest 3**: press the button in the app and put on the headset: you stand in the same room as the robot, point at
+something, pull the trigger, and it picks it up. See [quest/README.md](quest/README.md).
+
 ## How to run locally (no Colab, no GPU box)
 
 The same iTHOR rooms run in MuJoCo, including on ARM laptops, lit and rendered with a physically
