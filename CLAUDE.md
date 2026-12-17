@@ -182,6 +182,29 @@ look-around before a grab is skipped where the map knows the area (`_knows_aroun
 falls back to "parts of the room not looked at in THIS search" when the map has no unexplored edges left. GPT's `zoom` points at something in a picture and gets a sharp
 close-up of it (a crop from a high-resolution camera). Synonyms count (`robot/targets.py`: a cup is a
 mug). To debug driving, compare exact vs model depth offline: the planner is fine, the map is what breaks.
+**Floor sensors and a bumper (user decision 2026-12-17, ~$50-60):** the robot drove over a soap bottle the user put on
+the floor. The cameras' map ignores everything under 20 cm (depth too noisy there), the level head sees no floor nearer
+than 1.6 m, and the simulated body only collided from 8 cm up. Now:
+- The body reaches down to 2 cm (`mujoco_sim.BOTTOM`). The bumper ring stops a move AT the contact, not all or nothing,
+  and says which of its three switches was pressed (`metadata["bumper"]`: left/front/right). `Follower` marks the bump
+  there (it used to mark straight ahead, and pushed 6 times against an apple touched at 45 degrees), and backs off 8 cm
+  before going on (touching an egg beside it, the next plan went the same way and grazed it six times).
+- Three VL53L5CX (8x8 zones, 45 degrees each) on ONE bracket at the front, 6 cm up, fans crossed, tilted up half a zone
+  (`MujocoController.floor_ranges`, `FLOOR_TOF`). Spread round the rim they left a gap 20 degrees off ahead where nothing
+  was ever seen. A zone reports its CLOSEST echo: level, the floor 0.6 m ahead hid an egg behind it.
+- `OccupancyGrid.low`: a second layer filled only from them, combined as "an obstacle in either layer"; it can never clear
+  what the cameras saw. Floor or obstacle is judged per zone: is the echo about where the zone's lowest edge meets the floor?
+  Cleared only where a ray ran under 4.5 cm. Obstacles only within 1.5 m (farther, one in six cells was 20 cm off).
+  Found within 1.2 m: potatoes 19 of 20, eggs 23 of 24, mugs 18 of 23, soap bottles 13 of 19.
+- `Follower._in_the_way`: before each step, if the map shows something in the strip the body will sweep, replan now (not
+  4 steps later), or turn to face the path exactly (it drove up to 20 degrees off it, and clipped what the plan went round).
+- Drill: `python -m robot.drills drive FloorPlan1 FloorPlan2 FloorPlan5 FloorPlan10 FloorPlan11 --starts 5 --clutter 3
+  --seed 11` (small things put on the way; `--no-floor-sensors` to compare): 25 of 25 arrived and 27 bumps with the
+  sensors, 24 of 25 and 70 bumps without. Moved-chair drives: 8+8 of 16, 25 bumps (39 the day before). Grab exam (27,
+  --real) unchanged: 25. Rearranged things may be inside the robot's 2 cm-high outline now: the headset test waits for a
+  frame in which it had the robot (none while the map keeper takes a picture).
+They tell the robot THAT something is there, not WHAT: finding a dropped thing in a search still needs the head to look
+down (offered, not yet approved).
 
 **Hard rule from the user: no fake depth.** Any depth that reaches GPT (map, distances, remembered
 objects) comes from the depth model. `--brain vision` refuses `--depth thor`; simulator depth exists

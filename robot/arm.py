@@ -189,7 +189,10 @@ def add_arm(spec):
     def hub(body, name, pos, r, half, rgba, **kw):
         geom(body, name, G.mjGEOM_CYLINDER, pos, [r, half, 0], rgba, **kw)
     hub(base, "base_disc", [0, 0, .09], .19, .07, dark)
-    hub(base, "base_ring", [0, 0, .045], .193, .008, accent)
+    hub(base, "base_ring", [0, 0, .045], .193, .008, accent)           # the bumper ring (robot/mujoco_sim.py)
+    for k, (x, y, yaw) in enumerate(((0, .19, 0), (.022, .188, 45), (-.022, .188, -45))):     # floor distance sensors
+        a = math.radians(yaw) / 2
+        box(base, f"floor_tof{k}", [x, y + .004, .06], [.009, .003, .007], dark, quat=[math.cos(a), 0, 0, math.sin(a)])
     for k, x in enumerate((-.045, .045)):             # two rails of the lift
         hub(base, f"rail{k}", [x, -.13, .84], .011, .68, metal)
     box(base, "mast", [0, -.15, .84], [.07, .010, .69], light)

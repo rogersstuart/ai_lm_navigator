@@ -30,7 +30,9 @@ from robot import arm as scara
 from robot.arm import JOINTS, OPENING, STOWED, add_arm
 from robot.mujoco_render import VISUAL_GROUP, SceneCamera, arrange
 
-RADIUS, BOTTOM, TOP = 0.2, 0.08, 1.6                 # the robot's body (m)
+# The robot's body (m). Its base disc reaches down to 2 cm (robot/arm.py): at 8 cm, as it was, potatoes and eggs passed
+# under it unnoticed.
+RADIUS, BOTTOM, TOP = 0.2, 0.02, 1.6
 CAM_HEIGHT, BODY_HEIGHT = 1.576, 0.9                 # same as AI2-THOR's default agent
 VISIBLE_M = 1.5                                      # THOR's visibilityDistance
 GRID = 0.1                                           # free-space grid for spawn + shortest paths
@@ -179,8 +181,12 @@ class MujocoController:
         if not near.size:
             return True
         self.d.geom_xpos[self.robot_geom] = (x, z, (BOTTOM + TOP) / 2)
-        return all(self._mj.mj_geomDistance(self.m, self.d, self.robot_geom, int(g), 0.05, None) > 0
-                   for g in near)
+        fromto = np.zeros(6)
+        for g in near:
+            if self._mj.mj_geomDistance(self.m, self.d, self.robot_geom, int(g), 0.05, fromto) <= 0:
+                self.touched, self.touched_geom = fromto[3:5].copy(), int(g)     # (where: for the bumper's side)
+                return False
+        return True
 
     def _free_cells(self):
         """{(i, j)} cells the robot can stand in, over the floor; the largest connected region."""
@@ -322,7 +328,7 @@ class MujocoController:
 
     # --- THOR-style stepping --------------------------------------------------------
     def step(self, action, degrees=30.0, moveMagnitude=0.25, objectId=None, **_):
-        ok, ret = True, None
+        ok, ret, bumper = True, None, None
         self.apply_later()
         was = self.x, self.z, self.yaw
         if action in ("RotateRight", "RotateLeft"):
@@ -330,9 +336,19 @@ class MujocoController:
         elif action in ("MoveAhead", "MoveBack"):
             s = moveMagnitude if action == "MoveAhead" else -moveMagnitude
             dx, dz = s * math.sin(math.radians(self.yaw)), s * math.cos(math.radians(self.yaw))
-            n = max(1, math.ceil(abs(s) / 0.05))     # check along the way: no jumping through walls
-            ok = all(self._clear(self.x + dx * k / n, self.z + dz * k / n) for k in range(1, n + 1))
-            if ok:
+            # The bumper ring: it drives until the ring touches something, then stops (and says so). Checked every
+            # 2 cm on the way: no jumping through walls.
+            n = max(1, math.ceil(abs(s) / 0.02))
+            for k in range(1, n + 1):
+                if not self._clear(self.x + dx * k / n, self.z + dz * k / n):
+                    ok = False
+                    # Which part of the ring was pressed: it has three switches, left, front and right.
+                    to = self.touched - (self.x + dx * k / n, self.z + dz * k / n)
+                    side = (math.degrees(math.atan2(to[0], to[1])) - self.yaw + (180 if s < 0 else 0) + 180) % 360 - 180
+                    bumper = "left" if side < -25 else "right" if side > 25 else "front"
+                    self.x, self.z = self.x + dx * (k - 1) / n, self.z + dz * (k - 1) / n
+                    break
+            else:
                 self.x, self.z = self.x + dx, self.z + dz
         elif action in ("LookDown", "LookUp"):
             h = self.horizon + (degrees if action == "LookDown" else -degrees)
@@ -348,6 +364,7 @@ class MujocoController:
         if (self.x, self.z, self.yaw) != was and np.abs(self.real_arm()["q"] - STOWED).max() > 0.05:
             self._carry_arm(was)
         e = self._event(ok, ret)
+        e.metadata["bumper"] = bumper                 # None, or which part of the ring was pressed
         if self.on_step:
             self.on_step(self.x, self.z, self.yaw)
         if self.on_motion and ok and action.startswith(("Rotate", "Move")):
@@ -690,6 +707,65 @@ class MujocoController:
                 m = float(np.average(d[best], weights=echo[best]))
                 share = np.clip(0.015 + 0.02 * (0.5 - b[best].mean()), 0.012, 0.04)
                 out[i, j] = max(m + self._tof_rng.normal(0.0, max(0.0055, share * m)), 0.01)
+        return out
+
+    # Three distance sensors low on the front of the base (VL53L5CX, 8x8 zones over 45 degrees each, ~$15): the head
+    # cameras see no floor nearer than 1.6 m, and the depth model can't tell a potato from the floor. (right, forward,
+    # up) in the robot's frame and yaw (degrees, + = left); 135 degrees ahead together. All three on one bracket at
+    # the front, the one looking left a little to the right and the other way round, so that their fans cross: spread
+    # round the rim (at 45 degrees), they left a gap 20 degrees off straight ahead where no egg was ever seen, near or
+    # far. Tilted UP by half a zone: a
+    # zone reports the closest thing in it, so the row looking just below level would see the floor 0.6 m ahead and
+    # never the egg behind it; tilted, its lowest edge skims the floor up to 1.2 m. User decision 2026-12-17.
+    FLOOR_TOF = [((0.0, 0.19, 0.06), 0.0), ((0.022, 0.188, 0.06), 45.0), ((-0.022, 0.188, 0.06), -45.0)]
+    FLOOR_TOF_UP = 45.0 / 16                          # degrees
+    FLOOR_RANGE = 2.0                                 # 8x8 zones indoors: about 2 m
+    has_floor_tof = True
+
+    def floor_ranges(self) -> list | None:
+        """What the three low distance sensors read now: [(place (3,), zone directions (64, 3), metres (64,), half the
+        width of a zone in radians)], in the robot's frame (right, forward, up); NaN = no echo. None = none fitted.
+
+        A zone is a square cone 5.6 degrees wide and reports the CLOSEST thing in it (the sensor's "closest target"
+        mode), within 5.5 mm or 5 % (data sheet, 99 % of readings); glass gives no echo, the robot's own parts are known
+        and left out."""
+        if not self.has_floor_tof:
+            return None
+        n, k = self.TOF_N, 3
+        t = math.tan(math.radians(self.TOF_FOV / 2))
+        s = ((np.arange(n * k) + 0.5) / (n * k) * 2 - 1) * t
+        a = ((np.arange(n) + 0.5) / n * 2 - 1) * t
+        p = math.radians(self.FLOOR_TOF_UP)
+        group, out = np.array([g == VISUAL_GROUP for g in range(6)], np.uint8), []
+        for place, yaw in self.FLOOR_TOF:
+            y = math.radians(yaw)
+            ahead, right = np.array([-math.sin(y), math.cos(y), 0.0]), np.array([math.cos(y), math.sin(y), 0.0])
+            fwd = math.cos(p) * ahead + math.sin(p) * np.array([0, 0, 1.0])
+            up = np.cross(right, fwd)
+
+            def cone(u):                              # rows from the top, columns from the left
+                v = fwd + u[None, :, None] * right - u[:, None, None] * up
+                return (v / np.linalg.norm(v, axis=-1, keepdims=True)).reshape(-1, 3)
+            fine, zone = cone(s), cone(a)
+            world = np.stack([self.to_world(v, False) for v in fine])
+            dist, hit = np.zeros(len(fine)), np.zeros(len(fine), np.int32)
+            self._mj.mj_multiRay(self.m, self.d, self.to_world(np.array(place)), world.reshape(-1), group, 1, -1, hit,
+                                 dist, None, len(fine), self.FLOOR_RANGE)
+            for r in np.flatnonzero((dist >= 0) & self._see_through[hit]):     # through glass and a mug's clear coat
+                far, one = dist[r], np.zeros(1, np.int32)
+                for _ in range(6):
+                    more = self._mj.mj_ray(self.m, self.d, self.to_world(np.array(place)) + (far + 0.0005) * world[r],
+                                           world[r], group, 1, -1, one)
+                    far += 0.0005 + more
+                    if more < 0 or not self._see_through[one[0]]:
+                        break
+                dist[r], hit[r] = (far, one[0]) if more >= 0 and far < self.FLOOR_RANGE else (-1.0, -1)
+            dist[dist < 0] = np.nan
+            d = dist.reshape(n, k, n, k).transpose(0, 2, 1, 3).reshape(n * n, k * k)
+            near = np.nanmin(np.where(np.isnan(d), np.inf, d), axis=1)
+            near[~np.isfinite(near)] = np.nan
+            near = near + self._tof_rng.normal(0.0, np.maximum(0.0055, 0.025 * np.nan_to_num(near)))
+            out.append((np.array(place), zone, np.maximum(near, 0.01), math.atan(t / n)))
         return out
 
     def outside_view(self):

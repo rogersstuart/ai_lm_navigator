@@ -51,6 +51,58 @@ def test_cannot_drive_through_things(c):
     assert blocked == 8                              # 15 m in any direction must hit something
 
 
+def _open_floor(c, ahead=1.6):
+    """A spot with `ahead` m of open floor towards +z, 0.4 m wide on either side."""
+    free = c._free_cells()
+    n = round(ahead / 0.1)
+    return next((i * 0.1, j * 0.1) for i, j in sorted(free)
+                if all((i + a, j + k) in free for k in range(n + 1) for a in (-4, 0, 4)))
+
+
+def test_floor_sensors_see_a_potato_and_an_egg_but_not_the_floor(c):
+    from robot.mapping import OccupancyGrid
+    from robot.sensors import Pose
+    c.layout = None
+    c.reset("FloorPlan10")
+    x, z = _open_floor(c)
+    empty = OccupancyGrid()
+    empty.origin = (x, z)
+    c.reset(start=(x, z, 0.0))
+    empty.add_low(Pose(x, z, 0.0, 1.576), c.floor_ranges())
+    ahead = [empty.world_to_cell(x + s, z + f) for f in (0.4, 0.6, 0.8, 1.0) for s in (-0.2, 0.0, 0.2)]
+    assert not any(empty.low[gz, gx] > 0 for gx, gz in ahead)        # bare floor is no obstacle
+    for kind, f in (("Potato", 0.7), ("Egg", 1.0)):
+        o = next(o for o in c.objects if o["type"] == kind)
+        c.layout = None
+        c.reset("FloorPlan10")
+        assert c._change({"id": o["id"], "x": x + 0.15, "z": z + f}) == "done"
+        c.reset(start=(x, z, 0.0))
+        g = OccupancyGrid()
+        g.origin = (x, z)
+        g.add_low(Pose(x, z, 0.0, 1.576), c.floor_ranges())
+        gx, gz = g.world_to_cell(x + 0.15, z + f)
+        assert (g.low[gz - 2:gz + 3, gx - 2:gx + 3] > 0).any(), f"the floor sensors miss a {kind} {f} m ahead"
+        assert g.prob()[gz - 2:gz + 3, gx - 2:gx + 3].max() > 0.65
+    c.layout = None
+    c.reset("FloorPlan10")
+
+
+def test_bumper_stops_at_a_potato_and_says_where(c):
+    o = next(o for o in c.objects if o["type"] == "Potato")
+    c.layout = None
+    c.reset("FloorPlan10")
+    x, z = _open_floor(c)
+    assert c._change({"id": o["id"], "x": x - 0.1, "z": z + 0.6}) == "done"     # (6 cm high: under the old 8 cm)
+    c.reset(start=(x, z, 0.0))
+    e = c.step("MoveAhead", moveMagnitude=0.25)
+    assert e.metadata["lastActionSuccess"] and e.metadata["bumper"] is None
+    e = c.step("MoveAhead", moveMagnitude=0.25)
+    assert not e.metadata["lastActionSuccess"] and e.metadata["bumper"] == "left"
+    assert 0.25 < c.z - z < 0.5                       # it went as far as the contact, not all or nothing
+    c.layout = None
+    c.reset("FloorPlan10")
+
+
 def test_objects_are_reachable_and_become_visible(c):
     c.reset()
     for kind in ("Fridge", "Bread", "CoffeeMachine"):

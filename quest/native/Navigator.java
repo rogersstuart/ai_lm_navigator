@@ -208,7 +208,7 @@ public final class Navigator extends Activity {
 
     // A local layer remains responsive while an eye pair is still in flight.
     // Measured on this headset (see hands.h): how the controller models sit in the hands. The person can fine-tune it.
-    static final float FIT_UP=.033f, FIT_FORWARD=.017f, FIT_TILT=-15f;
+    static final float FIT_UP=.024f, FIT_FORWARD=.017f, FIT_TILT=-15f;
     private volatile float fitUp, fitForward, fitTilt;        // (read by the native side)
     private boolean fitting;                                    // which page of the settings: display, or controller fit
 

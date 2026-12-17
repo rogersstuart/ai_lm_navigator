@@ -238,7 +238,7 @@ def test_arm_and_driving_at_once(base, s):
     g.look()
     for _ in range(200):
         head = g.look(manual=True, arm=_arm(1, preset="ready"))
-        if head["arm"]["status"] == "there: ready":
+        if (head["arm"] or {}).get("status") == "there: ready":
             break
     assert head["arm"]["status"] == "there: ready" and not head["arm"]["folded"] and "You steer" in head["task"]
     grip = lambda: c.to_world(robot_arm.forward(c.real_arm()["q"])["grip"])
@@ -258,9 +258,9 @@ def test_arm_and_driving_at_once(base, s):
     for _ in range(25):
         head = g.look(manual=True, turn=-0.6, arm={**a, "jaw": 1})
     assert abs((c.yaw - at[2] + 180) % 360 - 180) > 5 and c.arm()["open"] > gap + 0.02, "both at once"
-    for _ in range(250):
+    for _ in range(250):                              # (no "arm" in a frame while the map keeper had the robot)
         head = g.look(manual=True, arm=_arm(3, preset="fold", jaw=-1))
-        if head["arm"]["folded"]:
+        if (head["arm"] or {}).get("folded"):
             break
     assert head["arm"]["folded"]
     for _ in range(250):                              # straight on: it stops at the furniture, and never inside it

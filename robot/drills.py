@@ -448,6 +448,31 @@ def put_down(c, room, oid, rng=None, free=None, at=None):
     return None
 
 
+def clutter(c, room, start, goal, n, seed=0) -> list:
+    """Put `n` small things (FLOOR_KINDS) on the floor along the shortest way from `start` to `goal`, at least 0.8 m
+    from both ends. -> [(type, (x, z))] where they ended up."""
+    rng = np.random.default_rng(seed)
+    c.layout = None
+    c.reset(room)
+    c.x, c.z = start[:2]
+    way = c._path_to(goal)
+    steps = np.cumsum([0.0] + [math.dist(a, b) for a, b in zip(way, way[1:])])
+    if steps[-1] < 1.8:
+        return []
+    things = [o for o in c.objects if o["type"] in FLOOR_KINDS]
+    rng.shuffle(things)
+    put = []
+    for at in np.linspace(0.8, steps[-1] - 0.8, n):
+        k = int(np.searchsorted(steps, at))
+        p = np.array(way[min(k, len(way) - 1)]) + rng.normal(0, 0.05, 2)
+        while things:
+            o = things.pop()
+            if c._change({"id": o["id"], "x": float(p[0]), "z": float(p[1])}) == "done" and _object(c, o["id"])["pos"][2] < 0.15:
+                put.append((o["type"], tuple(round(float(v), 2) for v in _object(c, o["id"])["pos"][:2])))
+                break
+    return put
+
+
 def drive_plan(c, starts=10, seed=0):
     """[((x, z, yaw), (x, z))]: pairs of spots at least 2.5 m of walking apart."""
     rng, jobs = random.Random(seed), []
@@ -495,6 +520,8 @@ def main() -> None:
     ap.add_argument("--tof", action="store_true", help="put a time-of-flight distance sensor in the hand")
     ap.add_argument("--tilt", type=float, default=None, help="degrees down: where the head rests (MujocoController.HEAD_TILT)")
     ap.add_argument("--level", action="store_true", help="never tilt the head at the target (Grabber.LOOK_AT off)")
+    ap.add_argument("--clutter", type=int, default=0, help="drive: put this many small things on the floor in the way")
+    ap.add_argument("--no-floor-sensors", action="store_true", help="without the low distance sensors on the base")
     ap.add_argument("-v", action="store_true", help="print what the robot says (for failures)")
     args = ap.parse_args()
     c, done = None, []
@@ -509,6 +536,7 @@ def main() -> None:
         MujocoController.HEAD_PAIR = 0
     if args.tilt is not None:
         MujocoController.HEAD_TILT = args.tilt
+    MujocoController.has_floor_tof = not args.no_floor_sensors
     from robot.grasp import Grabber
     Grabber.LANDMARK = args.landmark
     Grabber.LOOK_AT = not args.level
@@ -529,6 +557,7 @@ def main() -> None:
             if args.what == "floor":                      # (put it down again: the last job moved it elsewhere)
                 put_down(c, room, job[0], at=job[2])
                 job = job[:2]
+            put = clutter(c, room, *job, args.clutter, seed=args.seed + k) if args.what == "drive" and args.clutter else []
             try:
                 r = (drive if args.what == "drive" else grab)(c, *job, log=said.append)
             except Exception as e:
@@ -539,6 +568,7 @@ def main() -> None:
             off = f", position off by {r['off_cm']} cm" if args.what != "drive" and "off_cm" in r else ""
             off += f" <turned {sum(map(sum, r['turned'].values()))} degrees>" if r.get("turned") else ""
             off += "".join(f" <knocked {cm:.0f} cm: {what}>" for what, cm in r.get("knocked", []))
+            off += f" [in the way: {', '.join(t for t, _ in put)}]" if put else ""
             off += "".join(f" [{a['right']:+.0f} right {a['deep']:+.0f} deep {a['high']:+.0f} high at {a['away']}]"
                            for a in r.get("aims", []))
             print(f"{room:12s} {r['what']:13s} {'OK ' if r['ok'] else 'no '} {extra}  {r['why']}{off}  "

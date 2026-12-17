@@ -55,7 +55,10 @@ class MapKeeper:
 
     def picture(self):
         """A fresh picture from where it is now, and from where (whoever calls this holds the robot; it is quick)."""
-        return self.c.step("Pass"), self._here()
+        e = self.c.step("Pass")
+        ranges = getattr(self.c, "floor_ranges", None)
+        e.low = ranges() if ranges is not None else None            # (the low sensors, at the same moment)
+        return e, self._here()
 
     def depth_of(self, event):
         """Its depth and pose (the slow part: the depth model; nobody needs to hold the robot for it)."""

@@ -12,6 +12,9 @@ maps to a pure-pursuit (v, w) command on a diff-drive base.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
+
+import numpy as np
 
 
 class Follower:
@@ -35,6 +38,20 @@ class Follower:
              else self.c.step(action=action, **kw))
         self.grid.update(self.sensor.read())          # map grows as we move
         return e
+
+    def _in_the_way(self, cur, yaw_deg, step, body=0.2, spare=0.03) -> bool:
+        """Is anything on the map in the strip the body would sweep through on this step?"""
+        if self.grid.origin is None:
+            return False
+        a = math.radians(yaw_deg)
+        ahead, right = (math.sin(a), math.cos(a)), (math.cos(a), -math.sin(a))
+        occupied = self.grid.prob() > self.planner.occ_thresh
+        for f in np.arange(body, step + body + spare, 0.025):
+            for s in np.arange(-body, body + 0.001, 0.05):
+                gx, gz = self.grid.world_to_cell(cur[0] + f * ahead[0] + s * right[0], cur[1] + f * ahead[1] + s * right[1])
+                if 0 <= gx < self.grid.n and 0 <= gz < self.grid.n and occupied[gz, gx]:
+                    return True
+        return False
 
     def _turn(self, err):
         """Rotate to face a heading error EXACTLY (one turn, clamped) -- no fixed-step overshoot."""
@@ -117,16 +134,34 @@ class Follower:
             # The last step only as long as there is way left. (Always 25 cm, it went past a spot it had to reach to
             # 6 cm, turned round, went past it again ...: several full turns for one grab.)
             step = self.move_step if wi < len(path) - 1 else min(self.move_step, max(0.03, math.dist(cur, wp)))
+            if self._in_the_way(cur, f.pose.yaw_deg, step):
+                if since_replan > 1:
+                    # Something has turned up on the way since the last plan (the low sensors see a potato 1 m ahead):
+                    # plan again now, not 4 steps later after bumping into it.
+                    path = None
+                    continue
+                if abs(err) > 3.0:
+                    # The plan goes round it, but up to 20 degrees off the path it would still clip it: face the path.
+                    self._turn(err)
+                    continue
             e = self._step("MoveAhead", moveMagnitude=step)
             if not e.metadata["lastActionSuccess"]:
                 stuck += 1
-                self.grid.mark_bump(f.pose)           # remember the contact, or we'd replan into it
+                # Remember the contact, or we'd replan into it. The bumper stops the robot where it touched, not where
+                # the step began.
+                x, z, yaw = self.sensor.pose_now()
+                turn = {"left": -60.0, "right": 60.0}.get(e.metadata.get("bumper"), 0.0)     # (which switch)
+                self.grid.mark_bump(replace(f.pose, x=x, z=z, yaw_deg=yaw + turn), reach_m=0.25)
                 path = None
                 state = "ALIGN"
                 if stuck >= 6:
                     if log:
                         print(f"  goto: stuck after {i} actions (dist {dist:.2f} m)")
                     return {"status": "stuck", "actions": i, "dist": dist}
+                if e.metadata.get("bumper") is not None:
+                    # Back off a little first, as robots with a bumper do: touching an egg beside it, the next plan
+                    # went the same way and grazed it again, six times.
+                    self._step("MoveBack", moveMagnitude=0.08)
                 continue
             stuck = 0
             travelled += step

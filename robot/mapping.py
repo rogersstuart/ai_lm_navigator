@@ -72,6 +72,9 @@ class OccupancyGrid:
         self.max_rays = max_rays            # cap beams/frame for speed (subsampled)
         self.recog_range = 2.5              # range within which a small object is recognizable (m)
         self.log = np.zeros((self.n, self.n), dtype=np.float32)  # log-odds; 0 = unknown
+        # What the low distance sensors on the base say (log-odds too): things on the floor, under the cameras' band.
+        # Kept apart, so that they can add obstacles but never clear what the cameras saw higher up.
+        self.low = np.zeros((self.n, self.n), dtype=np.float32)
         self.observed = np.zeros((self.n, self.n), dtype=bool)   # cells looked at from <recog_range
         self.origin: tuple[float, float] | None = None  # world (x,z) mapped to grid centre
         self.last_pose = None
@@ -99,6 +102,8 @@ class OccupancyGrid:
         if self.origin is None:
             self.origin = (pose.x, pose.z)
         self.last_pose = pose
+        if getattr(frame, "low", None):
+            self.add_low(pose, frame.low)
 
         us, vs = np.meshgrid(np.arange(W), np.arange(H))
         surface = getattr(frame, "surface", None)         # reflective-surface pixels (mirror/glass)
@@ -189,6 +194,51 @@ class OccupancyGrid:
         near = (fz - agz) ** 2 + (fx - agx) ** 2 < rc * rc
         self.observed.reshape(-1)[free_lin[near]] = True
 
+    LOW_HIT, LOW_FREE, LOW_CLAMP = 1.0, -0.6, 4.0
+    FLOOR_Z, CLEAR_Z, LOW_RANGE = 0.025, 0.045, 1.5
+
+    def add_low(self, pose, readings) -> None:
+        """The low distance sensors (`readings`: [(place, zone directions, metres, half a zone's width in radians)] in
+        the robot's frame: right, forward, up). A zone reports the closest thing in its cone; if that is about where
+        the cone's lowest edge meets the floor, it is the floor, if nearer something stands there. Cleared counts only
+        what the lowest edge passed lower than 4.5 cm: higher up it proves nothing about an egg under it."""
+        th = math.radians(pose.yaw_deg)
+        st, ct = math.sin(th), math.cos(th)
+        hits, clear = [], []
+        for place, dirs, dist, half in readings:
+            ok = np.isfinite(dist)
+            if not ok.any():
+                continue
+            place, dirs, dist = np.asarray(place, float), np.asarray(dirs)[ok], np.asarray(dist)[ok]
+            low_edge = np.arcsin(np.clip(dirs[:, 2], -1, 1)) - half          # elevation of the cone's lowest edge
+            down = np.maximum(-np.sin(low_edge), 1e-6)
+            floor_at = np.where(low_edge < 0, place[2] / down, np.inf)
+            with np.errstate(invalid="ignore"):
+                floor = dist >= floor_at - np.maximum(0.02, 0.06 * floor_at)
+            flat = dirs[:, :2] / np.maximum(np.linalg.norm(dirs[:, :2], axis=1, keepdims=True), 1e-6)
+            t = np.arange(0.0, 2.0, 0.025)[None, :]
+            ahead = np.minimum(dist - 0.04, floor_at)[:, None]           # (stop short of what it met)
+            under = (place[2] - t * np.sin(-low_edge)[:, None] < self.CLEAR_Z) & (t <= ahead)
+            p = place[:2][None, None, :] + t[..., None] * np.cos(low_edge)[:, None, None] * flat[:, None, :]
+            clear.append(p[under])
+            end = place[:2][None, :] + dist[:, None] * flat * np.cos(np.arcsin(np.clip(dirs[:, 2], -1, 1)))[:, None]
+            high = place[2] + dist * dirs[:, 2]
+            clear.append(end[floor])
+            # (Beyond 1.5 m a zone is 15 cm wide and the cameras see as much: one in six such cells was 20 cm off.)
+            hits.append(end[~floor & (high < self.hi) & (dist < self.LOW_RANGE)])
+
+        def cells(p):
+            p = np.concatenate(p) if p else np.zeros((0, 2))
+            gx, gz = self._cells(pose.x + p[:, 0] * ct + p[:, 1] * st, pose.z - p[:, 0] * st + p[:, 1] * ct)
+            inb = (gx >= 0) & (gx < self.n) & (gz >= 0) & (gz < self.n)
+            return np.unique(gz[inb].astype(np.int64) * self.n + gx[inb])
+        hit, free = cells(hits), cells(clear)
+        free = np.setdiff1d(free, hit, assume_unique=True)
+        flat_low = self.low.reshape(-1)
+        flat_low[hit] += self.LOW_HIT
+        flat_low[free] += self.LOW_FREE
+        np.clip(self.low, -self.LOW_CLAMP, self.LOW_CLAMP, out=self.low)
+
     def mark_bump(self, pose, reach_m: float = 0.3) -> None:
         """Record a contact just ahead of the robot as an obstacle (a bump sensor: catches glass,
         table edges and other things depth misses). Later views can still clear it."""
@@ -230,8 +280,9 @@ class OccupancyGrid:
 
     # --- queries / viz --------------------------------------------------------
     def prob(self) -> np.ndarray:
-        """Occupancy probability in [0,1] (0.5 = unknown)."""
-        return 1.0 - 1.0 / (1.0 + np.exp(self.log))
+        """Occupancy probability in [0,1] (0.5 = unknown). An obstacle in either layer is one; the low sensors alone
+        never make a cell free (they see nothing higher up)."""
+        return 1.0 - 1.0 / (1.0 + np.exp(np.maximum(self.log, np.where(self.low > 0, self.low, -np.inf))))
 
     def nearest_frontier(self, from_xz):
         """World (x,z) of the nearest FREE cell adjacent to UNKNOWN space -- the edge of the

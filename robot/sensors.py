@@ -51,6 +51,8 @@ class Frame:
     conf: np.ndarray = None    # (H, W) bool TRUST mask (True = trustworthy depth); None = all
     surface: np.ndarray = None  # (H, W) bool reflective-surface mask (mirror/window/glass); None = none
     meta: dict = field(default_factory=dict)   # raw THOR metadata (objects, etc.)
+    low: list = None           # the low distance sensors at the same moment: [(place, directions, metres)] in the
+    #                            robot's frame (right, forward, up); None = none (see MujocoController.floor_ranges)
 
 
 class ThorSensorSource:
@@ -98,8 +100,12 @@ class ThorSensorSource:
             x=px, z=pz, yaw_deg=pyaw, cam_height=self.cam_height,
             pitch_deg=float(ag.get("cameraHorizon", 0.0)),
         )
+        # The low sensors read NOW; an older event brings its own, if any (robot/keeper.py takes them with the picture).
+        ranges = getattr(self.c, "floor_ranges", None)
+        low = getattr(e, "low", None) if event is not None else ranges() if ranges is not None else None
         return Frame(
             rgb=np.asarray(e.frame),
             depth=depth, conf=conf,
             pose=pose, intr=self.intr, meta=e.metadata,
+            low=low,
         )

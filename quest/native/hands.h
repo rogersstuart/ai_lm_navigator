@@ -130,7 +130,8 @@ public:
     // The controller models are made for WebXR's grip, which on the Quest sits elsewhere than OpenXR's: measured on the
     // user's headset (the headset's own fingertips on 4 buttons, 29 times, 2026-12-16), tilted 15 degrees about the
     // controller's x axis and shifted 1.7 cm (y) and 3.3 cm (z). The fingertips were 4.2 cm off before, 0.7-0.8 cm after.
-    static inline float fitUp=.033f,fitForward=.017f,fitTilt=-.2618f;     // (the person may fine-tune them: Navigator.java)
+    // The user then fine-tuned it in the headset (settings, controller fit): 0.9 cm less up the handle, 2.4 cm.
+    static inline float fitUp=.024f,fitForward=.017f,fitTilt=-.2618f;     // (the person may fine-tune them: Navigator.java)
     static XrPosef controller(const XrPosef& grip) {
         const float tilt=fitTilt;
         const XrQuaternionf q{std::sin(tilt/2),0,0,std::cos(tilt/2)},g=grip.orientation;
