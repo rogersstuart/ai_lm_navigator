@@ -1,6 +1,6 @@
 """The bridge between the Quest (on Wi-Fi) and the app (inside WSL). Started by quest/link.py with Windows' Python:
 
-    python -m quest.lan PORT        PORT = where the app listens on this computer
+    python -m quest.lan PORT ID     PORT = where the app listens on this computer, ID = which switching-on this is for
 
 It answers the headset's search for a PC, checks that it is the paired one, and passes its requests on to the app:
 nothing else of the app can be reached this way. It ends when its standard input closes.
@@ -13,6 +13,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import socket
 import ssl
@@ -131,35 +132,83 @@ class Relay:
         if live is not None:
             live.set()
         conn.settimeout(8)
-        backend = http.client.HTTPConnection("127.0.0.1", self.port, timeout=6)
+        self.relay(conn)
+
+    def relay(self, conn, at_once=2):
+        """Pass the headset's requests on to the app, up to `at_once` at a time (the next picture is drawn while the
+        last is packed), and the answers back in the same order."""
+        work, answers, stop = queue.Queue(), {}, threading.Event()
+        line = os.urandom(4).hex()                   # (the app takes the requests in their order on this line)
+        ready = threading.Condition()
+
+        def ask():
+            backend = http.client.HTTPConnection("127.0.0.1", self.port, timeout=12)
+            try:
+                while not stop.is_set():
+                    try:
+                        n, payload = work.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+                    try:
+                        backend.request("POST", "/quest/frame", payload, {"Content-Type": "application/json",
+                                                                          "X-Order": f"{line}-{n}"})
+                        response = backend.getresponse()
+                        answer = response.read(), response.status
+                    except (OSError, http.client.HTTPException):
+                        backend.close()
+                        answer = b"", 503
+                    with ready:
+                        answers[n] = answer
+                        ready.notify_all()
+            finally:
+                backend.close()
+
+        def read():
+            n = 0
+            try:
+                while not stop.is_set():
+                    size, = struct.unpack(">I", receive(conn, 4))
+                    if not 0 < size <= 2048:
+                        break
+                    work.put((n, receive(conn, size)))
+                    n += 1
+            except (EOFError, OSError):
+                pass
+            with ready:
+                answers[-1] = n                      # (how many there were)
+                ready.notify_all()
+        for job in [ask] * at_once + [read]:
+            threading.Thread(target=job, daemon=True).start()
         try:
+            n = 0
             while True:
-                size, = struct.unpack(">I", receive(conn, 4))
-                if not 0 < size <= 2048:
-                    return
-                payload = receive(conn, size)
-                backend.request("POST", "/quest/frame", payload, {"Content-Type": "application/json"})
-                response = backend.getresponse()
-                packet = response.read()
-                if response.status != 200:
-                    packet = json.dumps({"error": response.status}).encode()
+                with ready:
+                    ready.wait_for(lambda: n in answers or answers.get(-1, n + 1) <= n)
+                    if n not in answers:
+                        return
+                    packet, status = answers.pop(n)
+                if status != 200:
+                    packet = json.dumps({"error": status}).encode()
                     conn.sendall(struct.pack(">i", -len(packet)) + packet)
                     return
                 conn.sendall(struct.pack(">I", len(packet)) + packet)
+                n += 1
+        except OSError:
+            pass                                      # (the headset has gone)
         finally:
-            backend.close()
+            stop.set()
 
 
 class App:
     """What the bridge and the app tell each other."""
 
-    def __init__(self, port):
-        self.port = port
+    def __init__(self, port, id=None):
+        self.port, self.about = port, {"id": id} if id else {}
 
     def tell(self, timeout=5, **what):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
-            conn.request("POST", "/quest/bridge", json.dumps(what), {"Content-Type": "application/json"})
+            conn.request("POST", "/quest/bridge", json.dumps({**self.about, **what}), {"Content-Type": "application/json"})
             return json.loads(conn.getresponse().read())
         except (OSError, ValueError, http.client.HTTPException):
             return {}
@@ -177,14 +226,29 @@ def run(app, home, stop, port=PORT, host=""):
     live = threading.Event()
 
     def report():
+        gone = 0
         while not stop.is_set():
-            if app.tell(event="state", connected=live.is_set(), paired=relay.digest is not None).get("forget"):
+            answer = app.tell(event="state", connected=live.is_set(), paired=relay.digest is not None)
+            if answer.get("forget"):
                 relay.pairing.unlink(missing_ok=True)
                 relay.digest = None
+            gone = gone + 1 if not answer or "error" in answer else 0
+            if answer.get("end") or gone >= 10:       # switched on anew since, switched off, or the app is gone
+                stop.set()
             stop.wait(1)
-    with socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-        tcp.bind((host, port))
-        udp.bind((host, port))
+    tcp, udp = socket.socket(), socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    with udp:
+        for attempt in range(15):
+            try:
+                tcp.bind((host, port))
+                udp.bind((host, port))
+                break
+            except OSError:                           # one from before may still be ending
+                if attempt == 14:
+                    raise
+                tcp.close()
+                tcp = socket.socket()
+                time.sleep(1)
         tcp.listen(3)
         tcp.settimeout(.5)
         for job in (report, lambda: discover(udp, fingerprint, stop)):
@@ -205,21 +269,27 @@ def run(app, home, stop, port=PORT, host=""):
                     pass
                 finally:
                     live.clear()
+    tcp.close()
 
 
 def main():
     stop = threading.Event()
 
-    def watch():
-        sys.stdin.buffer.read()
+    def line():
+        sys.stdin.buffer.read()                       # (it closes when the app ends, or switches the Quest off)
         stop.set()
+
+    def end():
+        stop.wait()
         time.sleep(3)
         os._exit(0)                                   # (a headset may still be holding on)
-    threading.Thread(target=watch, daemon=True).start()
+    for job in (line, end):
+        threading.Thread(target=job, daemon=True).start()
     try:
-        run(App(int(sys.argv[1])), HOME, stop)
+        run(App(int(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else None), HOME, stop)
     except OSError as e:
-        sys.exit(f"port {PORT} is in use, or blocked ({e})")
+        print(f"port {PORT} is in use, or blocked ({e})", flush=True)
+    os._exit(0)                                       # (not sys.exit: it trips over the thread still reading stdin)
 
 
 if __name__ == "__main__":

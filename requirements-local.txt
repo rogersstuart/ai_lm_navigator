@@ -14,3 +14,5 @@ zstandard            # tools/get_mujoco_scenes.py
 pyarrow
 ompl>=2.0            # arm paths (RRT-Connect, the planner MoveIt uses)
 scipy                # distance field of the 3D map
+av            # the H.264 stream to the Quest 3 (quest/render.py)
+scikit-image  # the X-ray's surface (gui/belief.py: marching cubes)

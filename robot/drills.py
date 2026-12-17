@@ -140,10 +140,11 @@ def _robot(c, watch, log, fold=False):
     dbg = {"status": "looking around", "goal": None}
     if watch:
         watch.agent = NS(dbg=dbg, claim=None)
-        show_live(watch, sensor, grid, rec)
+        show_live(watch, sensor, grid, rec, follower)
     rec.capture(c)
-    if fold:
+    if fold:                                          # (somebody may have left the arm out: fold it, seeing what is around)
         from robot.grasp import Grabber
+        grid.update(sensor.read())
         Grabber(c, sensor, follower, rec, dbg=dbg, log=log)._stow()
     for action in ("RotateLeft", "RotateRight", "RotateRight", "RotateLeft") if LOOK["around"] else ():  # what's around?
         rec.step(c, action, degrees=90)
@@ -212,7 +213,18 @@ def grab(c, oid, start=None, watch=None, log=print, seed=0) -> dict:
             what = next((n for n in names if n in ("_go", "_approach", "_explore", "_settle", "step_back", "_look_down")), "grab")
             what += "/driving" if "goto" in names else "/facing"
             out.setdefault("turned", {}).setdefault(what, []).append(round(kw.get("degrees", 30.0)))
-        return step(ctrl, action, **kw)
+        from robot.arm import STOWED
+        arm_out = np.abs(c.real_arm()["q"] - STOWED).max() > 0.05
+        before = {o["id"]: o["pos"].copy() for o in c.objects} if arm_out else {}
+        e = step(ctrl, action, **kw)
+        if arm_out:                                   # referee: what did the arm hit on the way?
+            out["arm_out"] = out.get("arm_out", 0) + 1
+            for o in c.objects:
+                moved = 100 * float(np.linalg.norm(o["pos"] - before[o["id"]]))
+                if moved > 1 and not c.held({kind}, only=oid):
+                    log(f"    (turning with the arm out, it knocked the {o['type']} {moved:.1f} cm)")
+                    out.setdefault("knocked", []).append([f"turning, {o['type']}", round(moved, 1)])
+        return e
     rec.step = counted
 
     def really(at):                                   # referee: could it stand there, could the arm do it?

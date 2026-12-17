@@ -27,12 +27,12 @@ try {
     Invoke-BuildTool tar.exe -xf $Loader -C $Build
     Copy-Item "$Build\jni\arm64-v8a\libopenxr_loader.so" $Lib -Force
     Copy-Item "$Build\META-INF\LICENSE" "$Build\META-INF\LICENSE-OpenXR.txt" -Force
-    Invoke-BuildTool "$Bin\clang++.exe" --target=aarch64-linux-android29 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -O2 -fPIC -shared -static-libstdc++ "-Wl,-z,max-page-size=16384" "-Wl,--no-undefined" "-I$Build\prefab\modules\headers\include" navigator.cpp "-L$Lib" -lopenxr_loader -lEGL -lGLESv3 -ljnigraphics -llog -o "$Lib\libnavigator.so"
-    Invoke-BuildTool javac -encoding UTF-8 --release 11 -classpath $Platform -d "$Build\classes" Link.java ArmControls.java Navigator.java
+    Invoke-BuildTool "$Bin\clang++.exe" --target=aarch64-linux-android29 -std=c++17 -Wall -Wextra -Wno-missing-field-initializers -O2 -fPIC -shared -static-libstdc++ "-Wl,-z,max-page-size=16384" "-Wl,--no-undefined" "-I$Build\prefab\modules\headers\include" navigator.cpp "-L$Lib" -lopenxr_loader -lEGL -lGLESv3 -ljnigraphics -landroid -llog -o "$Lib\libnavigator.so"
+    Invoke-BuildTool javac -encoding UTF-8 --release 11 -classpath $Platform -d "$Build\classes" Link.java ArmControls.java Film.java Navigator.java
     Invoke-BuildTool jar cf "$Build\app.jar" -C "$Build\classes" .
     Invoke-BuildTool "$Tools\d8.bat" --min-api 29 --lib $Platform --output $Build "$Build\app.jar"
     Invoke-BuildTool "$Tools\aapt2.exe" compile --dir res -o "$Build\res.zip"
-    Invoke-BuildTool "$Tools\aapt2.exe" link --manifest AndroidManifest.xml -I $Platform -o "$Build\base.apk" "$Build\res.zip"
+    Invoke-BuildTool "$Tools\aapt2.exe" link --manifest AndroidManifest.xml -A assets -I $Platform -o "$Build\base.apk" "$Build\res.zip"
     Push-Location $Build
     try {
         Invoke-BuildTool "$Tools\aapt.exe" add base.apk classes.dex lib/arm64-v8a/libnavigator.so lib/arm64-v8a/libopenxr_loader.so META-INF/LICENSE-OpenXR.txt

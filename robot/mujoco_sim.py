@@ -89,6 +89,8 @@ class MujocoController:
             self.scene = scene
             print(f"[mujoco] {scene} loaded, rendering on {self.camera.gpu}")
         self._mj.mj_resetData(self.m, self.d)          # objects back in place, arm folded
+        if self.layout is not None:                   # (as people have rearranged them)
+            self.d.qpos[self._room_q] = self.layout
         self._fold_arm()
         self._mj.mj_forward(self.m, self.d)
         self._sync_objects()
@@ -112,6 +114,17 @@ class MujocoController:
         self._solid = np.flatnonzero(solid)
         self._lo, self._hi = (centre - half)[solid], (centre + half)[solid]
         self._box = centre - half, centre + half
+        moves = m.body_dofnum > 0                    # what can be moved: chairs, doors, drawers, a mug
+        movable = np.zeros(m.nbody, bool)
+        for b in range(1, m.nbody):
+            movable[b] = moves[b] or movable[m.body_parentid[b]]
+        self._moving = np.flatnonzero(movable[m.geom_bodyid[self._solid]])   # (indices into _solid)
+        self.later = []                               # changes to the room asked for from elsewhere (see rearrange)
+        self.changes = 0                              # how many there have been
+        own = m.body_rootid[m.body("base").id]
+        self._room_q = np.concatenate([np.arange(m.jnt_qposadr[j], m.jnt_qposadr[j] + (7 if m.jnt_type[j] == 0 else 1))
+                                       for j in range(m.njnt) if m.body_rootid[m.jnt_bodyid[j]] != own] or [[]]).astype(int)
+        self.layout = None                            # where people put things (kept until another room is loaded)
 
         root = np.arange(m.nbody)                    # each body -> its top-level ancestor
         for b in range(1, m.nbody):
@@ -155,6 +168,12 @@ class MujocoController:
     # --- collisions and free space ------------------------------------------------
     def _clear(self, x, z) -> bool:
         """Can the robot's body stand at (x, z) without touching anything?"""
+        if len(self._moving):                         # where movable things are now (somebody may have moved a chair)
+            m, d, g = self.m, self.d, self._solid[self._moving]
+            R = d.geom_xmat[g].reshape(-1, 3, 3)
+            centre = d.geom_xpos[g] + np.einsum("nij,nj->ni", R, m.geom_aabb[g, :3])
+            half = np.einsum("nij,nj->ni", np.abs(R), m.geom_aabb[g, 3:])
+            self._lo[self._moving], self._hi[self._moving] = centre - half, centre + half
         lo, hi = np.array([x - RADIUS, z - RADIUS, BOTTOM]), np.array([x + RADIUS, z + RADIUS, TOP])
         near = self._solid[((self._lo < hi) & (self._hi > lo)).all(axis=1)]
         if not near.size:
@@ -304,6 +323,8 @@ class MujocoController:
     # --- THOR-style stepping --------------------------------------------------------
     def step(self, action, degrees=30.0, moveMagnitude=0.25, objectId=None, **_):
         ok, ret = True, None
+        self.apply_later()
+        was = self.x, self.z, self.yaw
         if action in ("RotateRight", "RotateLeft"):
             self.yaw = (self.yaw + (degrees if action == "RotateRight" else -degrees)) % 360
         elif action in ("MoveAhead", "MoveBack"):
@@ -324,12 +345,112 @@ class MujocoController:
                 if ok else None
         elif action != "Pass":
             raise ValueError(f"MujocoController does not support the action {action!r}")
+        if (self.x, self.z, self.yaw) != was and np.abs(self.real_arm()["q"] - STOWED).max() > 0.05:
+            self._carry_arm(was)
         e = self._event(ok, ret)
         if self.on_step:
             self.on_step(self.x, self.z, self.yaw)
         if self.on_motion and ok and action.startswith(("Rotate", "Move")):
             self.on_motion()
         return e
+
+    # --- rearranging the room (for people: robot/GPT only see what happens) --------------------------------
+    def movables(self) -> list:
+        """[{id, type, at, kind}] of what people may rearrange: "move" (lift it and put it elsewhere: a chair, a mug) or
+        "open" (doors, drawers, the fridge: open and shut)."""
+        m, out = self.m, []
+        for o in self.objects:
+            b = o["body"]
+            joints = [j for j in range(m.njnt) if self._root_of(m.jnt_bodyid[j]) == o["root"]]
+            kinds = {int(m.jnt_type[j]) for j in joints}
+            if 0 in kinds and o["size"].max() < 2.0:
+                kind = "move"
+            elif kinds & {2, 3}:
+                kind = "open"
+            else:
+                continue
+            out.append({"id": o["id"], "type": o["type"], "at": [float(v) for v in o["pos"]], "kind": kind,
+                        "size": [float(v) for v in o["size"]]})
+        return out
+
+    def _root_of(self, body):
+        while self.m.body_parentid[body] != 0:
+            body = self.m.body_parentid[body]
+        return body
+
+    def rearrange(self, change) -> None:
+        """Do `change` ({"id", "x", "z", "turn"} to move something, {"id", "open": True} to open or shut it) at the next
+        moment the simulator is between two steps. (From any thread: it may be in the middle of a job.)"""
+        self.later.append(change)
+
+    def apply_later(self) -> list:
+        """Changes asked for meanwhile; [what was done, or why not]."""
+        done = []
+        while self.later:
+            done.append(self._change(self.later.pop(0)))
+        return done
+
+    def _change(self, change) -> str:
+        m, d = self.m, self.d
+        o = next((o for o in self.objects if o["id"] == change.get("id")), None)
+        if o is None:
+            return "unknown"
+        root = o["root"]
+        joints = [j for j in range(m.njnt) if self._root_of(m.jnt_bodyid[j]) == root]
+        before = d.qpos.copy()
+        if "open" in change:
+            for j in joints:
+                if m.jnt_type[j] not in (2, 3) or not m.jnt_limited[j]:
+                    continue
+                a, lo, hi, q0 = m.jnt_qposadr[j], *m.jnt_range[j], m.qpos0[m.jnt_qposadr[j]]
+                far = lo if abs(lo - q0) > abs(hi - q0) else hi
+                d.qpos[a] = q0 if abs(d.qpos[a] - q0) > 0.3 * abs(far - q0) else far
+                d.qvel[m.jnt_dofadr[j]] = 0
+        else:
+            free = next((j for j in joints if m.jnt_type[j] == 0), None)
+            if free is None:
+                return "it can't be moved"
+            a = m.jnt_qposadr[free]
+            x, z = float(change["x"]), float(change["z"])
+            bottom = float(o["pos"][2] - o["size"][2] / 2)
+            d.qpos[a:a + 2] += np.array([x, z]) - o["pos"][:2]
+            # onto whatever is there now, as low as it goes (the floor, a counter)
+            d.qpos[a + 2] += self.top_at(x, z, 2.4, ignore=root) - bottom + 0.005
+            turn = math.radians(float(change.get("turn", 0.0)))
+            if turn:
+                q = d.qpos[a + 3:a + 7].copy()
+                c, s = math.cos(turn / 2), math.sin(turn / 2)
+                d.qpos[a + 3:a + 7] = [c * q[0] - s * q[3], c * q[1] - s * q[2], c * q[2] + s * q[1], c * q[3] + s * q[0]]
+            d.qvel[m.jnt_dofadr[free]:m.jnt_dofadr[free] + 6] = 0
+        self._mj.mj_forward(m, d)
+        if not self._clear(self.x, self.z):           # not onto the robot
+            d.qpos[:] = before
+            self._mj.mj_forward(m, d)
+            return "the robot is in the way"
+        for _ in range(int(0.3 / m.opt.timestep)):    # (let it settle)
+            self._mj.mj_step(m, d)
+        self._sync_objects()
+        self._free = None
+        self.changes += 1
+        self.layout = d.qpos[self._room_q].copy()
+        return "done"
+
+    def _carry_arm(self, was) -> None:
+        """The body has moved from `was` with the arm out: take the arm along in real time and with real contacts, so
+        that it hits what is in its way (folded, it is inside the robot's own outline)."""
+        x, z, yaw = self.x, self.z, self.yaw
+        turn = (yaw - was[2] + 180) % 360 - 180
+        dt = self.m.opt.timestep
+        n = int(max(abs(turn) / 40.0, math.dist((x, z), was[:2]) / 0.25, 0.1) / dt)        # (unhurried: deg/s, m/s)
+        for i in range(1, n + 1):
+            u = 0.5 - 0.5 * math.cos(math.pi * i / n)
+            self.x, self.z, self.yaw = was[0] + (x - was[0]) * u, was[1] + (z - was[1]) * u, was[2] + turn * u
+            self._place_base()
+            self._mj.mj_step(self.m, self.d)
+        self.x, self.z, self.yaw = x, z, yaw
+        for _ in range(int(0.15 / dt)):               # (and let it swing out)
+            self._mj.mj_step(self.m, self.d)
+        self._sync_objects()
 
     def _axes(self):
         a, p = math.radians(self.yaw), math.radians(self.horizon)
@@ -455,6 +576,8 @@ class MujocoController:
         n, every, live = int((times[-1] + seconds) / dt), int(0.125 / dt), max(1, round(1 / 30 / dt))
         scale, off, stopped = np.array([0.03, .1, .1, .1, .1, .1]), 0, None
         for i in range(n):
+            if self.later and i % 50 == 0:            # (somebody rearranges the room meanwhile)
+                self.apply_later()
             t = (i + 1) * dt
             before = self._arm_goal["q"]
             self._arm_goal["q"] = np.array([np.interp(t, times, path[:, k]) for k in range(6)]) \

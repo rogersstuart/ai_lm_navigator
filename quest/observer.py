@@ -19,7 +19,7 @@ def controls(raw):
 
     out = {key: number(raw.get(key, 0), 1) for key in ("forward", "side", "turn", "tilt")}
     out.update(reset=number(raw.get("reset", 0), 1e6), snap=number(raw.get("snap", 0), 1e6),
-               pick=number(raw.get("pick", 0), 1e6), stop=number(raw.get("stop", 0), 1e6),
+               pick=number(raw.get("pick", 0), 1e6), stop=number(raw.get("stop", 0), 1e6), hold=raw.get("hold") is True,
                ipd=number(raw.get("ipd", .064), .09))
     out["extent"] = number(raw.get("extent", 1.7), 2.5)
     if out["extent"] < 1:
@@ -53,7 +53,7 @@ class Observer:
 
     def __init__(self, robot):
         self.floor = robot._free_cells()
-        self.reset = None
+        self.reset = self.world = None                # world: turns directions of their own room into the robot's room
 
     def clear(self, point):
         return (round(point[0] / GRID), round(point[1] / GRID)) in self.floor
@@ -105,7 +105,7 @@ class Observer:
             self.offset += math.radians(30) * (command["snap"] - self.snap)
             self.snap = command["snap"]
             s, c = math.sin(self.offset), math.cos(self.offset)
-            world = np.array([[c, 0, -s], [-s, 0, -c], [0, 1, 0]])
+            world = self.world = np.array([[c, 0, -s], [-s, 0, -c], [0, 1, 0]])
             self.walk((world @ (pos - self.previous))[:2])
             self.previous = pos
             right, up, forward = world @ right, world @ up, world @ -back

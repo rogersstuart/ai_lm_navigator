@@ -132,7 +132,7 @@ def build_robot(c, args):
     return sensor, grid, recorder, Follower(c, sensor, grid, Planner(grid), recorder=recorder)
 
 
-def show_live(watch, sensor, grid, recorder) -> None:
+def show_live(watch, sensor, grid, recorder, follower=None) -> None:
     """Let the app see what the robot works from: picture, its depth and the map, from one instant."""
     from robot.debugview import depth_panel
 
@@ -140,6 +140,8 @@ def show_live(watch, sensor, grid, recorder) -> None:
         f = sensor.read()
         grid.last_pose = f.pose
         watch.show(camera=rgb, depth=np.asarray(depth_panel(f, grid, 320)), map=grid.to_image())
+        if hasattr(watch, "believes"):                # (the headset's X-ray: people only)
+            watch.believes(f, grid, follower)
     recorder.show, recorder.look, recorder.keep = watch.show, look, False
 
 
@@ -157,8 +159,12 @@ def run_episode(c, args, watch=None):
     start_at = getattr(args, "start", None)
     if start_at and not hasattr(c, "place"):
         raise SystemExit("--start needs --sim mujoco.")
-    c.reset(args.scene, **({"start": start_at} if start_at else {}))
+    here = getattr(args, "here", False)               # from where it is, everything left as it is (somebody steered it)
+    if not here:
+        c.reset(args.scene, **({"start": start_at} if start_at else {}))
     sensor, grid, recorder, follower = build_robot(c, args)
+    if here:
+        Grabber(c, sensor, follower, recorder, log=watch.log if watch else print)._stow()
     navigator = Navigator(follower, grid, recorder, sensor)
     memory = ObjectMemory()
     ag0 = c.last_event.metadata["agent"]["position"]
@@ -182,7 +188,7 @@ def run_episode(c, args, watch=None):
                            frame=f, dets=dets, surfaces=surfaces)
         recorder.debug_compose = debug_frame
     if watch:
-        show_live(watch, sensor, grid, recorder)
+        show_live(watch, sensor, grid, recorder, follower)
 
     if args.brain in ("vision", "poi"):
         Agent, Brain = (PoiAgent, PoiBrain) if args.brain == "poi" else (VisionAgent, VisionBrain)

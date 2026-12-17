@@ -81,6 +81,8 @@ class Space:
     def add_floor_map(self, grid, top: float) -> None:
         """What the robot knows from driving: where its floor map shows an obstacle, nothing lower than `top`
         is free. (Standing at a counter, neither camera sees the front of it.)"""
+        if grid.origin is None:                       # (nothing seen yet: it knows nothing from driving)
+            return
         x = self.origin[0] + (np.arange(self.shape[0]) + 0.5) * self.RES
         y = self.origin[1] + (np.arange(self.shape[1]) + 0.5) * self.RES
         X, Y = np.meshgrid(x, y, indexing="ij")

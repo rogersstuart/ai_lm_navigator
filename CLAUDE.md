@@ -102,7 +102,10 @@ all approach sides known up front ("observe; if there are things in the way try 
   arm swept light things over on the way there: now only the last straight move ignores it (`Space.guard`). (2) It grabbed
   although the look from above showed nothing there: 4 of 14 held, against 21 of 30 after a clear look; now it looks from
   another side first. (3) Needless turning, up to 10 full circles per grab, and with it heading errors: going past the
-  spot in fixed 25 cm steps, and swinging back and forth in `_settle`. All three changed, the effect NOT yet measured.
+  spot in fixed 25 cm steps, and swinging back and forth in `_settle`. All three changed. Measured on those 25, two runs each,
+  without the close look: the hand closes on nothing 2 and 3 times instead of 12 and 11, but picked up 17 and 17 (was 15 and 17),
+  because it now takes hold of a neighbour instead (4 and 2 wrongly sure, 5 of 6 for a shaker, aim 11-23 cm off). That is what the
+  close look is there to catch; not yet measured together. Driving towards the counter (`_approach`) still turns ~340 degrees.
 - After a miss (`_look_for_it`): things tip over and ROLL (user), so wait until it lies still, look down from above, one
   new box, measure it anew as it lies. The real GPT has not been tried on that question. The simulator used to treat what
   had tipped over as still upright; runs before 2026-12-16 have that flaw.
@@ -135,9 +138,20 @@ must show the same moment.
 draws the controllers with finger positions on the headset (user request). While somebody looks, the app's live view shows what they
 see (`LiveView.guest`) instead of drawing its own: three renderers were too much. Shadow maps cost most, pixels next to nothing:
 22-24 pictures/s on "smooth". Windows' Python runs the Wi-Fi bridge (`quest/lan.py`), as nothing from Wi-Fi reaches WSL.
-Tests play the headset (`tests/test_quest.py`); never yet tried on a real one since the rewrite. Still to come, agreed with the user: menus
-in the headset, taking over in the middle of a run and handing back, recording takeovers as test cases. The old separate modes
-(kitchen, practice room, browser version) are in commit 78af0af.
+Taking over (`session.take_over`, left stick / "Take over"): driving and the arm together (`robot/manual.py`, real contacts,
+stops at furniture); handing back resumes the interrupted job from where the robot is (`ask_run(..., here=True)`, `ask_grab`).
+Rearranging (`MujocoController.rearrange`/`movables`): move chairs and loose things, open doors and drawers, also mid-run
+(applied between steps); the layout survives resets until another room loads; `_clear` follows moved furniture.
+Video: H.264 on the processor (PyAV/libx264, ~15 ms), 1536 per eye, drawing overlapped with packing (two requests in
+flight, `X-Order` keeps H.264 in sequence). The laptop's Qualcomm HEVC encoder held 5-7 pictures back (~320 ms): not
+usable as is. On battery the rate halves. Glow (bloom) and "ssct" are off everywhere: they spoiled pictures on this GPU.
+Turning with the arm out (no fold when the 3D map shows room, `_arm_may_stay_out`): 39 of 50 hard grabs vs 34, 0 knocks.
+X-ray (B, `gui/belief.py`): the job's depth pictures fused into a volume (hits add, looking through fades), marching
+cubes -> one mesh with the planner's floor (`Planner._layers`), its path and believed pose; handed over in
+`agent.show_live`, people only. `quest/render.py: _Xray` draws it with a SECOND Filament engine (this binding renders
+only one scene per engine: a second scene throws) and lays it over the dimmed room. Costs ~70 ms a picture so far. Controller fit: settings, B (`hands.h:
+controller`, fitted to the user's fingertips on the buttons; WebXR's grip is not OpenXR's).
+Still to come: menus in the headset, recording takeovers as test cases. Old separate modes: commit 78af0af.
 
 **Live view (`gui/live.py`), user rules: at least 24 fps in motion, highest render quality (never turn
 quality down for speed), and the robot must not look faster than it could be.** A second renderer plays

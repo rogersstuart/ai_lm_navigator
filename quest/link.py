@@ -7,6 +7,7 @@ headset and passes everything on to this app. It ends when the app does.
 from __future__ import annotations
 
 import os
+import secrets
 import shutil
 import subprocess
 import threading
@@ -23,6 +24,7 @@ class QuestLink:
         self.session, self.profile = session, profile
         self.headset = headset or Headset(session, profile)
         self.error, self.wants_code, self.connected, self.paired = None, False, False, False
+        self.id = secrets.token_hex(8)                # so that a bridge knows whether it is still the one wanted
         self._code, self._typed = None, threading.Condition()
         self._forget, self._closed, self._proc, self._ready = False, False, None, False
         threading.Thread(target=self._start, args=(bridge,), daemon=True, name="quest: start").start()
@@ -45,7 +47,7 @@ class QuestLink:
         if os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop") and not (here and python):
             self.error = "Windows needs Python (python.org) for the Wi-Fi connection to the Quest."
             return
-        self._proc = subprocess.Popen([*command, "-B", "-m", "quest.lan", str(self.session.port)], cwd=ROOT,
+        self._proc = subprocess.Popen([*command, "-B", "-m", "quest.lan", str(self.session.port), self.id], cwd=ROOT,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         said = b""
         for line in self._proc.stdout:
@@ -57,6 +59,8 @@ class QuestLink:
 
     # --- from the bridge: {"event": "state", ...} or {"event": "code"} -----------------------------------
     def bridge(self, d) -> dict:
+        if d.get("id", self.id) != self.id:
+            return {"end": True}                      # one from before
         if d["event"] == "state":
             self.connected, self.paired = bool(d.get("connected")), bool(d.get("paired"))
             forget, self._forget = self._forget, False
@@ -91,10 +95,11 @@ class QuestLink:
         self._closed = True
         with self._typed:
             self._typed.notify_all()
-        if self._proc is not None:
-            try:
+        try:
+            if self._proc is not None:
                 self._proc.stdin.close()              # (that is its sign to end)
                 self._proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
-                self._proc.kill()
-        self.headset.close()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            self._proc.kill()
+        finally:
+            self.headset.close()

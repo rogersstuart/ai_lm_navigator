@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from gui.belief import Belief
 from gui.live import Film, LiveView
 from gui.runlog import RUNS, LoggedClient, RunLog, explain
 from robot.targets import accepted_types
@@ -107,6 +108,10 @@ class _Watch:
             pics["map"] = _crop_map(pics["map"])
         self.session.publish(pics, self.agent)
 
+    def believes(self, frame, grid, follower=None) -> None:
+        """The robot's newest depth picture, its map and plan, for the headset's X-ray (gui/belief.py)."""
+        self.session.belief.add(frame, grid, follower)
+
     def moved(self, seconds=None) -> None:
         """The controller reports a motion: play it, and wait for the one before."""
         live = self.session.live
@@ -141,7 +146,12 @@ class Session:
         self._lock = threading.Lock()
         self.sim = threading.RLock()                  # whoever moves the robot holds this: a job, or the headset's controllers
         self.grabber = None                           # after a grab from the headset: knows how to put the thing back
+        self.hands = None                             # robot/manual.py: somebody steers it
+        self._steer_at = 0.0                          # when the keyboard last did
+        self._now = self._interrupted = None          # the job it is doing / was doing when somebody took over: (what, ...)
         self.quest = None                             # quest/link.py, once switched on
+        self.belief = Belief()                        # what the robot believes about the room (the headset's X-ray)
+        self._questing = threading.Lock()
         self._pics: dict[str, bytes] = {}
         self._count = 0
         self.log: RunLog | None = None
@@ -149,7 +159,7 @@ class Session:
         self.live_on = True
         self.room: dict | None = None
         self._s = {"phase": "idle", "message": "", "room": None, "robot": None, "pins": [], "trail": [],
-                   "status": "", "pics": {}, "sight": None, "spots": [], "results": [], "drill": None, "aim": None, "aim_id": None, "holding": None, "run": None, "outcome": None, "goal": None, "target": None}
+                   "status": "", "pics": {}, "sight": None, "spots": [], "results": [], "drill": None, "aim": None, "aim_id": None, "holding": None, "in_hand": None, "manual": False, "waits": None, "room_version": 0, "run": None, "outcome": None, "goal": None, "target": None}
         threading.Thread(target=self._work, daemon=True, name="simulator").start()
 
     @staticmethod
@@ -197,11 +207,12 @@ class Session:
 
     def ask_place(self, x, z, yaw) -> None:
         with self._lock:
-            if self._s["phase"] != "ready":
+            if self._s["phase"] != "ready" or self._s["manual"]:
                 raise ValueError("wait until the robot is idle")
         self._todo.put((self._place, (float(x), float(z), float(yaw))))
 
-    def ask_run(self, target: str, goal: str, start, max_steps=15, model=None) -> None:
+    def ask_run(self, target: str, goal: str, start, max_steps=15, model=None, here=False) -> None:
+        """`here`: from where the robot is now, with everything left as it is (else it is put at `start`)."""
         if not (self.key or not self.needs_key):
             raise ValueError("an OpenAI API key is needed")
         if goal not in ("identify", "grab"):
@@ -214,7 +225,7 @@ class Session:
         steps = min(max(int(max_steps), 1), 60)
         self._claim("running", "Starting")
         self.stop_flag.clear()
-        self._todo.put((self._run, (target, goal, start, steps, model or None)))
+        self._todo.put((self._run, (target, goal, start, steps, model or None, here)))
 
     def ask_sight(self, oid: str) -> None:
         """Work out from where on the floor a grabbing test of this object can start."""
@@ -256,20 +267,136 @@ class Session:
         self.stop_flag.clear()
         self._todo.put((self._put_back, ()))
 
-    def steered(self) -> None:
-        """The headset's controllers have moved the robot (they hold `sim`)."""
-        self.live.follow(self.c)
+    # --- rearranging the room ----------------------------------------------------------------------
+    def rearrange(self, d) -> str:
+        """Move something ({"id", "x", "z", "turn"}) or open / shut it ({"id", "open": true}); also in the middle of a job,
+        to put obstacles in the robot's way. What happened, in words."""
+        kinds = {m["id"]: m["kind"] for m in (self.room or {}).get("movables", [])}
+        kind = kinds.get(d.get("id"))
+        if kind is None:
+            raise ValueError("that can't be moved")
+        if d.get("open"):
+            if kind != "open":
+                raise ValueError("that does not open")
+            change = {"id": d["id"], "open": True}
+        else:
+            values = [d.get(k, 0) for k in ("x", "z", "turn")]
+            if kind != "move" or not all(type(v) in (int, float) and abs(v) < 100 for v in values):
+                raise ValueError("bad place")
+            change = dict(zip(("x", "z", "turn"), map(float, values)), id=d["id"])
+        self.c.rearrange(change)
+        if not self.sim.acquire(timeout=0.3):
+            return "it happens between two of the robot's steps"
+        try:
+            if self.snapshot()["phase"] == "running":
+                return "it happens between two of the robot's steps"
+            done = self.c.apply_later()
+            self.steered()
+            self._room_changed()
+            return done[-1] if done else "done"
+        finally:
+            self.sim.release()
+
+    def _room_changed(self) -> None:
+        """For the screen: the floor plan as the room is now (hold `sim`)."""
+        c = self.c
+        plan, box = c.floor_plan()
+        where = {o["id"]: [float(v) for v in o["pos"]] for o in c.objects}
         with self._lock:
-            self._s.update(robot=[self.c.x, self.c.z, self.c.yaw], outcome=None)
+            self._pics["plan"] = _jpeg(plan, 90)
+            for t in self.room["targets"] + self.room["movables"]:
+                t["at"] = where.get(t["id"], t["at"])
+            self.room.update(box=box, floor=sorted(c._free_cells()), version=self.room["version"] + 1, changes=c.changes)
+            self._s["room_version"] = self.room["version"]
+
+    # --- steering by hand -----------------------------------------------------------------------
+    def take_over(self, on=True) -> None:
+        """Somebody steers the robot themselves from now on. What it was doing is kept for hand_back."""
+        with self._lock:
+            if self._s["manual"] == on:
+                return
+            self._s["manual"], running = on, self._s["phase"] == "running"
+        if not on:
+            threading.Thread(target=self._hand_back, daemon=True, name="hand back").start()
+        elif running:
+            self._interrupted = self._now
+            self._set(waits=self._now and self._now[1])
+            self.stop()
+
+    def _hand_back(self) -> None:
+        """Automatic again: on with the job that was interrupted, from where the robot is now."""
+        job, self._interrupted = self._interrupted, None
+        self._set(waits=None)
+        if job is None:
+            return
+        end = time.time() + 20
+        while self.snapshot()["phase"] == "running" and time.time() < end:       # (it may still be stopping)
+            time.sleep(0.1)
+        try:
+            what, name, *rest = job
+            with self.sim:
+                done = what == "grab" and self.c.held({o["type"] for o in self.c.objects}, only=rest[0])
+            if done:
+                self._set(outcome=dict(ok=True, title=f"You picked up the {name} yourself", detail="So that job is done.",
+                                       drill="grab", at=time.time()))
+            elif what == "grab":
+                self.ask_grab(*rest)
+            else:
+                self.ask_run(*rest, here=True)
+        except ValueError as e:
+            self._set(message=str(e))
+
+    def manual(self):
+        """The one who moves the robot for somebody steering (hold `sim`)."""
+        if self.hands is None or self.hands.c is not self.c:
+            from robot.manual import Manual
+            self.hands = Manual(self.c)
+        return self.hands
+
+    def steer(self, d) -> dict:
+        """From the keyboard, some twenty times a second: {"drive", "turn", "tilt": -1..1, "arm": see robot/manual.py}."""
+        from robot.manual import parse
+        axes = [d.get(k, 0) for k in ("drive", "turn", "tilt")]
+        if not all(type(a) in (int, float) and -1 <= a <= 1 for a in axes):
+            raise ValueError("bad direction")
+        command = parse(d["arm"]) if d.get("arm") else None
+        now = time.monotonic()
+        dt, self._steer_at = now - self._steer_at, now
+        if not self.sim.acquire(timeout=0.05):
+            return {"ok": False}
+        try:
+            with self._lock:
+                if self._s["phase"] != "ready" or not self._s["manual"]:
+                    return {"ok": False}
+            hands = self.manual()
+            if hands.step(dt if dt < 0.3 else 0.0, *axes, command):
+                self.steered()
+            return {"ok": True, "arm": hands.readings()}
+        finally:
+            self.sim.release()
+
+    def steered(self) -> None:
+        """Somebody has moved the robot (they hold `sim`)."""
+        c = self.c
+        self.live.follow(c)
+        held = None
+        if c.arm()["open"] < 0.115 and not self.manual().folded():
+            held = next((o for o in c.objects if o["size"].max() < 0.5 and c.held({o["type"]}, only=o["id"])), None)
+        if self.grabber is not None and held is None:
+            self._hand_empty()                        # let go of by hand
+        name = None if held is None else re.sub(r"(?<=[a-z])(?=[A-Z])", " ", held["type"]).lower()
+        with self._lock:
+            self._s.update(robot=[c.x, c.z, c.yaw], outcome=None, in_hand=name)
 
     def ask_quest(self, on: bool, profile="smooth") -> None:
         """Let a Quest 3 join, or no longer."""
-        if self.quest is not None:
-            self.quest.close()
-            self.quest = None
-        if on:
-            from quest.link import QuestLink
-            self.quest = QuestLink(self, profile)
+        with self._questing:                          # (two at once would leave one behind)
+            old, self.quest = self.quest, None
+            if old is not None:
+                old.close()
+            if on:
+                from quest.link import QuestLink
+                self.quest = QuestLink(self, profile)
 
     def stop(self) -> None:
         self.stop_flag.set()
@@ -286,6 +413,8 @@ class Session:
         with self._lock:
             if self._s["phase"] in ("loading", "running"):
                 raise ValueError("the robot is busy")
+            if self._s["manual"] and phase == "running":
+                raise ValueError("somebody is steering the robot; hand it back first")
             self._s.update(phase=phase, message=message)
 
     def _set(self, **kw) -> None:
@@ -333,6 +462,7 @@ class Session:
         self.room = None
         self._hand_empty()
         self._set(room=None, robot=None, pins=[], trail=[], outcome=None, status="", pics={})
+        self.belief.clear()
         self.live.load(scenes_dir() / "scenes" / "ithor" / f"{room}_physics.xml")      # side by side
         try:
             if self.c is None:
@@ -347,7 +477,7 @@ class Session:
             raise
         plan, box = self.c.floor_plan()
         self.room = {"name": room, "box": box, "grid": GRID, "floor": sorted(self.c._free_cells()),
-                     "targets": self.c.targets()}
+                     "targets": self.c.targets(), "movables": self.c.movables(), "version": 0}
         self.room["same"] = {t["type"]: sorted(accepted_types(t["type"])) for t in self.room["targets"]}
         with self._lock:
             self._pics["plan"] = _jpeg(plan, 90)
@@ -366,7 +496,7 @@ class Session:
 
     def _hand_empty(self) -> None:
         self.grabber = None
-        self._set(holding=None, aim_id=None)
+        self._set(holding=None, aim_id=None, in_hand=None)
 
     def _place(self, x, z, yaw) -> None:
         self._hand_empty()
@@ -377,8 +507,9 @@ class Session:
     def _sight(self, oid) -> None:
         self._set(sight={"id": oid, "cells": self.c.view_spots(oid)})
 
-    def _run(self, target, goal, start, max_steps, model) -> None:
+    def _run(self, target, goal, start, max_steps, model, here=False) -> None:
         import agent as robot_agent
+        self._now = "find", re.sub(r"(?<=[a-z])(?=[A-Z])", " ", target).lower(), target, goal, start, max_steps, model
         log = RunLog(self.runs, room=self.room["name"], target=target, goal=goal, start=list(start))
         self.log = log
         self._set(run=log.id, outcome=None, pins=[], trail=[], goal=goal, target=target, pics={}, results=[],
@@ -386,11 +517,12 @@ class Session:
         self._hand_empty()
 
         def job():
-            self.c.reset(start=start)
+            if not here:
+                self.c.reset(start=start)
             self._show_start()
             watch = self._watch_robot(self.make_client(self.key), log, goal == "grab")
             args = Namespace(scene=self.room["name"], target=target, goal=goal, start=start, brain="poi",
-                             model=model, max_steps=max_steps, depth="neural", depth_scale="ground",
+                             here=here, model=model, max_steps=max_steps, depth="neural", depth_scale="ground",
                              localize=False, odom_noise=0.03, vo=False, smooth=False, substeps=1,
                              debug=False, verbose=False, trace=None)
             result, _ = robot_agent.run_episode(self.c, args, watch)
@@ -399,6 +531,7 @@ class Session:
 
     def _drill(self, what, jobs, starts, live) -> None:
         from robot import drills
+        self._now = None
         single = jobs is not None and len(jobs) == 1
         log = RunLog(self.runs, room=self.room["name"], target={"grab": "GripperTest", "drive": "DrivingTest"}[what],
                      goal="test", start=None, drill=what)
@@ -436,6 +569,7 @@ class Session:
     def _grab(self, oid) -> None:
         from robot import drills
         name = self._name(oid)
+        self._now = "grab", name.lower(), oid
         log = self.log = RunLog(self.runs, room=self.room["name"], target="PointedAt", goal="test", start=None, drill="grab")
         at = [float(v) for v in next(o["pos"] for o in self.c.objects if o["id"] == oid)[:2]]      # (it may have moved)
         self._set(run=log.id, outcome=None, pins=[], trail=[], goal="test", target=None, pics={}, results=[],
@@ -445,6 +579,9 @@ class Session:
             watch = self._watch_robot(None, log, True)
             if self.grabber is not None:
                 self._let_go(watch)
+            elif self._s["in_hand"]:
+                return dict(ok=False, title=f"The {self._s['in_hand']} is still in its hand", drill="grab", at=time.time(),
+                            detail="Take over and put it down first.")
             watch.log(f"Somebody pointed at: {name}")
             r = drills.grab(self.c, oid, watch=watch, log=watch.log)
             self.live.drain(watch.check_stop)
@@ -466,6 +603,7 @@ class Session:
         self._set(holding=None)
 
     def _put_back(self) -> None:
+        self._now = None
         log = self.log = RunLog(self.runs, room=self.room["name"], target="PutBack", goal="test", start=None, drill="grab")
         self._set(run=log.id, outcome=None, pins=[], trail=[], goal="test", target=None, results=[], drill="grab",
                   aim=None, status="putting it back", message="")
@@ -507,6 +645,9 @@ class Session:
             traceback.print_exc()
             outcome = dict(ok=False, title="The run broke off", detail=explain(e))
         self.c.on_motion = self.c.on_photo = None
+        self.c.apply_later()
+        if self.c.changes != self.room.get("changes", 0):
+            self._room_changed()                      # (somebody rearranged it meanwhile)
         self.live.cut()
         if not live:
             self.live.jump(self.c)                    # it stood still meanwhile: show where things are now

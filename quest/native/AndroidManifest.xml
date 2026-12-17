@@ -1,9 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.robotnavigator.quest" android:versionCode="5" android:versionName="1.4">
+    package="org.robotnavigator.quest" android:versionCode="13" android:versionName="1.11">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34"/>
     <uses-feature android:name="android.hardware.vr.headtracking" android:version="1" android:required="true"/>
     <uses-feature android:glEsVersion="0x00030000" android:required="true"/>
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Only to know where the fingers are on the controllers. Without it, simple hands are drawn. -->
+    <uses-permission android:name="com.oculus.permission.HAND_TRACKING"/>
+    <uses-feature android:name="oculus.software.handtracking" android:required="false"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>

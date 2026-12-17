@@ -128,7 +128,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             d = json.loads(body or b"{}")
             if what == "frame":
-                return self._send(quest.headset.frame(d), "application/octet-stream")
+                line, _, n = self.headers.get("X-Order", "").partition("-")
+                order = (line, int(n)) if n.isdigit() else None
+                return self._send(quest.headset.frame(d, order), "application/octet-stream")
             if what == "bridge":
                 return self._json(quest.bridge(d))
         except PermissionError as e:
@@ -167,6 +169,12 @@ class Handler(BaseHTTPRequestHandler):
                 s.live.choose(d["view"])
             elif path == "/api/stop":
                 s.stop()
+            elif path == "/api/rearrange":
+                return self._json({"ok": True, "says": s.rearrange(d)})
+            elif path == "/api/manual":
+                s.take_over(bool(d["on"]))
+            elif path == "/api/steer":
+                return self._json(s.steer(d))
             elif path == "/api/quest":
                 s.ask_quest(bool(d["on"]), d.get("profile", "smooth"))
             elif path == "/api/quest/code":

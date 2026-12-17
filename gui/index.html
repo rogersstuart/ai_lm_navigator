@@ -76,6 +76,13 @@ main { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); m
 #random { position: absolute; top: 0; right: 0; height: 30px; font-size: 12.5px; }
 #tip { position: absolute; pointer-events: none; background: #14181cee; color: #fff; padding: 3px 8px; border-radius: 4px;
   font-size: 12.5px; white-space: nowrap; transform: translate(12px, -28px); }
+#hands { padding: 10px 16px 4px; border-bottom: 1px solid var(--line); }
+.pads { display: flex; flex-wrap: wrap; gap: 10px 22px; margin: 8px 0; }
+.pads > div { display: grid; gap: 4px; }
+.pads span { display: flex; gap: 4px; flex-wrap: wrap; }
+.pads button { min-width: 92px; padding: 5px 8px; text-align: left; touch-action: none; }
+.pads button kbd { font: inherit; opacity: .6; float: right; margin-left: 10px; }
+.pads button.down { background: var(--robot-fill); color: #fff; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; }
 .legend > span { display: inline-flex; align-items: center; gap: 6px; }
 .legend .seg { color: var(--ink); }
@@ -176,6 +183,7 @@ dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
       <label><input type="radio" name="mode" value="find" checked>Find with GPT</label>
       <label><input type="radio" name="mode" value="grab">Test gripper</label>
       <label><input type="radio" name="mode" value="drive">Test driving</label>
+      <label title="Move chairs and other things, open and shut doors: also while the robot works"><input type="radio" name="mode" value="arrange">Rearrange</label>
     </div></div>
   <label class="field"><span>Map</span><select id="room"></select></label>
   <label class="field" data-mode="find"><span>Look for</span><select id="target" disabled></select></label>
@@ -194,6 +202,7 @@ dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
   <label class="field" data-mode="grab drive" data-amount="all"><span id="countname">Starts each</span><input id="count" type="number" min="1" max="30" value="2"></label>
   <label class="check" data-mode="grab drive" data-amount="all" title="Without the live view the robot does not wait for the picture, so a batch takes about half the time"><input type="checkbox" id="watch" checked>Watch live</label>
   <button id="go" disabled>Start</button>
+  <button id="take" disabled title="Drive it and move its arm yourself, also in the middle of a run">Take over</button>
   <button id="questbtn">Quest 3</button>
   <button id="keybtn">API key</button>
 </header>
@@ -226,6 +235,11 @@ dialog.big { max-width: none; width: min(92vw, 84vh); padding: 12px; }
     </div>
   </section>
   <section class="right" aria-label="Prompt log">
+    <div id="hands" hidden>
+      <div class="cap2"><b>You steer the robot</b><span class="soft small" id="handsays" role="status"></span></div>
+      <div class="pads" id="pads"></div>
+      <p class="soft small">Hold a key or a button; let go and it stops. Shift: slowly. The arm gives way when it touches something.</p>
+    </div>
     <div class="loghead"><h2 id="logname">Prompt log</h2><span class="soft small" id="totals"></span><select id="runs" aria-label="Show run"></select></div>
     <div id="log"></div>
     <button id="jump" hidden>Jump to latest</button>
@@ -278,7 +292,7 @@ const mode = () => document.querySelector("[name=mode]:checked").value;
 const batch = () => mode() !== "find" && document.querySelector("[name=amount]:checked").value === "all";
 let dest = null, clickSets = "goal";                     // driving test: where to, and what a click places
 const thing = () => room?.targets.find(t => t.id === $("thing").value);
-const ready = () => S?.phase === "ready" && room;
+const ready = () => S?.phase === "ready" && room && !S.manual;
 
 /* ------------------------------------------------ setup ------------------------------------------------ */
 async function loadRoom(name) {
@@ -287,13 +301,15 @@ async function loadRoom(name) {
   try { await post("/api/load", {room: name}); localStorage.room = name; } catch (e) { problem = e.message; }
   await poll();
 }
-async function roomLoaded() {
+async function roomLoaded(again = false) {
   const r = await get("/api/room");
   if (!r || r.name !== S.room) return;
   const img = new Image();
-  img.src = "/live/plan.jpg?room=" + encodeURIComponent(r.name);
+  img.src = "/live/plan.jpg?room=" + encodeURIComponent(r.name) + "&v=" + r.version;
   await img.decode();
-  room = r; planImg = img; start = S.robot.slice(); dest = null;
+  room = r; planImg = img;
+  if (again) { floor = new Set(r.floor.map(c => c.join())); return draw(); }       // (only rearranged)
+  start = S.robot.slice(); dest = null;
   floor = new Set(r.floor.map(c => c.join()));
   fillTargets();
   const things = room.targets.filter(t => t.can_grab && t.in_sight), count = {};
@@ -360,6 +376,7 @@ function setMode() {
   const robot = DOT("background:var(--robot-fill)", m === "grab" ? "Robot (click where it should start)" : "Robot (click the floor to place, drag to aim)");
   const keys = all ? [DOT("background:#1f9d55", "Worked"), DOT("background:#d1402b", "Failed"), robot]
     : m === "find" ? [robot, DOT("border:3px solid var(--target)", "Target (only you see this)"), DOT("background:var(--pin)", "Places GPT wants to check")]
+    : m === "arrange" ? [DOT("border:2px solid #2b6fd6", "Drag to move it (R: turn it)"), DOT("border:2px dashed #5aaaff", "Click to open or shut")]
     : m === "grab" ? [robot, DOT("border:3px solid var(--target)", "What to pick up"), DOT("background:#1f9d55", "Can stand here"), DOT("background:#d1402b", "Can't"), DOT("background:#f0a020", "Tried")]
     : [h("span", {}, "A click places the"), h("div", {class: "seg"}, ...["goal", "robot"].map(v => {
         const i = h("input", {type: "radio", name: "click", value: v}); i.checked = clickSets === v; i.onchange = () => { clickSets = v; };
@@ -425,8 +442,9 @@ function draw() {
     for (const [i, j] of S.sight.cells) ctx.fillRect(X(i * room.grid) - g / 2, Y(j * room.grid) - g / 2, g + .5, g + .5);
   }
   if (busy || done) for (const [x, z, what] of S.spots || []) {                // every place it considered to stand
-    ctx.fillStyle = {good: "#1f9d55cc", blocked: "#d1402b88", tried: "#f0a020cc"}[what];
-    ctx.beginPath(); ctx.arc(X(x), Y(z), Math.max(2.2, .03 * s), 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.arc(X(x), Y(z), Math.max(2.2, .03 * s), 0, 7);
+    if (what === "guess") { ctx.strokeStyle = "#1f9d5599"; ctx.lineWidth = 1.2; ctx.stroke(); continue; }      // floor it has not seen yet
+    ctx.fillStyle = {good: "#1f9d55cc", blocked: "#d1402b88", tried: "#f0a020cc"}[what]; ctx.fill();
   }
   const aim = busy || done ? S.aim : m === "grab" && !batch() ? thing()?.at : m === "drive" && !batch() ? dest : null;
   for (const r of S?.results || []) outcomeLine(r, m);
@@ -445,6 +463,7 @@ function draw() {
     for (const p of S.pins) pin(p);
     if (now) robot(...now);
   } else if (start) robot(...start);
+  drawArranging();
 }
 function outcomeLine(r, m) {
   const x = X(r.start[0]), y = Y(r.start[1]), gx = X(r.goal[0]), gy = Y(r.goal[1]), c = r.ok ? "#1f9d55" : "#d1402b";
@@ -528,6 +547,67 @@ canvas.onpointermove = e => {
   canvas.style.cursor = ready() ? (t ? "pointer" : nearestFloor(x, z) ? "crosshair" : "default") : "default";
 };
 canvas.onpointerup = canvas.onpointercancel = () => { if (drag) { drag = null; draw(); place(); } };
+
+/* ---------------------------------------------- rearranging ---------------------------------------------- */
+let carry = null, aimed = null;                       // carry: {id, at}: being dragged; aimed: under the pointer
+function movableAt(x, z) {
+  let best = null, far = .45;
+  for (const m of room?.movables || []) {
+    const reach = Math.max(.12, Math.min(.45, Math.max(m.size[0], m.size[1]) / 2)), d = Math.hypot(m.at[0] - x, m.at[1] - z);
+    if (d < reach && d < far) { far = d; best = m; }
+  }
+  return best;
+}
+async function rearrange(d) {
+  try { const r = await post("/api/rearrange", d); problem = r.says === "done" ? "" : cap(r.says); }
+  catch (e) { problem = cap(e.message); }
+  status(); poll();
+}
+function arranging(e) { return mode() === "arrange" && room && !S?.manual && S?.phase !== "loading"; }
+canvas.addEventListener("pointerdown", e => {
+  if (!arranging() || e.button) return;
+  e.stopImmediatePropagation();
+  const m = movableAt(...at(e));
+  if (!m) return;
+  if (m.kind === "open") return rearrange({id: m.id, open: true});
+  carry = {id: m.id, at: m.at.slice(0, 2)}; canvas.setPointerCapture(e.pointerId);
+}, true);
+canvas.addEventListener("pointermove", e => {
+  if (!arranging()) return;
+  e.stopImmediatePropagation();
+  const [x, z] = at(e);
+  if (carry) { carry.at = [x, z]; return draw(); }
+  aimed = movableAt(x, z);
+  const r = canvas.getBoundingClientRect();
+  $("tip").hidden = !aimed;
+  if (aimed) {
+    $("tip").textContent = `${cap(words(aimed.type))}: ${aimed.kind === "open" ? "click to open or shut" : "drag to move, R to turn"}`;
+    $("tip").style.left = e.clientX - r.left + "px"; $("tip").style.top = e.clientY - r.top + "px";
+  }
+  canvas.style.cursor = aimed ? (aimed.kind === "open" ? "pointer" : "grab") : "default";
+}, true);
+canvas.addEventListener("pointerup", e => {
+  if (!carry) return;
+  e.stopImmediatePropagation();
+  const c = carry; carry = null;
+  rearrange({id: c.id, x: c.at[0], z: c.at[1]});
+}, true);
+addEventListener("keydown", e => {
+  if (!arranging() || e.code !== "KeyR" || !aimed || aimed.kind !== "move" || typing(e)) return;
+  rearrange({id: aimed.id, x: aimed.at[0], z: aimed.at[1], turn: e.shiftKey ? -30 : 30});
+});
+function drawArranging() {
+  if (!arranging()) return;
+  for (const m of room.movables) {
+    if (m.kind === "move" && Math.max(m.size[0], m.size[1]) < .2) continue;       // (small things: only when pointed at)
+    const [x, z] = carry?.id === m.id ? carry.at : m.at, w = Math.max(8, m.size[0] * T.s), d = Math.max(8, m.size[1] * T.s);
+    ctx.strokeStyle = m.kind === "open" ? "#5aaaff" : "#2b6fd6"; ctx.lineWidth = aimed?.id === m.id || carry?.id === m.id ? 3 : 1.5;
+    ctx.setLineDash(m.kind === "open" ? [4, 3] : []);
+    ctx.strokeRect(X(x) - w / 2, Y(z) - d / 2, w, d);
+  }
+  ctx.setLineDash([]);
+  if (aimed && !carry) { ctx.strokeStyle = "#2b6fd6"; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(X(aimed.at[0]), Y(aimed.at[1]), 10, 0, 7); ctx.stroke(); }
+}
 canvas.onpointerleave = () => $("tip").hidden = true;
 let keyTimer;
 canvas.onkeydown = e => {
@@ -638,6 +718,8 @@ function status() {
     el.replaceChildren(h("span", {}, h("b", {}, o.title), " ", o.detail), o.video ? h("a", {href: `/runs/${S.run}/video.mp4`, target: "_blank"}, "Watch the video") : "");
   } else if (S?.message) { el.classList.add("bad"); el.replaceChildren(h("b", {}, "Problem"), h("span", {}, S.message)); }
   else if (!room) el.replaceChildren(h("span", {class: "soft"}, "Choose a map."));
+  else if (mode() === "arrange" && S?.phase !== "running") el.replaceChildren(h("span", {class: "soft"}, "Drag furniture and other things to move them, click doors and drawers to open or shut them. Also works while the robot is busy: switch to this mode during a run."));
+  else if (S?.manual) el.replaceChildren(h("span", {}, S.in_hand ? `You steer the robot. It holds the ${words(S.in_hand)}.` : "You steer the robot."));
   else if (mode() === "find") {
     const t = $("target").value, seen = room.targets.some(q => room.same[t]?.includes(q.type) && q.in_sight);
     el.classList.toggle("bad", !seen);
@@ -648,10 +730,11 @@ function status() {
     : mode() === "grab" ? `Ready to pick up the ${words(thing()?.type || "")}. The app hands over its outline in GPT's place.` : dest ? "Ready to drive to the goal, with no map to begin with." : "Click the floor to set the goal."));
 }
 function controls() {
-  const busy = S.phase === "running", idle = S.phase === "ready" && !!room;
+  const busy = S.phase === "running", idle = S.phase === "ready" && !!room && !S.manual;
   $("room").disabled = busy || S.phase === "loading";
   $("live").style.opacity = busy && !S.live_on ? .25 : 1;
-  for (const e of [$("target"), $("steps"), $("random"), $("thing"), $("count"), $("watch"), ...document.querySelectorAll("[name=mode], [name=amount], [name=click]"), ...document.querySelectorAll("[name=goal]")]) e.disabled = !idle;
+  for (const e of [$("target"), $("steps"), $("random"), $("thing"), $("count"), $("watch"), ...document.querySelectorAll("[name=mode], [name=amount], [name=click]"), ...document.querySelectorAll("[name=goal]")]) e.disabled = !idle && !(e.name === "mode" && !!room && !S.manual && (e.value === "arrange" || mode() === "arrange"));
+  if (mode() === "arrange") { $("go").disabled = !busy; $("go").textContent = busy ? "Stop" : "Start"; return; }
   if (!(busy && $("go").textContent === "Stopping")) { $("go").textContent = busy ? "Stop" : "Start"; $("go").disabled = !(busy || idle); }
   $("go").classList.toggle("stop", busy);
   $("keybtn").classList.toggle("missing", !S.has_key);
@@ -661,6 +744,70 @@ function controls() {
   $("covertitle").textContent = loading ? "Loading the map" : S.phase === "error" ? "This map could not be loaded" : "Choose a map to begin";
   $("covertext").textContent = loading ? "This takes about ten seconds." : S.phase === "error" ? S.message : "";
 }
+/* ---------------------------------------------- steering by hand ---------------------------------------------- */
+// what a key does: [part, how much] or ["move", which of the hand's six ways to go, how much]
+const STEER = {
+  Drive: {KeyW: ["Forwards", "drive", 1], KeyS: ["Backwards", "drive", -1], KeyA: ["Turn left", "turn", -1], KeyD: ["Turn right", "turn", 1],
+          PageUp: ["Look up", "tilt", -1], PageDown: ["Look down", "tilt", 1]},
+  "Robot's hand": {ArrowUp: ["Away", "move", 1, 1], ArrowDown: ["Nearer", "move", 1, -1], ArrowLeft: ["Left", "move", 0, -1], ArrowRight: ["Right", "move", 0, 1],
+                   KeyR: ["Up", "move", 2, 1], KeyF: ["Down", "move", 2, -1]},
+  Wrist: {KeyQ: ["Round left", "move", 3, 1], KeyE: ["Round right", "move", 3, -1], KeyT: ["Tip up", "move", 4, -1], KeyG: ["Tip down", "move", 4, 1],
+          KeyZ: ["Roll left", "move", 5, -1], KeyX: ["Roll right", "move", 5, 1]},
+  Fingers: {KeyO: ["Open", "jaw", 1], KeyC: ["Close", "jaw", -1], Digit1: ["Reach out", "preset", "ready"], Digit0: ["Fold", "preset", "fold"]}};
+const ALLKEYS = Object.assign({}, ...Object.values(STEER)), down = new Set(), KEYNAME = {ArrowUp: "\u2191", ArrowDown: "\u2193", ArrowLeft: "\u2190", ArrowRight: "\u2192", PageUp: "PgUp", PageDown: "PgDn"};
+let slowly = false, steering = false, steered = 0;
+$("pads").replaceChildren(...Object.entries(STEER).map(([name, keys]) => h("div", {}, h("b", {class: "small"}, name), h("span", {}, ...Object.entries(keys).map(([k, [what]]) => {
+  const b = h("button", {type: "button"}, what, h("kbd", {}, KEYNAME[k] || k.replace(/Key|Digit/, "")));
+  b.dataset.key = k;
+  b.onpointerdown = e => { b.setPointerCapture(e.pointerId); press(k, true); };
+  b.onpointerup = b.onpointercancel = () => press(k, false);
+  return b;
+})))));
+function press(k, on) {
+  on ? down.add(k) : down.delete(k);
+  document.querySelector(`#pads [data-key=${k}]`)?.classList.toggle("down", on);
+}
+const typing = e => /INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && e.target.type !== "radio";
+addEventListener("keydown", e => {
+  slowly = e.shiftKey;
+  if (!S?.manual || typing(e) || e.ctrlKey || e.metaKey || e.altKey || !(e.code in ALLKEYS)) return;
+  e.preventDefault(); e.stopPropagation();
+  press(e.code, true);
+}, true);
+addEventListener("keyup", e => { slowly = e.shiftKey; if (e.code in ALLKEYS) press(e.code, false); }, true);
+addEventListener("blur", () => { for (const k of [...down]) press(k, false); });
+setInterval(async () => {
+  if (down.size) steered = Date.now();
+  if (!S?.manual || steering || Date.now() - steered > 2000) return;       // (two seconds more: what was let go of may still roll)
+  const d = {drive: 0, turn: 0, tilt: 0}, arm = {mode: "nudge", move: [0, 0, 0, 0, 0, 0], jaw: 0, slow: slowly};
+  for (const k of down) {
+    const [, part, a, b] = ALLKEYS[k];
+    if (part === "move") arm.move[a] += b; else if (part === "jaw") arm.jaw += a; else if (part === "preset") arm.preset = a; else d[part] += a * (slowly ? .35 : 1);
+  }
+  arm.move = arm.move.map(v => Math.max(-1, Math.min(1, v)));
+  if (arm.preset || arm.jaw || arm.move.some(v => v)) d.arm = arm;
+  steering = true;
+  try {
+    const r = await (await fetch("/api/steer", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(d)})).json();
+    if (r.arm) $("handsays").textContent = `${cap(r.arm.status)} \u00b7 fingers ${r.arm.gap} mm apart${r.arm.contacts ? `, ${r.arm.contacts} touching something` : ""}`;
+  } catch {}
+  steering = false;
+}, 50);
+$("take").onclick = async () => {
+  const on = !S?.manual;
+  try { await post("/api/manual", {on}); if (on && !S.quest?.fps) await post("/api/view", {view: "outside"}); problem = ""; } catch (e) { problem = e.message; }
+  if (!on && S.robot) start = S.robot.slice();
+  $("take").blur();
+  poll();
+};
+function hands() {
+  $("hands").hidden = !S?.manual;
+  $("take").disabled = !room || S.phase === "loading" || S.phase === "error";
+  $("take").textContent = !S?.manual ? "Take over" : S.waits ? `Hand back: go on with the ${words(S.waits)}` : "Hand back";
+  $("take").classList.toggle("stop", !!S?.manual);
+  if (!S?.manual) for (const k of [...down]) press(k, false);
+}
+
 /* ---------------------------------------------- Quest 3 ---------------------------------------------- */
 $("qprofile").value = localStorage.questPicture || "smooth";
 $("questbtn").onclick = () => { $("questdlg").showModal(); quest(); };
@@ -699,16 +846,17 @@ async function poll() {
     if (was && !was.outcome && S.outcome && was.phase !== "running" && S.phase === "ready" && was.run === S.run) S.outcome = null;   // dismissed by a new setup
     if (offline) { offline = false; problem = ""; }
     if (S.phase !== "loading" && S.room && room?.name !== S.room) await roomLoaded();
+    else if (room && S.room_version !== undefined && S.room_version !== room.version) await roomLoaded(true);
     if (S.phase === "running" && was?.phase !== "running") { showRun = null; if (S.target) $("target").value = S.target; }
     if (was?.phase === "running" && S.phase !== "running") listRuns();
-    controls(); sightKnown(); showViews(); status(); draw(); quest();
+    controls(); hands(); sightKnown(); showViews(); status(); draw(); quest();
     await showLog();
   } catch (e) {
     offline = true; problem = "The app is not answering. Is its console window still open?";
     status(); console.error(e);
   }
   polling = false;
-  timer = setTimeout(poll, S?.phase === "running" || S?.phase === "loading" ? 350 : 1200);
+  timer = setTimeout(poll, S?.phase === "running" || S?.phase === "loading" || S?.manual ? 350 : 1200);
 }
 
 /* ---------------------------------------------- prompt log ---------------------------------------------- */

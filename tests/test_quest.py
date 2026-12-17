@@ -15,6 +15,7 @@ import threading
 import time
 from pathlib import Path
 
+import av
 import numpy as np
 from PIL import Image
 
@@ -24,6 +25,7 @@ import app
 from quest import lan
 from quest.link import QuestLink
 from quest.observer import controls
+from robot import arm as robot_arm
 from robot.mujoco_sim import scenes_dir
 from tests.test_app import call, scripted_session, wait
 
@@ -33,8 +35,10 @@ KEEP = os.getenv("QUEST_PICTURES")                    # a folder for the picture
 class Goggles:
     """Asks for pictures the way the headset does. The head stands at `at` (its own room: x right, y up, z back)."""
 
-    def __init__(self, frame):
+    def __init__(self, frame, film=True):
         self.frame, self.ticket, self.head = frame, None, {}
+        self.film = av.CodecContext.create("h264", "r") if film else None
+        self.whole = True
         self.pick = self.stop = 0
         self.aim = None
 
@@ -43,11 +47,19 @@ class Goggles:
         if view == "god":
             req["observer"] = {"pose": [0, 1.6, 0, 1, 0, 0, 0, 1, 0], "ipd": 0.064, "extent": 1.4, "pick": self.pick,
                                "stop": self.stop, "reset": 1, **({"aim": self.aim} if self.aim else {})}
+        if self.film:
+            req.update(film="h264", whole=self.whole)
         raw = self.frame(req)
         n = int.from_bytes(raw[:4], "big")
         self.head, at, self.pics = json.loads(raw[4:4 + n]), 4 + n, []
-        for size in self.head["sizes"]:
-            self.pics.append(np.asarray(Image.open(io.BytesIO(raw[at:at + size]))))
+        for k, size in enumerate(self.head["sizes"]):
+            if self.head.get("film") and k == 0:      # both eyes side by side; each picture needs the one before
+                got = self.film.decode(av.Packet(raw[at:at + size]))
+                assert len(got) == 1, "a picture was held back"
+                self.pics += np.hsplit(got[0].to_ndarray(format="rgb24"), 2)
+                self.whole = False
+            else:
+                self.pics.append(np.asarray(Image.open(io.BytesIO(raw[at:at + size]))))
             at += size
         assert at == len(raw)
         self.ticket = self.head["ticket"]
@@ -94,7 +106,7 @@ def test_look_point_and_pick_up(base, s):
     head = g.look()
     keep("pointing", g.pics)
     print("    pointing at:", head["hover"], head["task"])
-    assert head["hover"] == {"name": "mug", "ok": True}
+    assert head["hover"]["name"] == "mug" and head["hover"]["ok"]
     assert 0.3 < head["reach"] < 6
     g.pick += 1
     g.look()
@@ -121,42 +133,279 @@ def test_look_point_and_pick_up(base, s):
     g.look()
     wait(base, "running", 5)
     st = wait(base, "ready", 60)
-    assert st["holding"] is None and not s.c.held({"Mug"}) and s.quest.headset.hands.folded()
+    assert st["holding"] is None and not s.c.held({"Mug"}) and s.manual().folded()
     assert s.c.objects and next(o for o in s.c.objects if o["type"] == "Mug")["pos"][2] > 0.6, "it fell"
+
+
+def test_xray(base, s):
+    """Button B: the room dimmed, and over it what the robot believes as a 3D model (gui/belief.py), after the grab above."""
+    g = Goggles(s.quest.headset.frame)
+    g.look()
+    plain = g.look()["depth"], [p.copy() for p in g.pics]
+    for _ in range(3):
+        head = g.look(depth=True)
+    keep("xray", g.pics)
+    assert not plain[0] and head["depth"] and head["depth_title"] == "ROBOT'S DEPTH" and len(g.pics) == 3, head
+    version, model = s.belief.scene()
+    places, pose = model["places"], s.belief.pose
+    print(f"    its model: {len(places)} corners, {len(model['triangles']) // 3} triangles from {s.belief.sightings} "
+          f"depth pictures; it thinks it is {100 * math.dist((pose.x, pose.z), (s.c.x, s.c.z)):.0f} cm from where it is")
+    assert len(places) > 1000 and np.mean((places[:, 2] > -0.15) & (places[:, 2] < 2.8)) > 0.95
+    assert math.dist((pose.x, pose.z), (s.c.x, s.c.z)) < 0.3
+    eye, was = g.pics[0].astype(int), plain[1][0].astype(int)
+    vivid = (eye.max(2) - eye.min(2) > 120).mean()
+    print(f"    brightness {was.mean():.0f} -> {eye.mean():.0f}; {vivid:.0%} of the picture is its model")
+    assert vivid > 0.05
+    assert not g.look()["depth"]
+
+
+def test_grab_after_leaving_the_arm_out(base, s):
+    """Somebody steers, reaches out, hands back with the arm still out, and points: it folds and gets on with it. (It
+    broke off at once: folding asked the map, which had no picture in it yet.)"""
+    s.take_over(True)
+    for k in range(25):
+        s.steer({"arm": {"mode": "nudge", "epoch": 7, "preset": "ready" if k == 0 else None, "move": [0, 0.6, 0.3, 0, 0, 0]}})
+        time.sleep(0.05)
+    assert not s.manual().folded()
+    s.take_over(False)
+    mug = next(o for o in s.c.objects if o["type"] == "Mug")
+    s.ask_grab(mug["id"])
+    wait(base, "running", 5)
+    st = wait(base, "ready", 240)
+    print("    with the arm left out:", st["outcome"]["title"], "-", st["outcome"]["detail"])
+    assert st["outcome"]["title"] != "The run broke off" and s.manual().folded() or st["holding"], st["outcome"]
+    if st["holding"]:
+        s.ask_put_back()
+        wait(base, "running", 5)
+        wait(base, "ready", 120)
+
+
+def test_film_starts_anew_when_asked(base, s):
+    """A headset that has lost a picture asks for one that stands alone; an old one without H.264 still gets JPEGs."""
+    g = Goggles(s.quest.headset.frame)
+    g.look()
+    assert g.head["film"] == "whole"
+    first = g.head["sizes"][0]
+    g.look()
+    assert g.head["film"] == "next" and g.head["sizes"][0] < first / 2
+    before = g.pics[0]
+    g.film, g.whole = av.CodecContext.create("h264", "r"), True
+    g.look()
+    assert g.head["film"] == "whole" and np.abs(g.pics[0].astype(int) - before).mean() < 3
+    old = Goggles(s.quest.headset.frame, film=False)
+    time.sleep(1.6)
+    old.look()
+    assert old.head["film"] is None and np.abs(old.pics[0].astype(int) - before).mean() < 3
+    time.sleep(1.6)
 
 
 def test_steering_needs_a_fresh_picture(base, s):
     g, c = Goggles(s.quest.headset.frame), s.c
     g.look("eyes")
+    try:
+        g.look("eyes", turn=1.0)
+        raise AssertionError("it moved without anybody taking over")
+    except ValueError:
+        pass
+    g.look("eyes", manual=True)
     before = c.yaw
-    for _ in range(5):
-        g.look("eyes", held=True, turn=1.0)
-    assert 1 < abs((c.yaw - before + 180) % 360 - 180) < 60
+    for _ in range(8):
+        g.look("eyes", manual=True, turn=1.0)
+    assert 1 < abs((c.yaw - before + 180) % 360 - 180) < 70
     assert abs(s.snapshot()["robot"][2] - c.yaw) < 1e-6           # and the screen knows
+    for _ in range(15):
+        g.look("eyes", manual=True)
     before, g.ticket = c.yaw, "old"
-    g.look("eyes", held=True, turn=1.0)
-    assert c.yaw == before
+    g.look("eyes", manual=True, turn=1.0)
+    assert abs(c.yaw - before) < 0.1
     g.look("eyes", depth=True)
     g.look("eyes", depth=True)
-    assert len(g.pics) == 3 and g.pics[2].shape[:2] == (256, 256)
+    assert len(g.pics) == 3 and g.pics[2].shape[:2] == (256, 256) and not s.snapshot()["manual"]
 
 
-def test_arm_by_hand(base, s):
-    g = Goggles(s.quest.headset.frame)
-    g.look("outside")
-    g.look("outside", held=True, arm={"mode": "joints", "epoch": 1, "axes": [0] * 6, "preset": "ready"})
+def _arm(epoch, **kw):
+    return {"mode": "hand", "epoch": epoch, "pose": [0.2, 1.2, -0.3, 0, 0, 0, 1, 0], **kw}
+
+
+def test_arm_and_driving_at_once(base, s):
+    """From next to the robot: reach out, then the robot's hand goes where the person's goes in the room, while it
+    drives. And back to automatic."""
+    g, c, q = Goggles(s.quest.headset.frame), s.c, s.quest.headset
+    call(base, "/api/place", {"x": s.c.x, "z": s.c.z, "yaw": s.c.yaw})
+    time.sleep(1)
+    g.look()
     for _ in range(200):
-        head = g.look("outside", held=True, arm={"mode": "joints", "epoch": 1, "axes": [0] * 6, "preset": "ready"})
-        if head["arm"]["status"] == "At ready":
+        head = g.look(manual=True, arm=_arm(1, preset="ready"))
+        if head["arm"]["status"] == "there: ready":
             break
-    assert head["arm"]["status"] == "At ready" and not head["arm"]["folded"]
-    assert g.look("outside", held=True, drive=1.0)["status"] == "blocked", "driving with the arm out"
-    g.look("outside", held=True, arm={"mode": "joints", "epoch": 2, "axes": [0] * 6, "preset": "fold"})
-    for _ in range(200):
-        head = g.look("outside", held=True, arm={"mode": "joints", "epoch": 2, "axes": [0] * 6, "preset": "fold"})
+    assert head["arm"]["status"] == "there: ready" and not head["arm"]["folded"] and "You steer" in head["task"]
+    grip = lambda: c.to_world(robot_arm.forward(c.real_arm()["q"])["grip"])
+    g.look(manual=True, arm=_arm(2))
+    start, world = grip(), q.viewer.world
+    for k in range(1, 21):                            # 10 cm to the right as the person stands, 4 cm up
+        a = _arm(2)
+        a["pose"][0] += 0.005 * k
+        a["pose"][1] += 0.002 * k
+        g.look(manual=True, arm=a)
+    for _ in range(6):
+        g.look(manual=True, arm=a)
+    moved, wish = grip() - start, world @ np.array([0.10, 0.04, 0.0])
+    print("    hand moved", moved.round(3), "wanted", wish.round(3))
+    assert np.linalg.norm(moved - wish) < 0.025
+    at, gap = (c.x, c.z, c.yaw), c.arm()["open"]
+    for _ in range(25):
+        head = g.look(manual=True, turn=-0.6, arm={**a, "jaw": 1})
+    assert abs((c.yaw - at[2] + 180) % 360 - 180) > 5 and c.arm()["open"] > gap + 0.02, "both at once"
+    for _ in range(250):
+        head = g.look(manual=True, arm=_arm(3, preset="fold", jaw=-1))
         if head["arm"]["folded"]:
             break
     assert head["arm"]["folded"]
+    for _ in range(250):                              # straight on: it stops at the furniture, and never inside it
+        g.look(manual=True, drive=1.0)
+        assert c._clear(c.x, c.z)
+    assert "in the way" in g.look(manual=True, drive=1.0)["status"]
+    g.look()
+    assert not s.snapshot()["manual"]
+
+
+def test_taking_over_in_the_middle_and_handing_back(base, s):
+    g, c = Goggles(s.quest.headset.frame), s.c
+    s.ask_place(*s.room_start)
+    time.sleep(1.5)
+    mug = next(o for o in c.objects if o["type"] == "Mug")
+    s.ask_grab(mug["id"])
+    t0 = time.time()
+    while time.time() - t0 < 12:
+        g.look()
+    assert g.head["live"]
+    while g.look(manual=True)["live"]:                # taken over: it stops
+        assert time.time() - t0 < 40
+    assert s.snapshot()["waits"] == "mug" and "then on with the mug" in g.head["task"]
+    yaw = c.yaw
+    for _ in range(25):
+        g.look(manual=True, turn=1.0)
+    assert abs((c.yaw - yaw + 180) % 360 - 180) > 10
+    assert call(base, "/api/run", {"target": "Mug", "goal": "identify", "start": [0, 0, 0]})[0] == 400
+    for _ in range(15):
+        g.look(manual=True)
+    g.look()                                          # handed back: on with the mug, from here
+    t0 = time.time()
+    while s.snapshot()["phase"] != "running":
+        g.look()
+        assert time.time() - t0 < 10
+    while s.snapshot()["phase"] == "running":
+        g.look()
+        assert time.time() - t0 < 240
+    print("    after handing back:", s.snapshot()["outcome"]["title"])
+    assert s.snapshot()["outcome"]["ok"] and s.snapshot()["holding"] == "mug"
+    s.ask_put_back()
+    wait(base, "ready", 60)
+
+
+def test_keyboard(base, s):
+    """The app's own way of steering, without a headset."""
+    assert call(base, "/api/steer", {"drive": 1})[1] == {"ok": False}
+    assert call(base, "/api/manual", {"on": True})[0] == 200
+    yaw, t0 = s.c.yaw, time.time()
+    while time.time() - t0 < 1.0:
+        code, r = call(base, "/api/steer", {"turn": 1, "arm": {"mode": "nudge", "move": [0, 0, 0, 0, 0, 0], "jaw": 1}})
+        assert code == 200 and r["ok"]
+        time.sleep(0.04)
+    assert 25 < abs((s.c.yaw - yaw + 180) % 360 - 180) < 80 and r["arm"]["gap"] > 50
+    assert call(base, "/api/steer", {"drive": 7})[0] == 400
+    call(base, "/api/manual", {"on": False})
+
+
+def test_rearranging(base, s):
+    """Put a chair in the robot's way, open a door; with the app, with the headset, and while it works."""
+    c, room = s.c, call(base, "/api/room")[1]
+    chair = next(m for m in room["movables"] if m["type"] == "Chair")
+    door = next(m for m in room["movables"] if m["type"] == "Fridge")
+    a = math.radians(c.yaw)
+    x, z = c.x + 0.9 * math.sin(a), c.z + 0.9 * math.cos(a)
+    assert call(base, "/api/rearrange", {"id": chair["id"], "x": x, "z": z})[1]["says"] == "done"
+    assert not c._clear(x, z), "the chair is in the way now"
+    assert call(base, "/api/room")[1]["version"] == room["version"] + 1
+    assert call(base, "/api/rearrange", {"id": chair["id"], "x": c.x, "z": c.z})[1]["says"] == "the robot is in the way"
+    assert call(base, "/api/rearrange", {"id": door["id"], "x": 0, "z": 0})[0] == 400
+    q = c.d.qpos.copy()
+    assert call(base, "/api/rearrange", {"id": door["id"], "open": True})[1]["says"] == "done"
+    assert (np.abs(c.d.qpos - q) > 0.1).any()
+    call(base, "/api/place", {"x": c.x, "z": c.z, "yaw": c.yaw})
+    time.sleep(1.5)
+    assert not c._clear(x, z), "a new start keeps the room as it was rearranged"
+    # with the headset: point at the chair, hold the grip, swing the beam, let go
+    g, h = Goggles(s.quest.headset.frame), s.quest.headset
+    o = next(o for o in c.objects if o["id"] == chair["id"])
+    h.viewer = None
+    g.look()
+    spot = min(c._free_cells(), key=lambda p: abs(math.dist((p[0] * .1, p[1] * .1), o["pos"][:2]) - 1.5))
+    h.viewer.point = np.array(spot) * 0.1
+    h.viewer.offset = math.atan2(*(o["pos"][:2] - h.viewer.point))
+    g.point_at(h.viewer, o["pos"] + [0, 0, 0.2])
+    head = g.look()
+    assert head["hover"]["kind"] == "move" and "Hold the grip" in head["task"], head
+    was = o["pos"].copy()
+    for k in range(12):
+        g.point_at(h.viewer, was + [0.03 * k, 0.03 * k, 0.2])
+        req_hold(g, True)
+    req_hold(g, False)
+    moved = math.dist(next(o for o in c.objects if o["id"] == chair["id"])["pos"][:2], was[:2])
+    print(f"    the headset carried the chair {moved:.2f} m")
+    assert moved > 0.15
+    # while it works: a door opens in front of it
+    s.ask_place(*s.room_start)
+    time.sleep(1.5)
+    s.ask_run("Mug", "identify", list(s.room_start), 2)
+    time.sleep(3)
+    other = next(m for m in room["movables"] if m["kind"] == "open" and m["id"] != door["id"])
+    says = call(base, "/api/rearrange", {"id": other["id"], "open": True})[1]["says"]
+    assert "between two of the robot's steps" in says, says
+    wait(base, "ready", 300)
+    assert c.changes >= 4 and not c.later
+
+
+def req_hold(g, hold):
+    """One picture with the right grip held or not."""
+    keep = g.look
+    req = {"client": "test", "view": "god", "ticket": g.ticket, "data": True,
+           "observer": {"pose": [0, 1.6, 0, 1, 0, 0, 0, 1, 0], "ipd": 0.064, "extent": 1.4, "pick": g.pick, "stop": g.stop,
+                        "reset": 1, "hold": hold, **({"aim": g.aim} if g.aim else {})}}
+    if g.film:
+        req.update(film="h264", whole=g.whole)
+    raw = g.frame(req)
+    n = int.from_bytes(raw[:4], "big")
+    g.head = json.loads(raw[4:4 + n])
+    g.ticket = g.head["ticket"]
+    if g.film and g.head.get("film"):
+        g.film.decode(av.Packet(raw[4 + n:4 + n + g.head["sizes"][0]]))
+        g.whole = False
+    del keep
+
+
+def test_switching_on_twice_leaves_nothing_behind(base, s):
+    """An old bridge is told to end, and a room that was still loading for an old headset is let go of."""
+    from quest.headset import Headset
+    made = []
+
+    class Slow:
+        def __init__(self, *_):
+            made.append(self)
+            self.stopped = False
+            time.sleep(0.5)
+
+        def stop(self):
+            self.stopped = True
+    h = Headset(s, mirror=Slow)
+    t = threading.Thread(target=h.prepare)
+    t.start()
+    time.sleep(0.2)
+    h.close()
+    t.join()
+    assert len(made) == 1 and made[0].stopped and h.mirror is None
+    assert call(base, "/quest/bridge", {"event": "state", "id": "of an old one"})[1] == {"end": True}
+    assert "end" not in call(base, "/quest/bridge", {"event": "state", "id": s.quest.id})[1]
 
 
 def test_over_the_bridge(base, s):
@@ -233,6 +482,7 @@ if __name__ == "__main__":
         base = f"http://localhost:{server.server_port}"
         call(base, "/api/load", {"room": "FloorPlan10"})
         wait(base, "ready")
+        s.room_start = s.c.x, s.c.z, s.c.yaw
         s.quest = QuestLink(s, bridge=False)
         while not s.quest.state()["phase"] == "waiting":
             assert s.quest.error is None, s.quest.error

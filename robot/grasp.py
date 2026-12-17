@@ -131,9 +131,46 @@ class Grabber:
         turn = (math.degrees(math.atan2(point[0] - x, point[1] - y)) - yaw + 180) % 360 - 180
         self._turn(turn, tolerance)
 
+    SWEEP = 0.035                                     # metres the arm must stay from everything when the body carries it
+    SWEEP_MOST = 70.0                                 # degrees: for more than this it is folded anyway
+
+    def _arm_may_stay_out(self, turn=0.0, ahead=0.0) -> bool:
+        """The body is about to turn (degrees) or drive (metres) a little. Does the arm stay clear of everything on the
+        way as it is, or lifted a bit? (Folding it and stretching it out again takes several seconds.) If so, it is
+        ready for that now. Only where the 3D map is good, and through nothing it has not looked at."""
+        if self.space is None or self.thing is None or not any(v[5] is not None for v in self.views) \
+                or self._away() > 1.1 or abs(turn) > self.SWEEP_MOST or self.lifted is not None:
+            return False
+        now, (x, y, yaw) = self.c.arm(), self._at()
+        if np.abs(now["q"] - arm.STOWED).max() < 0.05:
+            return True
+        a = math.radians(yaw)
+        steps = np.linspace(0, 1, max(2, int(max(abs(turn) / 3, abs(ahead) / 0.02)) + 1))
+        ats = [(x + ahead * u * math.sin(a), y + ahead * u * math.cos(a), yaw + turn * u) for u in steps]
+        self.space.guard = self._body_of_it(1.0)
+        try:
+            for up in (0.0, 0.08, 0.16):
+                q = now["q"].copy()
+                q[0] = min(q[0] + up, arm.HIGH[0])
+                lift = np.linspace(now["q"], q, 6)
+                balls = arm.balls(q, now["open"])[0]
+                if min(float(room(self.space, q, at, now["open"])) for at in ats) < self.SWEEP or \
+                        max(float(self.space.unseen(to_map(balls, at)).mean()) for at in ats) > 0.1 or \
+                        float(room(self.space, lift, ats[0], now["open"]).min()) < 0.5 * self.SWEEP:
+                    continue
+                if up:
+                    path, times = motion.timed(np.array([now["q"], q]))
+                    if self._run(path, times, "lifting the arm clear to turn", seconds=0.1, give=0.6)["stopped"] is not None:
+                        return False
+                return True
+            return False
+        finally:
+            self.space.guard = None
+
     def _turn(self, turn, tolerance=0.5) -> None:
         if abs(turn) > tolerance:
-            self._stow()                              # never swing a stretched-out arm round with the body
+            if not self._arm_may_stay_out(turn=turn):
+                self._stow()                          # never sweep the counter with it
             self.recorder.step(self.c, "RotateRight" if turn > 0 else "RotateLeft", degrees=abs(turn))
 
     # --- moving the arm ----------------------------------------------------------------------
@@ -667,7 +704,13 @@ class Grabber:
                            margin=margin, blind=blind)
             if len(found.options) >= 2:
                 break
-        self.dbg["spots"] = [[x, y, v] for (x, y), v in found.spots.items()]
+        # For the person watching: does it know the floor there, or only nothing that speaks against it?
+        free, detail = grid.prob() < self.follower.planner.free_thresh, self.follower.planner.detail
+
+        def seen(x, y):
+            col, row = grid.world_to_cell(x, y)
+            return bool(free[row, col] or (detail is not None and detail[0][row, col]))
+        self.dbg["spots"] = [[x, y, "guess" if v == "good" and not seen(x, y) else v] for (x, y), v in found.spots.items()]
         return found
 
     def _go(self, at) -> None:
@@ -737,6 +780,7 @@ class Grabber:
         returns the ways to take hold of the thing from there."""
         x, y, yaw = self._at()
         ahead = math.degrees(math.atan2(self.thing.p[0] - x, self.thing.p[1] - y))
+        now = (yaw - ahead + 180) % 360 - 180         # how it stands already: best if that will do
         g = grasps(self.thing)
         for shadows, margin, blind, _, _ in CARE[:5]:
             self.space.strict(shadows)
@@ -745,12 +789,12 @@ class Grabber:
                 sx, sy = x + step * math.sin(math.radians(ahead)), y + step * math.cos(math.radians(ahead))
                 if math.dist((sx, sy), self.thing.p[:2]) < 0.28:
                     continue
-                for turn in (0.0, 30.0, -30.0, 60.0, -60.0):
+                for turn in ((now,) if abs(now) < 70 else ()) + (0.0, 30.0, -30.0, 60.0, -60.0):
                     found = ways(self.space, self.thing, g, (sx, sy, (ahead + turn) % 360), most=12,
                                  margin=margin, blind=blind)
                     if found:
                         cost = found[0].cost + 0.8 * abs(step) + 0.002 * abs(turn) + 0.1 * (len(found) < 4) \
-                            + 0.15 * bool(step or turn)
+                            + 0.15 * bool(step or turn != now)
                         if best is None or cost < best[0]:
                             best = (cost, step, turn)
                 if best and step == 0.0 and best[0] < 0.4:
@@ -758,7 +802,7 @@ class Grabber:
             if best is None:
                 continue
             _, step, turn = best
-            if step:
+            if step:                                  # (along the line to the thing: forwards, or straight back)
                 self._turn_to(self.thing.p)
                 self._creep(step)
             x, y, yaw = self._at()
@@ -774,7 +818,8 @@ class Grabber:
         return []
 
     def _creep(self, distance: float) -> None:
-        self._stow()
+        if not self._arm_may_stay_out(ahead=distance):
+            self._stow()
         n = max(1, round(abs(distance) / 0.04))
         for _ in range(n):
             e = self.recorder.step(self.c, "MoveAhead" if distance > 0 else "MoveBack", moveMagnitude=abs(distance) / n)
@@ -938,9 +983,16 @@ class Grabber:
                 self._measure(max(t.distance - t.slack, 0.2), t.distance + t.slack)
                 self._know()
                 continue
-            self._turn_to(self.thing.p)
             t = self.target
             at_once, sure = self.by_head < 1.7, False  # (known well enough to look at it from right above?)
+            # Turned the way it will have to stand for the grab, as far as is known now: then it need not turn again
+            # after looking. The arm's shoulder is on one side, so that is often not straight at the thing.
+            aside = 0.0
+            if at_once:
+                straight = math.degrees(math.atan2(self.thing.p[0] - best.at[0], self.thing.p[1] - best.at[1]))
+                aside = (best.at[2] - straight + 180) % 360 - 180
+            x, y, yaw = self._at()
+            self._turn((math.degrees(math.atan2(self.thing.p[0] - x, self.thing.p[1] - y)) + aside - yaw + 180) % 360 - 180)
             if at_once:
                 t.slack = 0.05
                 self._know()
@@ -1217,6 +1269,14 @@ class Grabber:
         """Set down what the hand holds, where it was, and fold the arm."""
         self._put_back()
         self.lifted = None
+        # It may not stand quite where it stood before (once 12 cm off), and the map knows it only there: so first straight
+        # up, clear of what stands on the counter, then fold. (Folded at once, the arm swept a mug a metre along.)
+        q = self.c.arm()["q"]
+        up = q.copy()
+        up[0] = min(q[0] + 0.18, arm.HIGH[0])
+        if up[0] > q[0] + 0.02:
+            path, times = motion.timed(np.array([q, up]), 0.5)
+            self._run(path, times, "lifting the hand clear", seconds=0.1, give=0.6)
         self._stow()
 
     def step_back(self) -> bool:

@@ -3,7 +3,7 @@
   look      walk around in the room, or look through the robot's cameras
   point     the trigger says WHICH thing; how to get there and pick it up is the robot's business (robot/drills.py:
             grab). What GPT does with a box, the person does here by pointing.
-  steer     while the robot has nothing to do: drive it, or move its arm by hand
+  steer     take over at any time: drive and move the arm together (robot/manual.py), then hand back
 
 The headset asks for each picture (`frame`, one JSON in, one packet of JPEGs out) and says in the same breath what its
 controllers do. A movement counts only with the ticket of the picture before it: what can no longer be seen can't be
@@ -24,15 +24,14 @@ import cv2
 import numpy as np
 
 from gui.live import SIZE
-from quest.manipulator import Manipulator
-from quest.manipulator import parse as parse_arm
 from quest.observer import Observer, controls, in_sight, pointed_at
 from quest.render import PROFILES, Mirror
 from robot import arm, stereo
+from robot.manual import parse as parse_arm
 
 VIEWS = ("eyes", "gripper", "outside", "overhead", "god")         # ("god": walking around in the room)
 FRESH = 0.35                                          # s; a ticket older than this moves nothing
-GREEN, GREY, ORANGE, PINK, WHITE = (66, 228, 160), (150, 165, 180), (255, 170, 60), (255, 70, 170), (240, 246, 252)
+GREEN, GREY, ORANGE, PINK, WHITE, BLUE = (66, 228, 160), (150, 165, 180), (255, 170, 60), (255, 70, 170), (240, 246, 252), (90, 170, 255)
 
 
 def words(kind: str) -> str:
@@ -58,29 +57,40 @@ class Headset:
         self.session, self.profile, self.make_mirror = session, profile, mirror
         self.lock = threading.Lock()
         self.mirror = self.room = None
-        self.viewer = self.hands = None
-        self.owner = self.ticket = self.view = None
+        self.viewer = None
+        self.manual = False                           # whether this headset has taken over
+        self.dragging = None                          # (id, how far along the beam, when last moved)
+        self.said = None                              # (what rearranging said, when)
+        self.owner = self.view = None
+        self.tickets: list = []                       # the last two pictures' (a movement needs one of them)
+        self.turn, self.line, self.next = threading.Condition(), None, 0
         self.sent = self.last = 0.0
         self.serials = None                           # (pick, stop) as last seen
         self.depth, self.worker, self.due = None, ThreadPoolExecutor(max_workers=1, thread_name_prefix="depth"), 0.0
         self.pending = None
         self.packet = None                            # the last one, to show while a room loads
-        self.loading = False
+        self.loading = self.closed = False
+        self.preparing = threading.Lock()
         self.times: list = []
-        self.window = ThreadPoolExecutor(max_workers=1, thread_name_prefix="window")
-        self.shown = None
+        self.told = 0.0                               # when the app's window last got a picture
+        self.film = None                              # the headset that gets H.264 pictures, each needing the one before
 
     # --- keeping up with the app -----------------------------------------------------------------
     def prepare(self) -> None:
         """Load the room that is open in the app (takes some seconds)."""
-        room = self.session.snapshot()["room"]
-        if room is None or room == self.room:
-            return
-        if self.mirror is None:
-            self.mirror = self.make_mirror(room, self.profile)
-        else:
-            self.mirror.reset(room)
-        self.room, self.viewer = room, None
+        with self.preparing:
+            room = self.session.snapshot()["room"]
+            if room is None or room == self.room or self.closed:
+                return
+            if self.mirror is None:
+                mirror = self.make_mirror(room, self.profile)
+                if self.closed:                       # switched off meanwhile: leave no renderer behind
+                    mirror.stop()
+                    return
+                self.mirror = mirror
+            else:
+                self.mirror.reset(room)
+            self.room, self.viewer = room, None
 
     def _follow(self, state) -> None:
         m = self.mirror
@@ -90,30 +100,40 @@ class Headset:
         m._show()
         m._sync_objects()
 
-    def _steer(self, c, req, command, dt) -> bool:
-        """The robot is idle: the controllers move it. True if something was in the way."""
-        if self.hands is None or self.hands.c is not c:
-            self.hands = Manipulator(c)
-        moved, blocked = self.hands.step(command, dt), False
-        drive, turn, tilt = (float(req.get(k, 0)) for k in ("drive", "turn", "tilt"))
-        if dt and (drive or turn or tilt) and command is None and req.get("held") is True:
-            if not self.hands.folded():
-                return True
-            c.yaw = (c.yaw + turn * 65 * dt) % 360
-            c.horizon = min(60.0, max(-30.0, c.horizon + tilt * 45 * dt))
-            a, d = math.radians(c.yaw), drive * 0.4 * dt
-            try:
-                c.place(c.x + d * math.sin(a), c.z + d * math.cos(a), c.yaw)
-            except ValueError:
-                blocked = True
-            moved = True
-        if moved:
-            c._place_base()
+    def _steer(self, axes, command, dt, look) -> None:
+        """Somebody has taken over, and the robot is idle: the controllers move it."""
+        hands, basis = self.session.manual(), None
+        if look and self.viewer is not None and self.viewer.world is not None:
+            # Standing next to it, its hand goes where theirs goes in the room, whichever way it faces.
+            t = math.radians(self.session.c.yaw)
+            basis = np.array([[math.cos(t), -math.sin(t), 0], [math.sin(t), math.cos(t), 0], [0, 0, 1.0]]) @ self.viewer.world
+        if hands.step(dt, *axes, command, basis):
             self.session.steered()
-        return blocked
 
     # --- one picture ---------------------------------------------------------------------------------
-    def frame(self, req) -> bytes:
+    def frame(self, req, order=None) -> bytes:
+        """`order`: (line, number) of the request on the bridge; they are taken strictly in that order, as each H.264
+        picture needs the one before."""
+        if order is not None:
+            with self.turn:
+                line, n = order
+                if line != self.line:                 # a new connection counts from 0
+                    self.line, self.next = line, n
+                self.turn.wait_for(lambda: self.next >= n, 2.0)
+        done = []
+
+        def next_one():                               # as soon as this one is being drawn
+            if order is not None and not done:
+                done.append(1)
+                with self.turn:
+                    self.next = max(self.next, order[1] + 1)
+                    self.turn.notify_all()
+        try:
+            return self._frame(req, next_one)
+        finally:
+            next_one()
+
+    def _frame(self, req, next_one=lambda: None) -> bytes:
         if not isinstance(req, dict) or req.get("view") not in VIEWS:
             raise ValueError("unknown view")
         client, view = req.get("client"), req["view"]
@@ -124,28 +144,35 @@ class Headset:
             raise ValueError("bad stick position")
         look = controls(req.get("observer", {})) if view == "god" else None
         command = parse_arm(req["arm"]) if "arm" in req else None
-        if command is not None and (look or any(axes) or req.get("held") is not True):
-            raise ValueError("the arm is moved on its own")
+        manual = req.get("manual") is True
+        if not manual and (command is not None or any(axes)):
+            raise ValueError("take over first")
         with self.lock:
             now = time.monotonic()
             if self.owner and self.owner != client and now - self.sent < 1.5:
                 raise PermissionError("another headset is connected")
+            if manual != self.manual:
+                self.manual = manual
+                self.session.take_over(manual)
             s = self.session.snapshot()
             if self.loading or s["phase"] == "loading" or s["room"] != self.room or self.mirror is None:
                 return self._wait_for_room(client, s)
-            same = self.owner == client and self.ticket and req.get("ticket") == self.ticket
+            same = self.owner == client and req.get("ticket") in self.tickets
             dt = min(0.1, now - self.last) if same and now - self.sent < FRESH else 0.0
             if self.view != view:
                 dt, command = 0.0, None
-            self.last, self.ticket = now, None
-            blocked, fingers = False, None
+            if not dt:
+                axes = [0.0] * 3
+            self.last = now
+            fingers = None
             got = self.session.sim.acquire(blocking=False)                 # nobody else is moving the robot?
             try:
                 mine = got and self.session.snapshot()["phase"] == "ready"
                 if mine:
                     c = self.session.c
-                    blocked = self._steer(c, req if not look else {}, command, dt)
-                    fingers = self.hands.readings()
+                    if manual:
+                        self._steer(axes, command, dt, look)
+                    fingers = self.session.manual().readings()
                     state = self.session.live.state_of(c)
                 else:
                     state = self.session.live.now()
@@ -160,38 +187,46 @@ class Headset:
                     self.viewer = Observer(self.mirror)
                 self.viewer.update(self.mirror, look, dt)
                 marks, hover, reach = self._room_marks(s, look)
-                self._clicks(client, look, hover, s)
-            images, depth = self._pictures(view, req.get("depth") is True, marks)
+                self._clicks(client, look, None if manual else hover, s, manual)
+            # X-ray (button B): the room dimmed, and over it what the robot believes as a 3D model (gui/belief.py); the
+            # panel shows its own depth picture once it has taken one, else what its two head cameras make of the room.
+            xray = req.get("depth") is True
+            mine_depth = self.session.picture("depth") if xray and "depth" in s["pics"] else None
+            model = (self.session.belief.scene() or False) if xray else None
+            film = None
+            if req.get("film") == "h264":
+                film = "next" if self.film == client and req.get("whole") is not True else "whole"
+            self.film = client if film else None
+            job, depth = self._pictures(view, xray and mine_depth is None, marks, film, now - self.told > 0.035, model)
             self.times = [t for t in self.times if now - t < 2.0] + [now]
             q = self.mirror.real_arm()
             head = dict(
-                scene=self.room, view=view, stereo=True, live=not mine, monitor=False, arm=fingers, depth=depth,
+                scene=self.room, view=view, stereo=True, film=film, live=not mine, monitor=False, arm=fingers, depth=depth,
                 quality=PROFILES[self.profile][1], pixels=PROFILES[self.profile][0], reach=reach,
-                hover=hover and dict(name=hover["name"], ok=hover["ok"]), holding=bool(s["holding"]),
-                status="blocked" if blocked else "ready", task=self._says(s, hover), coverage=self._says(s, hover),
+                depth_title="ROBOT'S DEPTH" if mine_depth else "HEAD CAMERAS",
+                depth_note=("from its depth model" if mine_depth else "0.25 m   →   4 m+") if model else "Nothing seen yet in this job",
+                hover=hover and dict(name=hover["name"], ok=hover["ok"], kind=hover.get("kind")), holding=bool(s["holding"]),
+                status=fingers["status"] if manual and fingers else "ready", manual=manual, task=self._says(s, hover), coverage=self._says(s, hover),
                 data=dict(x=self.mirror.x, z=self.mirror.z, yaw=self.mirror.yaw, pitch=self.mirror.horizon,
                           lift=float(q["q"][0]), gap=q["open"] * 1000) if req.get("data") is True else {})
-            self._to_window(images[0])
-            return self._pack(client, view, head, images, now)
+            self.owner, self.view = client, view
+            self.tickets = (self.tickets + [secrets.token_hex(12)])[-2:]       # (two pictures may be on their way)
+            head["ticket"] = self.tickets[-1]
+            robot = [round(v, 4) for v in (self.mirror.x, self.mirror.z, self.mirror.yaw % 360)]
+            mirror = self.mirror
+        # Packed while the next one is drawn: outside the lock. (The bridge keeps the pictures in their order.)
+        next_one()
+        packed, shown = mirror.camera.finish(job)
+        if mine_depth:
+            head["depth"], depth = True, True
+        images = packed + ([mine_depth or self.depth] if depth else [])
+        if shown:                                     # the app's window shows along
+            self.told = now
+            self.session.live.guest(shown, robot)
+        return self._pack(head, images, now)
 
-    def _to_window(self, jpeg) -> None:
-        """The app's window shows along (its live view has a fixed size)."""
-        if self.shown is not None and not self.shown.done():
-            return
-        robot = [round(v, 4) for v in (self.mirror.x, self.mirror.z, self.mirror.yaw % 360)]
-
-        def show():
-            pic = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-            n = pic.shape[0]
-            w, h = SIZE
-            cut = round(n * (1 - h / w) / 2)
-            pic = cv2.resize(pic[cut:n - cut], (w, h), interpolation=cv2.INTER_AREA)
-            self.session.live.guest(cv2.imencode(".jpg", pic, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes(), robot)
-        self.shown = self.window.submit(show)
-
-    def _pack(self, client, view, head, images, began) -> bytes:
-        self.owner, self.view, self.ticket = client, view, secrets.token_hex(12)
-        head.update(ticket=self.ticket, sizes=[len(i) for i in images], host_ms=round(1000 * (time.monotonic() - began), 1))
+    def _pack(self, head, images, began) -> bytes:
+        head.update(sizes=[len(i) for i in images], host_ms=round(1000 * (time.monotonic() - began), 1))
         self.packet = head, images
         raw = json.dumps(head, allow_nan=False).encode()
         self.sent = time.monotonic()
@@ -212,20 +247,31 @@ class Headset:
             raise RuntimeError("no room is open in the app")
         time.sleep(0.1)
         head, images = self.packet
+        if head["film"]:                              # (a film can't be shown twice: only the words are new)
+            images = []
         says = f"Loading {s['room'] or 'the room'}"
-        return self._pack(client, head["view"], {**head, "live": True, "arm": None, "task": says, "coverage": says,
-                                                 "hover": None, "reach": None}, images, time.monotonic())
+        self.owner, self.tickets = client, self.tickets[-1:] + [secrets.token_hex(12)]
+        return self._pack({**head, "ticket": self.tickets[-1], "live": True, "arm": None, "task": says, "coverage": says,
+                                                 "hover": None, "reach": None, "depth": False}, images, time.monotonic())
 
     # --- pointing --------------------------------------------------------------------------------------
     def _room_marks(self, s, look):
         """What to draw into the room: what is pointed at, and what the robot has in mind."""
         marks, hover, reach = [], None, None
-        things = {t["id"] for t in (self.session.room or {}).get("targets", []) if t["can_grab"]}
+        room = self.session.room or {}
+        things = {t["id"] for t in room.get("targets", []) if t["can_grab"]}
+        kinds = {m["id"]: m["kind"] for m in room.get("movables", [])}
+        if self.dragging is not None:                 # being carried: where it will go
+            start, way = self.viewer.beam
+            at = start + way * self.dragging[1]
+            marks.append(("ring", (at[0], at[1], self.mirror.top_at(at[0], at[1], 2.4)), BLUE, 0.12))
         if self.viewer.beam is not None:
             o, at, reach = pointed_at(self.mirror, *self.viewer.beam, things)
             if o is not None:
                 can = o["id"] in things
-                hover = dict(id=o["id"], name=words(o["type"]), ok=can)
+                hover = dict(id=o["id"], name=words(o["type"]), ok=can, kind=kinds.get(o["id"]), at=at)
+                if not can and hover["kind"]:
+                    marks.append(("ring", at, BLUE, max(0.06, min(0.4, o["size"][:2].max() * 0.6))))
                 if can:
                     marks += [("ring", at, GREEN if s["phase"] == "ready" else GREY, max(0.05, o["size"].max() * 0.65)),
                               ("text", at + [0, 0, o["size"][2] / 2 + 0.10], WHITE, words(o["type"]))]
@@ -234,7 +280,8 @@ class Headset:
         if s["phase"] == "running":
             for x, z, what in s["spots"]:             # everywhere it could stand to pick the thing up
                 if in_sight(self.mirror, self.viewer.centre, (x, z, 0.02)):
-                    marks.append(("dot", (x, z, 0.02), {"good": GREEN, "tried": ORANGE}.get(what, GREY), 0.02))
+                    marks.append(("hint" if what == "guess" else "dot", (x, z, 0.02),      # (hint: floor not seen yet)
+                                  {"good": GREEN, "guess": GREEN, "tried": ORANGE}.get(what, GREY), 0.02))
             for p in s["pins"]:                       # where GPT thinks it is worth looking
                 x, z = p["at"][:2]
                 marks += [("line", [(x, z, 0.0), (x, z, 1.5)], ORANGE if p["open"] else GREY),
@@ -245,14 +292,17 @@ class Headset:
                     marks.append(("ring", o["pos"], PINK, max(0.06, o["size"].max() * 0.7)))
         return marks, hover, None if reach is None else round(reach, 3)
 
-    def _clicks(self, client, look, hover, s) -> None:
+    def _clicks(self, client, look, hover, s, manual) -> None:
         was, self.serials = self.serials, (client, look["pick"], look["stop"])
+        self._carry(look, hover)
         if was is None or was[0] != client:
             return
         try:
             if look["stop"] != was[2] and s["phase"] == "running":
                 self.session.stop()
-            elif look["pick"] != was[1] and s["phase"] == "ready":
+            elif look["pick"] != was[1] and hover and hover.get("kind") == "open" and not hover["ok"]:
+                self.said = self.session.rearrange({"id": hover["id"], "open": True}), time.monotonic()
+            elif look["pick"] != was[1] and s["phase"] == "ready" and not manual:
                 if s["holding"]:
                     self.session.ask_put_back()
                 elif hover and hover["ok"]:
@@ -260,7 +310,34 @@ class Headset:
         except ValueError:
             pass                                      # (somebody at the PC was faster)
 
+    def _carry(self, look, hover) -> None:
+        """Holding the grip on something movable carries it along the beam; letting go puts it down there."""
+        now = time.monotonic()
+        if look["hold"] and self.dragging is None and hover and hover.get("kind") == "move" and not hover["ok"] \
+                and self.viewer.beam is not None:
+            start, way = self.viewer.beam
+            self.dragging = hover["id"], float(np.linalg.norm(hover["at"] - start)), 0.0
+        if self.dragging is None:
+            return
+        oid, far, last = self.dragging
+        start, way = self.viewer.beam if self.viewer.beam is not None else (None, None)
+        if start is not None and (not look["hold"] or now - last > 0.25):   # (not more often: each one is a jump)
+            to = start + way * far
+            try:
+                self.said = self.session.rearrange({"id": oid, "x": float(to[0]), "z": float(to[1])}), now
+            except ValueError:
+                pass
+            self.dragging = oid, far, now
+        if not look["hold"]:
+            self.dragging = None
+
     def _says(self, s, hover) -> str:
+        if self.said and time.monotonic() - self.said[1] < 2 and self.said[0] not in ("done",):
+            return self.said[0].capitalize()
+        if s["manual"]:
+            after = f"then on with the {s['waits']}" if s["waits"] else "automatic again"
+            return "Stopping" if s["phase"] == "running" else \
+                f"You steer{', holding the ' + s['in_hand'] if s['in_hand'] else ''} · Press left stick: {after}"
         if s["phase"] == "running":
             doing = "Waiting for GPT" if s["waiting_for_gpt"] else (s["status"] or "starting").capitalize()
             return f"{doing} · Left grip: stop"
@@ -268,6 +345,12 @@ class Headset:
             return f"Holding the {s['holding']} · Trigger: put it back"
         if hover and hover["ok"]:
             return f"{hover['name'].capitalize()} · Trigger: pick it up"
+        if self.dragging is not None:
+            return "Let go of the grip to put it down"
+        if hover and hover.get("kind") == "move":
+            return f"{hover['name'].capitalize()} · Hold the grip: move it"
+        if hover and hover.get("kind") == "open":
+            return f"{hover['name'].capitalize()} · Trigger: open or shut"
         o = s["outcome"]
         if o and o.get("drill") == "grab" and time.time() - o.get("at", 0) < 8:
             return o["title"]
@@ -292,7 +375,8 @@ class Headset:
         aside = right * apart / 2 / np.linalg.norm(right)
         return [c.camera.rgb(np.asarray(pos) + d, fwd, up) for d in (-aside, aside)]
 
-    def _pictures(self, view, want_depth, marks):
+    def _pictures(self, view, want_depth, marks, film, window, xray=None):
+        """Draws now: (ticket for camera.finish, whether a depth picture comes along)."""
         c, pair = self.mirror, None
         if want_depth and self.pending is None and time.monotonic() >= self.due:
             pair = "main" if view == "eyes" else "extra"
@@ -301,15 +385,13 @@ class Headset:
             shots = self._shots(view) + (self._shots("eyes") if pair == "extra" else [])
         finally:
             c.camera.collecting = False
-        images, small = c.camera.batch(shots, pair, marks)
+        job, small = c.camera.start(shots, pair, marks, film, SIZE if window else None, xray)
         if small is not None:
             self.due = time.monotonic() + 0.15        # (never more than one at a time)
             self.pending = self.worker.submit(depth_image, *small, c.HEAD_PAIR)
         if self.pending is not None and (self.depth is None or self.pending.done()):
             self.depth, self.pending = self.pending.result(), None
-        if want_depth:
-            images = [*images, self.depth]
-        return images, want_depth
+        return job, want_depth
 
     def rate(self) -> dict | None:
         """Pictures per second, if a headset is looking."""
@@ -319,8 +401,8 @@ class Headset:
         return dict(fps=round(sum(now - t < 2.0 for t in self.times) / 2))
 
     def close(self) -> None:
+        self.closed = True
         with self.lock:
             self.worker.shutdown(wait=False)
-            self.window.shutdown(wait=False)
             if self.mirror is not None:
                 self.mirror.stop()

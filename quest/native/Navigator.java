@@ -23,7 +23,9 @@ public final class Navigator extends Activity {
     private volatile Input input;
     private final AtomicReference<Frame> pending = new AtomicReference<>();
     private final ArrayBlockingQueue<Frame> reusable = new ArrayBlockingQueue<>(3);
-    private final ArrayBlockingQueue<Packet> latest = new ArrayBlockingQueue<>(1);
+    private final ArrayBlockingQueue<Packet> latest = new ArrayBlockingQueue<>(6);
+    private volatile Film<Frame> film;                // set by the native side once it can draw
+    private volatile boolean needWhole=true;          // the next H.264 picture must stand alone
     private final ExecutorService rightEye = Executors.newSingleThreadExecutor();
     private volatile String shownHUD="";
     private volatile long lastShown, lastFresh;
@@ -44,6 +46,13 @@ public final class Navigator extends Activity {
     // For the native side: how far the pointing beam goes, and whether it is on something to pick up.
     private volatile float reach;
     private volatile boolean hoverGood;
+    private volatile boolean holding;
+    // The signs beside the buttons, for the native side: a picture of all ten when they change, and which ones to show.
+    private Bitmap tagUpdate;
+    private int tagMask;
+    private String tagsDrawn="";
+    private boolean previousGrip;
+    private long connectedAt;
     private boolean depth, data, snapped, released, settings, adjusting;
     private volatile boolean readOnly, hasArm;
     private final ArmControls armControls=new ArmControls();
@@ -54,8 +63,11 @@ public final class Navigator extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        hudDistance=getPreferences(0).getFloat("distance",2.4f);
+        hudDistance=getPreferences(0).getFloat("far",4f);       // (metres; nearer it seemed to hang at the feet)
         hudScale=getPreferences(0).getFloat("scale",1f);
+        fitUp=getPreferences(0).getFloat("fitUp",FIT_UP);
+        fitForward=getPreferences(0).getFloat("fitForward",FIT_FORWARD);
+        fitTilt=getPreferences(0).getFloat("fitTilt",FIT_TILT);
         seed = getPreferences(0).getString("identity", null);
         if (seed == null) {
             seed = UUID.randomUUID().toString();
@@ -97,41 +109,38 @@ public final class Navigator extends Activity {
         boolean depth, data, held;
         float[] state;
         long time;
-        JSONObject request(String client, String ticket) throws JSONException {
+        JSONObject request(String client, String ticket, boolean whole) throws JSONException {
             JSONObject q = new JSONObject().put("client",client).put("ticket",ticket).put("view",VIEWS[view])
-                    .put("depth",depth).put("data",data);
+                    .put("depth",depth).put("data",data).put("film","h264");
+            if (whole) q.put("whole",true);
             if (view == 4) {
                 JSONArray pose = new JSONArray();
                 for (int i=7;i<16;i++) pose.put((double)state[i]);
                 JSONObject observer=new JSONObject().put("pose",pose).put("ipd",state[16]).put("extent",state[21])
-                    .put("side",axis(state[2])).put("forward",axis(state[3]))
-                    .put("snap",snap).put("reset",reset).put("pick",pick).put("stop",stop);
+                    .put("side",mode==ArmControls.HAND ? 0 : axis(state[2]))
+                    .put("forward",axis(state[mode==ArmControls.HAND ? 5 : 3]))     // (then the right stick walks)
+                    .put("snap",snap).put("reset",reset).put("pick",pick).put("stop",stop)
+                    .put("hold",mode!=ArmControls.HAND && state[22]>.55f);
                 if (state[34]!=0 || state[35]!=0 || state[36]!=0) {
                     JSONArray aim=new JSONArray();
                     for (int i=31;i<37;i++) aim.put((double)state[i]);
                     observer.put("aim",aim);
                 }
                 q.put("observer",observer);
-            } else if (mode!=ArmControls.DRIVE && held && ticket!=null) {
-                int buttons=(int)state[1];
-                boolean hand=mode==ArmControls.HAND, modifier=(buttons&16)!=0;
-                JSONObject a=new JSONObject().put("mode",hand?"hand":"joints").put("epoch",epoch)
-                        .put("jaw",axis(state[23])-axis(state[6])).put("slow",hand && modifier);
+            }
+            if (mode!=ArmControls.HAND) return q;
+            // Taken over: the left stick drives, and while the right grip is held the robot's hand follows this one.
+            int buttons=(int)state[1];
+            q.put("manual",true).put("turn",axis(state[2])).put("drive",axis(state[3])).put("tilt",view==4 ? 0 : -axis(state[5]));
+            if (held) {
+                JSONObject a=new JSONObject().put("mode","hand").put("epoch",epoch)
+                        .put("jaw",axis(state[23])-axis(state[6])).put("slow",(buttons&16)!=0);
                 if ((buttons&3)==1) a.put("preset","ready");
                 if ((buttons&3)==2) a.put("preset","fold");
                 JSONArray values=new JSONArray();
-                if (hand) {
-                    for (int k=24;k<=30;k++) values.put((double)state[k]);
-                    values.put(Math.atan2(-state[12],state[10]));
-                    a.put("pose",values);
-                } else {
-                    for (double x:ArmControls.joints(state,modifier)) values.put(x);
-                    a.put("axes",values);
-                }
-                q.put("arm",a).put("held",true);
-            } else if (held && ticket != null) {
-                q.put("held",true).put("turn",axis(state[2])).put("drive",axis(state[3]))
-                    .put("tilt",-axis(state[5]));
+                for (int k=24;k<=30;k++) values.put((double)state[k]);
+                values.put(Math.atan2(-state[12],state[10]));
+                q.put("arm",a.put("pose",values));
             }
             return q;
         }
@@ -140,20 +149,92 @@ public final class Navigator extends Activity {
         return ArmControls.axis(x);
     }
 
+    private void filmTexture(int name) { film=new Film<>(name); }   // (called by the native side, on its thread)
+
+    private Bitmap picture(String name) throws IOException {        // (called by the native side)
+        BitmapFactory.Options o=new BitmapFactory.Options();
+        o.inScaled=false;
+        o.inPreferredConfig=Bitmap.Config.ARGB_8888;
+        try (InputStream in=getAssets().open(name)) { return BitmapFactory.decodeStream(in,null,o); }
+    }
+
+    // What every button does right now: left trigger, grip, stick, X, Y, then right trigger, grip, stick, A, B.
+    private String[] tags() {
+        if (settings) return new String[]{"","","","","", "","","Distance, size","Standard",""};
+        if (!connected) return new String[]{"","","","X + Y: other PC","", "","","","",""};
+        String y=view==4 ? "Go to the robot" : "Centre the screen", next=view==4 ? "Robot's cameras" : "Next camera";
+        if (armControls.mode==ArmControls.HAND) {
+            if (readOnly) return new String[]{"","","Press: automatic","Numbers",y, "","","","",""};          // (still stopping)
+            boolean grip=previousGrip;
+            return new String[]{"Open fingers","Slower","Drive. Press: automatic","Numbers",y,
+                    "Close fingers",grip ? "Arm follows you" : "Hold: arm follows you",view==4 ? "Turn, walk" : "Tilt the head",
+                    grip ? "Reach out" : next,grip ? "Fold the arm" : depth ? "X-ray off" : "X-ray: what it believes"};
+        }
+        if (view==4) return new String[]{"",readOnly ? "Stop the robot" : "","Walk. Press: take over","Numbers",y,
+                holding && !readOnly ? "Put it back" : "Pick up, open, shut","Hold: move it","Turn",next,depth ? "X-ray off" : "X-ray: what it believes"};
+        return new String[]{"","","Press: take over","Numbers",y, "","","",next,depth ? "X-ray off" : "X-ray: what it believes"};
+    }
+    private void drawTags() {
+        tagUpdate=null;
+        String[] words=tags();
+        String all=String.join("|",words);
+        if (all.equals(tagsDrawn)) return;
+        tagsDrawn=all;
+        Bitmap b=Bitmap.createBitmap(1024,480,Bitmap.Config.ARGB_8888);
+        Canvas c=new Canvas(b);
+        Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        p.setTextAlign(Paint.Align.CENTER);
+        tagMask=0;
+        for (int k=0;k<words.length;k++) {
+            if (words[k].isEmpty()) continue;
+            tagMask|=1<<k;
+            int x=k/5*512, y=k%5*96;
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xff101f2d);
+            c.drawRoundRect(x+5,y+5,x+507,y+91,30,30,p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(4);
+            p.setColor(Frame.MINT);
+            c.drawRoundRect(x+5,y+5,x+507,y+91,30,30,p);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(Frame.WHITE);
+            p.setTextSize(52);
+            p.setTextSize(Math.min(52f,52f*460/Math.max(1,p.measureText(words[k]))));
+            c.drawText(words[k],x+256,y+48-(p.ascent()+p.descent())/2,p);
+        }
+        tagUpdate=b;
+    }
+
     // A local layer remains responsive while an eye pair is still in flight.
+    // Measured on this headset (see hands.h): how the controller models sit in the hands. The person can fine-tune it.
+    static final float FIT_UP=.033f, FIT_FORWARD=.017f, FIT_TILT=-15f;
+    private volatile float fitUp, fitForward, fitTilt;        // (read by the native side)
+    private boolean fitting;                                    // which page of the settings: display, or controller fit
+
     private void settingsInput(float[] v, int edge) {
         boolean redraw=(edge & 32)!=0;
         if (redraw) settings=!settings;
         if (!settings) return;
+        if ((edge & 2)!=0) { fitting=!fitting; redraw=true; }
         float x=v[4], y=v[5];
+        boolean grip=v[22]>.55f;
         if (Math.max(Math.abs(x),Math.abs(y))<.3f) adjusting=false;
         if ((edge & 1)!=0 || (!adjusting && Math.max(Math.abs(x),Math.abs(y))>.7f)) {
-            if ((edge & 1)!=0) { hudDistance=2.4f; hudScale=1f; }
-            else if (Math.abs(x)>Math.abs(y))
-                hudDistance=Math.min(4f,Math.max(1.2f,hudDistance+Math.copySign(.2f,x)));
-            else hudScale=Math.min(1.3f,Math.max(.7f,hudScale+Math.copySign(.1f,y)));
+            if (fitting) {
+                if ((edge & 1)!=0) { fitUp=FIT_UP; fitForward=FIT_FORWARD; fitTilt=FIT_TILT; }
+                else if (grip) fitTilt=Math.max(-45f,Math.min(30f,fitTilt+Math.copySign(3f,Math.abs(x)>Math.abs(y) ? x : y)));
+                else if (Math.abs(x)>Math.abs(y)) fitForward=Math.max(-.05f,Math.min(.08f,fitForward+Math.copySign(.003f,x)));
+                else fitUp=Math.max(-.05f,Math.min(.10f,fitUp+Math.copySign(.003f,y)));
+                getPreferences(0).edit().putFloat("fitUp",fitUp).putFloat("fitForward",fitForward).putFloat("fitTilt",fitTilt).apply();
+            } else {
+                if ((edge & 1)!=0) { hudDistance=4f; hudScale=1f; }
+                else if (Math.abs(x)>Math.abs(y))
+                    hudDistance=Math.min(8f,Math.max(2f,hudDistance+Math.copySign(.5f,x)));
+                else hudScale=Math.min(1.3f,Math.max(.7f,hudScale+Math.copySign(.1f,y)));
+                getPreferences(0).edit().putFloat("far",hudDistance).putFloat("scale",hudScale).apply();
+            }
             adjusting=redraw=true;
-            getPreferences(0).edit().putFloat("distance",hudDistance).putFloat("scale",hudScale).apply();
         }
         if (!redraw) return;
         Bitmap menu=Bitmap.createBitmap(800,440,Bitmap.Config.ARGB_8888);
@@ -164,13 +245,19 @@ public final class Navigator extends Activity {
         p.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
         p.setTextAlign(Paint.Align.CENTER);
         p.setColor(Frame.MINT); p.setTextSize(34);
-        c.drawText("DISPLAY",400,67,p);
-        p.setColor(Frame.WHITE); p.setTextSize(39);
-        c.drawText(String.format(Locale.US,"←   Distance    %.1f m   →",hudDistance),400,152,p);
-        c.drawText("↓   HUD size    "+Math.round(hudScale*100)+"%   ↑",400,222,p);
+        c.drawText(fitting ? "CONTROLLER FIT   ·   B: display" : "DISPLAY   ·   B: controller fit",400,67,p);
+        p.setColor(Frame.WHITE); p.setTextSize(36);
+        if (fitting) {
+            c.drawText(String.format(Locale.US,"↓  Up the handle   %+.1f cm  ↑",100*(fitUp-FIT_UP)),400,140,p);
+            c.drawText(String.format(Locale.US,"←  Forward   %+.1f cm  →",100*(fitForward-FIT_FORWARD)),400,200,p);
+            c.drawText(String.format(Locale.US,"Grip + stick: tilt   %+.0f°",fitTilt-FIT_TILT),400,260,p);
+        } else {
+            c.drawText(String.format(Locale.US,"←   Distance    %.1f m   →",hudDistance),400,152,p);
+            c.drawText("↓   HUD size    "+Math.round(hudScale*100)+"%   ↑",400,222,p);
+        }
         p.setColor(Frame.DIM); p.setTextSize(27);
-        c.drawText("Flick the right stick to adjust    ·    A to reset",400,308,p);
-        c.drawText("Click the right stick to close",400,372,p);
+        c.drawText(fitting ? "Move them until they sit in your hands   ·   A: as measured" : "Flick the right stick to adjust    ·    A to reset",400,318,p);
+        c.drawText("Click the right stick to close",400,376,p);
         menuUpdate=menu;
     }
 
@@ -178,6 +265,7 @@ public final class Navigator extends Activity {
     private Frame sample(float[] v) {
         long now = SystemClock.elapsedRealtime();
         boolean active = resumed && v[0] > 0;
+        previousGrip = v[22]>.55f;
         int buttons = (int)v[1], edge = buttons & ~previous;
         previous = buttons;
         if (!active || !connected || now-lastFresh > 350) released = false;
@@ -209,13 +297,12 @@ public final class Navigator extends Activity {
         } else forgetStart=0;
         if (!active || !connected || now-lastFresh>350 || settings || readOnly || !hasArm)
             armControls.cancel();
-        if (!hasArm || readOnly) armControls.mode=ArmControls.DRIVE;
         if (active) {
-            if ((edge & 64)!=0 && hasArm && !readOnly && view!=4) {
+            if ((edge & 64)!=0 && connected) {        // take over, or hand back: at any time, from any view
                 armControls.cycle();
                 released=false;
             }
-            if (armControls.mode!=ArmControls.DRIVE && v[22]>.25f && view!=4) edge &= ~3;
+            if (armControls.mode==ArmControls.HAND && v[22]>.25f) edge &= ~3;
             if ((edge & 1)!=0) {
                 view = (view+1)%VIEWS.length;
                 reset++;
@@ -225,13 +312,13 @@ public final class Navigator extends Activity {
             if ((edge & 2)!=0) depth = !depth;
             if ((edge & 4)!=0) data = !data;
             if ((edge & 8)!=0) reset++;
-            if (view==4 && (edge & 16)!=0) stop++;
+            if (view==4 && armControls.mode==ArmControls.OFF && (edge & 16)!=0) stop++;
             // In the room the trigger means: this one. Only a fresh pull counts.
             if (v[6]>=0 && v[6]<.25f) triggerReady=true;
             if (v[6]<0 || settings) triggerReady=false;
             if (view==4 && triggerReady && v[6]>.7f) {
                 triggerReady=false;
-                if (connected && now-lastFresh<=350) pick++;
+                if (connected && now-lastFresh<=350 && armControls.mode==ArmControls.OFF) pick++;
             }
             if (view==4 && !snapped && Math.abs(v[4])>.7f) {
                 snap += v[4]>0 ? 1 : -1;
@@ -243,15 +330,25 @@ public final class Navigator extends Activity {
             Input i = new Input();
             i.view=view; i.snap=snap; i.reset=reset;
             i.depth=depth; i.data=data; i.pick=pick; i.stop=stop;
-            i.mode=view==4 ? ArmControls.DRIVE : armControls.mode;
-            boolean canMove=connected && !readOnly && view!=4 && !settings && now-lastFresh<=350;
+            i.mode=armControls.mode;
+            boolean canMove=connected && !readOnly && !settings && now-lastFresh<=350;
             boolean engaged=armControls.sample(v,canMove && hasArm,buttons);
             i.epoch=armControls.epoch;
-            i.held=canMove && (i.mode==ArmControls.DRIVE ? released && v[6]>.65f : engaged);
+            i.held=engaged;
             i.time = now;
             i.state = v.clone();
             input = i;
         } else input = null;
+        drawTags();
+        Film<Frame> reel=film;
+        if (reel!=null) {
+            Frame shown=reel.newest(Frame::dispose);
+            if (shown!=null) {
+                shown.matrix=reel.matrix;
+                Frame dropped=pending.getAndSet(shown);
+                if (dropped!=null) dropped.dispose();
+            }
+        }
         Frame f = pending.getAndSet(null);
         if (f != null) {
             if (f.view==view && f.owner==link && now-f.sent<=2000 && connected) {
@@ -297,11 +394,29 @@ public final class Navigator extends Activity {
         while (!destroyed) {
             try {
                 Packet packet=latest.poll(200,TimeUnit.MILLISECONDS);
-                if (packet==null || packet.owner!=link || SystemClock.elapsedRealtime()-packet.sent>2000) continue;
+                if (packet==null) continue;
+                // (An H.264 picture is needed for the next one even if it is too late itself.)
+                String kind=packet.head.isNull("film") ? "" : packet.head.optString("film");
+                if (packet.owner!=link || (kind.isEmpty() && SystemClock.elapsedRealtime()-packet.sent>2000)) continue;
                 Frame f=reusable.poll();
                 if (f==null) f=new Frame(reusable);
+                f.hint = SystemClock.elapsedRealtime()-connectedAt<30000;
                 f.decode(packet, rightEye, fps, shownHUD);
                 if (packet.owner!=link) { f.dispose(); continue; }
+                int length=packet.head.getJSONArray("sizes").optInt(0);
+                if (!kind.isEmpty() && length>0) {
+                    if (needWhole && !kind.equals("whole")) { f.dispose(); continue; }
+                    f.video=true;
+                    try {
+                        film.add(packet.bytes,0,length,packet.head.getInt("pixels"),kind.equals("whole"),f);
+                        needWhole=false;
+                    } catch (Exception e) {
+                        needWhole=true;
+                        film.close();
+                        throw e;
+                    }
+                    continue;                         // it is shown when the video chip is done with it
+                }
                 Frame dropped=pending.getAndSet(f);
                 if (dropped!=null) dropped.dispose();
             } catch (Exception e) {
@@ -332,42 +447,40 @@ public final class Navigator extends Activity {
                     getPreferences(0).edit().putString("pc",current.verified).apply();
                 }
                 String ticket=null;
-                Input requested=null;
-                long sent=0;
+                // Two requests on their way: the PC draws the next picture while it packs the last one.
+                ArrayDeque<Input> asked=new ArrayDeque<>();
+                ArrayDeque<Long> askedAt=new ArrayDeque<>();
+                long lastAsk=0;
                 while (resumed && !destroyed) {
-                    if (requested==null) {
-                        requested=recentInput();
-                        if (requested==null) { ticket=null; SystemClock.sleep(8); continue; }
-                        sent=SystemClock.elapsedRealtime();
-                        if (sent-lastFresh>350) ticket=null;
-                        current.send(requested.request(client,ticket).toString());
+                    long now=SystemClock.elapsedRealtime();
+                    if (asked.size()<2) {
+                        Input next=recentInput();
+                        if (next!=null && (asked.isEmpty() || now-lastAsk>=16)) {
+                            if (now-lastFresh>350) ticket=null;
+                            current.send(next.request(client,ticket,needWhole).toString());
+                            asked.add(next);
+                            askedAt.add(now);
+                            lastAsk=now;
+                            continue;
+                        }
+                        if (asked.isEmpty()) { ticket=null; SystemClock.sleep(8); continue; }
                     }
                     Link.Header header=current.header();
                     JSONObject head=new JSONObject(new String(header.metadata,StandardCharsets.UTF_8));
                     readOnly=head.optBoolean("live");
-                    hasArm=head.optJSONObject("arm")!=null && !readOnly;
+                    hasArm=head.optJSONObject("arm")!=null;
                     ticket=head.getString("ticket");
                     reach=(float)head.optDouble("reach",0);
                     JSONObject hover=head.optJSONObject("hover");
                     hoverGood=hover!=null && hover.optBoolean("ok");
-                    Input completed=requested;
-                    long start=sent;
-                    requested=null;
-                    // For observer video, let the PC render the next pose while Wi-Fi
-                    // delivers the current image. Never speculate a manual drive command.
-                    Input next=recentInput();
-                    if (next!=null && next.view==4 && completed.view==4
-                            && SystemClock.elapsedRealtime()-lastFresh<300) {
-                        sent=SystemClock.elapsedRealtime();
-                        current.send(next.request(client,ticket).toString());
-                        requested=next;
-                    }
-                    Packet packet=new Packet(current,completed,start,head,current.pictures(header));
+                    holding=head.optBoolean("holding");
+                    if (!connected) connectedAt=SystemClock.elapsedRealtime();
+                    Packet packet=new Packet(current,asked.poll(),askedAt.poll(),head,current.pictures(header));
                     connected=true;
-                    if (!latest.offer(packet)) { latest.poll(); latest.offer(packet); }
-                    // Pace fast sources near the display rate without a 40 ms frame floor.
-                    long delay=14-(packet.received-start);
-                    if (delay>0) SystemClock.sleep(delay);
+                    if (!latest.offer(packet)) {      // hopelessly behind: start again with a whole picture
+                        latest.clear();
+                        needWhole=true;
+                    }
                 }
             } catch (Exception e) {
                 message = e instanceof IOException && e.getMessage()!=null && e.getMessage().startsWith("PC ")
@@ -376,6 +489,7 @@ public final class Navigator extends Activity {
             } finally {
                 connected=hasArm=false;
                 lastFresh=0;
+                needWhole=true;
                 link=null;
                 latest.clear();
             }
@@ -392,6 +506,10 @@ public final class Navigator extends Activity {
         long sent;
         Link owner;
         String hudKey;
+        boolean hint;
+        boolean video;                                // the picture is in the film's texture, not in left and right
+        float[] matrix;
+        int pixels;
         float[] rotation;
         static final int MINT = 0xff69e1c1, WHITE = 0xfff0f6fc, DIM = 0xffb3c6d6;
         final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -450,35 +568,36 @@ public final class Navigator extends Activity {
             boolean god=view==4, live=head.optBoolean("live");
             rotation=god ? Arrays.copyOfRange(i.state,17,22) : null;
             JSONArray sizes=head.getJSONArray("sizes");
-            int first=sizes.getInt(0), second=head.optBoolean("stereo", god || view==0)?sizes.getInt(1):0;
+            boolean filmed=!head.isNull("film");
+            video=false;
+            pixels=head.optInt("pixels");
+            int first=filmed ? sizes.optInt(0) : sizes.getInt(0);
+            int second=!filmed && head.optBoolean("stereo", god || view==0) ? sizes.getInt(1) : 0;
             Future<Bitmap> other=second==0 ? null : decoder.submit(() -> image(packet.bytes,first,second,1));
-            left=image(packet.bytes,0,first,0);
+            left=filmed ? null : image(packet.bytes,0,first,0);
             right=other==null ? null : other.get();
             String status=live ? head.getString("coverage") : god ? head.getString("task") : head.getString("status");
             JSONObject arm=head.optJSONObject("arm");
-            boolean manipulating=arm!=null && !god && i.mode!=ArmControls.DRIVE;
-            boolean hand=i.mode==ArmControls.HAND;
-            if (manipulating) status=(hand ? "Hand" : "Joints")+" · "+arm.getString("status");
-            else if (arm!=null && !god && !arm.getBoolean("folded")) status="Fold arm to drive";
+            boolean manipulating=arm!=null && i.mode==ArmControls.HAND;
+            if (i.mode==ArmControls.HAND) status=head.optString("task")+(manipulating ? " · "+arm.getString("status") : "");
             long now=SystemClock.elapsedRealtime();
             if (now-sent>350) status=live ? "Live · Delayed" : "Delayed · Motion paused";
-            hudKey=head.getString("scene")+"|"+view+"|"+status+"|"+i.depth+"|"+i.data+"|"+(i.data||i.depth||manipulating ? now/120 : 0);
+            hudKey=head.getString("scene")+"|"+view+"|"+status+"|"+hint+"|"+i.depth+"|"+i.data+"|"+(i.data||i.depth||manipulating ? now/120 : 0);
             if (hudKey.equals(shown)) { hud=null; return; }
             hud=layer;
             hud.eraseColor(Color.TRANSPARENT);
             panel(256,0,768,60);
             text(TITLES[view]+"   ·   "+head.getString("scene")+"   ·   "+status,640,40,27,MINT);
-            panel(150,837,980,59);
-            String controls=manipulating ? "L3  Mode    A  Camera    B  Depth    X  Data    Y  Center" : god ? "Trigger  Pick up    A  Cameras    Y  Find robot    B  Depth    X  Data" :
-                    live ? "A  Camera    Y  Recenter    B  Depth    X  Data" :
-                    (arm!=null ? "L3  Arm    " : "")+"A  Camera    B  Depth    X  Data    RT  Drive";
-            text(controls+"    ·    R3  Settings",640,875,23,WHITE);
+            if (hint) {                               // (after that the signs beside the buttons say it)
+                panel(290,837,700,59);
+                text("Look at your controllers: each button says what it does",640,875,25,WHITE);
+            }
             if (i.depth) {
                 Bitmap map=image(packet.bytes,first+second,sizes.getInt(second==0 ? 1 : 2),2);
                 panel(1028,100,248,326);
-                text("HEAD DEPTH",1152,139,23,MINT);
+                text(head.optString("depth_title","HEAD DEPTH"),1152,139,23,MINT);
                 canvas.drawBitmap(map,null,new Rect(1040,152,1264,376),pen);
-                text("0.25 m   →   4 m+",1152,410,21,DIM);
+                text(head.optString("depth_note","0.25 m   →   4 m+"),1152,410,21,DIM);
             }
             if (i.data) {
                 JSONObject data=head.getJSONObject("data");
@@ -495,8 +614,8 @@ public final class Navigator extends Activity {
             if (i.data) {
                 panel(4,35,246,204);
                 text(fps+" FPS",127,79,30,MINT);
-                text(left.getWidth()+" px per eye",127,116,22,WHITE);
-                text("JPEG "+head.optInt("quality",87),127,150,21,DIM);
+                text(head.optInt("pixels")+" px per eye",127,116,22,WHITE);
+                text(filmed ? "H.264" : "JPEG "+head.optInt("quality",87),127,150,21,DIM);
                 text("Host "+Math.round(head.optDouble("host_ms",0))+" ms",127,183,21,DIM);
                 text("Ready "+(now-sent)+" ms",127,216,21,DIM);
             }
@@ -507,26 +626,10 @@ public final class Navigator extends Activity {
                 text("PC CAMERA",159,301,22,MINT);
                 canvas.drawBitmap(monitor,null,new Rect(14,312,304,530),pen);
             } else if (manipulating) {
-                panel(4,252,246,554);
-                text(hand ? "HAND" : "JOINTS",127,291,24,MINT);
-                String[] guide={"Hold right grip","RT  Close   LT  Open","Grip + A  Ready","Grip + B  Fold",
-                    hand ? "Move + rotate" : "L  Shoulder / elbow",
-                    hand ? "right controller" : "R  Yaw / pitch",
-                    hand ? "Left grip  Fine" : "LG + L  Roll / lift"};
-                for (int j=0;j<guide.length;j++) text(guide[j],127,331+j*36,21,WHITE);
-                JSONArray joints=arm.getJSONArray("joints");
-                text(String.format(Locale.US,"Lift %.0f mm",1000*joints.getDouble(0)),127,607,21,DIM);
-                text(String.format(Locale.US,"S %.0f°   E %.0f°",joints.getDouble(1),joints.getDouble(2)),127,642,21,DIM);
-                text(String.format(Locale.US,"%.0f° / %.0f° / %.0f°",joints.getDouble(3),joints.getDouble(4),
-                        joints.getDouble(5)),127,677,20,DIM);
+                panel(4,260,246,120);
                 int gap=arm.getInt("gap");
-                text(gap+" mm gap",127,726,25,MINT);
-                text(arm.getInt("contacts")+" / 2 in contact",127,772,22,WHITE);
-            } else if (!god && !live) {
-                panel(4,260,246,340);
-                text("TOUCH",127,307,24,MINT);
-                String[] guide={"Left stick", "Drive / turn", "Right stick", "Tilt camera", "Hold RT to move"};
-                for (int j=0;j<guide.length;j++) text(guide[j],127,361+46*j,22,j%2==0 ? WHITE : DIM);
+                text(gap+" mm gap",127,308,25,MINT);
+                text(arm.getInt("contacts")+" of 2 touching",127,350,22,WHITE);
             }
         }
         void dispose() {

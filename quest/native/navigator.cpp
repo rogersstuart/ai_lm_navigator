@@ -1,10 +1,12 @@
 #define XR_USE_PLATFORM_ANDROID
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 #include <jni.h>
+#include <android/asset_manager_jni.h>
 #include <android/bitmap.h>
 #include <android/log.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <algorithm>
@@ -88,6 +90,35 @@ struct Surface {
         XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         XR(xrReleaseSwapchainImage(chain,&release));
     }
+    // One eye out of the film's texture (both are next to each other in it).
+    void show(GLuint program,GLuint framebuffer,GLuint film,const float* matrix,int eye,int size,XrSession session,int64_t format) {
+        if(size!=width || size!=height) create(session,size,size,format);
+        uint32_t index;
+        XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        XR(xrAcquireSwapchainImage(chain,&acquire,&index));
+        XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wait.timeout=XR_INFINITE_DURATION;
+        XR(xrWaitSwapchainImage(chain,&wait));
+        glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,images[index].image,0);
+        glViewport(0,0,width,height);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_CULL_FACE);
+        glUseProgram(program);
+        glUniformMatrix4fv(glGetUniformLocation(program,"turn"),1,GL_FALSE,matrix);
+        glUniform2f(glGetUniformLocation(program,"side"),eye*.5f,.5f/size);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES,film);
+        glBindVertexArray(0);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+        glFlush();
+        if(glGetError()!=GL_NO_ERROR) throw std::runtime_error("Showing the film failed");
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        XR(xrReleaseSwapchainImage(chain,&release));
+    }
     XrCompositionLayerQuad quad(XrSpace space,XrPosef pose,float w,float distance,XrEyeVisibility eye) {
         XrVector3f offset=rotated(pose.orientation,{0,0,-distance});
         pose.position.x+=offset.x; pose.position.y+=offset.y; pose.position.z+=offset.z;
@@ -120,7 +151,16 @@ struct App {
     bool pointing=false;
     V3 aimAt{},aimWay{};
     HandPainter painter;
+    XrHandTrackerEXT trackers[2]{};                   // (with a controller in the hand: from its touch sensors)
+    PFN_xrCreateHandTrackerEXT createTracker=nullptr;
+    PFN_xrLocateHandJointsEXT locateJoints=nullptr;
+    bool tracking=false,fromController=false,holdsShape=false,toldJoints=false;
+    XrTime lastAlign[2]{};
+    jfieldID tagUpdate,tagMask,fitFields[3];
+    V3 ahead{0,0,-1},eyesAt{};
     Surface handPanels[2];
+    GLuint film=0,filmProgram=0,filmTarget=0;
+    jfieldID videoField,matrixField,pixelsField;
     jfieldID reach,hoverGood;
     XrSessionState state=XR_SESSION_STATE_UNKNOWN;
     bool running=false, floor=false, anchored=false, haveHud=false;
@@ -158,6 +198,11 @@ struct App {
         menuUpdate=env->GetFieldID(type,"menuUpdate","Landroid/graphics/Bitmap;");
         hudDistance=env->GetFieldID(type,"hudDistance","F");
         reach=env->GetFieldID(type,"reach","F");
+        tagUpdate=env->GetFieldID(type,"tagUpdate","Landroid/graphics/Bitmap;");
+        tagMask=env->GetFieldID(type,"tagMask","I");
+        fitFields[0]=env->GetFieldID(type,"fitUp","F");
+        fitFields[1]=env->GetFieldID(type,"fitForward","F");
+        fitFields[2]=env->GetFieldID(type,"fitTilt","F");
         hoverGood=env->GetFieldID(type,"hoverGood","Z");
         hudScale=env->GetFieldID(type,"hudScale","F");
         sample=env->GetMethodID(type,"sample","([F)Lorg/robotnavigator/quest/Navigator$Frame;");
@@ -186,8 +231,19 @@ struct App {
         strcpy(info.applicationInfo.applicationName,"Robot Navigator");
         info.applicationInfo.applicationVersion=1;
         info.applicationInfo.apiVersion=XR_MAKE_VERSION(1,0,0);
-        const char* ext[]={XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME};
-        info.enabledExtensionCount=2; info.enabledExtensionNames=ext;
+        std::vector<const char*> ext={XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME};
+        uint32_t known=0;
+        XR(xrEnumerateInstanceExtensionProperties(nullptr,0,&known,nullptr));
+        std::vector<XrExtensionProperties> all(known,{XR_TYPE_EXTENSION_PROPERTIES});
+        XR(xrEnumerateInstanceExtensionProperties(nullptr,known,&known,all.data()));
+        auto wish=[&](const char* name) {
+            for(auto& e:all) if(!strcmp(e.extensionName,name)) { ext.push_back(name); return true; }
+            return false;
+        };
+        tracking=wish(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+        fromController=tracking && wish(XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME);
+        holdsShape=tracking && wish(XR_EXT_HAND_JOINTS_MOTION_RANGE_EXTENSION_NAME);
+        info.enabledExtensionCount=ext.size(); info.enabledExtensionNames=ext.data();
         XR(xrCreateInstance(&info,&instance));
         XrSystemGetInfo systemInfo{XR_TYPE_SYSTEM_GET_INFO};
         systemInfo.formFactor=XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
@@ -239,8 +295,10 @@ struct App {
         XR(xrEnumerateViewConfigurationViews(instance,system,XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,2,&eyes,config2));
         int w=std::min(config2[0].recommendedImageRectWidth,2048u),h=std::min(config2[0].recommendedImageRectHeight,2208u);
         for(auto& panel:handPanels) panel.create(session,w,h,format);
-        painter.init();
+        startFilm(type);
+        loadHands();
         painter.size(w,h,format);
+        startTracking(system);
         bindActions();
     }
 
@@ -355,6 +413,127 @@ struct App {
         return bits;
     }
 
+    // Where the headset's video chip puts the pictures, and how they get from there onto the layers.
+    void startFilm(jclass type) {
+        jclass frame=env->FindClass("org/robotnavigator/quest/Navigator$Frame");
+        videoField=env->GetFieldID(frame,"video","Z");
+        matrixField=env->GetFieldID(frame,"matrix","[F");
+        pixelsField=env->GetFieldID(frame,"pixels","I");
+        glGenTextures(1,&film);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES,film);
+        for(GLenum k:{GL_TEXTURE_MIN_FILTER,GL_TEXTURE_MAG_FILTER}) glTexParameteri(GL_TEXTURE_EXTERNAL_OES,k,GL_LINEAR);
+        for(GLenum k:{GL_TEXTURE_WRAP_S,GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_EXTERNAL_OES,k,GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1,&filmTarget);
+        filmProgram=HandPainter::link(
+            "#version 300 es\nout vec2 at;void main(){vec2 p=vec2(gl_VertexID==1?2.:0.,gl_VertexID==2?2.:0.);at=p;"
+            "gl_Position=vec4(p*2.-1.,0.,1.);}",
+            "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : require\nprecision highp float;in vec2 at;"
+            "uniform samplerExternalOES picture;uniform mat4 turn;uniform vec2 side;out vec4 o;"
+            "void main(){float x=side.x+clamp(at.x*.5,side.y*.5,.5-side.y*.5);"
+            "vec3 c=texture(picture,(turn*vec4(x,at.y,0.,1.)).xy).rgb;"      // (the layer wants linear light)
+            "o=vec4(mix(c/12.92,pow((c+.055)/1.055,vec3(2.4)),step(vec3(.04045),c)),1.);}");
+        env->CallVoidMethod(activity,env->GetMethodID(type,"filmTexture","(I)V"),jint(film));
+        if(env->ExceptionCheck() || glGetError()!=GL_NO_ERROR) throw std::runtime_error("The film could not be set up");
+    }
+    void loadHands() {
+        jclass type=env->GetObjectClass(activity);
+        jobject assets=env->CallObjectMethod(activity,env->GetMethodID(type,"getAssets","()Landroid/content/res/AssetManager;"));
+        AAsset* file=AAssetManager_open(AAssetManager_fromJava(env,assets),"models.bin",AASSET_MODE_BUFFER);
+        if(!file) throw std::runtime_error("models.bin is missing");
+        painter.init(static_cast<const uint8_t*>(AAsset_getBuffer(file)),AAsset_getLength(file));
+        AAsset_close(file);
+        jmethodID picture=env->GetMethodID(type,"picture","(Ljava/lang/String;)Landroid/graphics/Bitmap;");
+        for(int k=0;k<2;k++) {
+            jobject bitmap=env->CallObjectMethod(activity,picture,env->NewStringUTF(k ? "controller_right.png" : "controller_left.png"));
+            if(env->ExceptionCheck() || !bitmap) throw std::runtime_error("The controllers' picture is missing");
+            pixels(bitmap,[&](int w,int h,const void* rgba,int stride) { painter.picture(k==1,w,h,rgba,stride); });
+            env->DeleteLocalRef(bitmap);
+        }
+    }
+    template<class F> void pixels(jobject bitmap,F use) {
+        AndroidBitmapInfo info{};
+        void* rgba=nullptr;
+        if(AndroidBitmap_getInfo(env,bitmap,&info)!=0 || info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+           AndroidBitmap_lockPixels(env,bitmap,&rgba)!=0) throw std::runtime_error("Invalid picture");
+        use(info.width,info.height,rgba,info.stride);
+        AndroidBitmap_unlockPixels(env,bitmap);
+    }
+    // The fingers as the headset itself works them out. If anything is missing, the simple hands are drawn.
+    void startTracking(XrSystemId system) {
+        XrSystemHandTrackingPropertiesEXT can{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+        XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES,&can};
+        if(tracking) tracking=XR_SUCCEEDED(xrGetSystemProperties(instance,system,&properties)) && can.supportsHandTracking;
+        if(tracking) {
+            xrGetInstanceProcAddr(instance,"xrCreateHandTrackerEXT",reinterpret_cast<PFN_xrVoidFunction*>(&createTracker));
+            xrGetInstanceProcAddr(instance,"xrLocateHandJointsEXT",reinterpret_cast<PFN_xrVoidFunction*>(&locateJoints));
+            tracking=createTracker && locateJoints;
+        }
+        for(int k=0;tracking && k<2;k++) {
+            XrHandTrackingDataSourceEXT source=XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT;
+            XrHandTrackingDataSourceInfoEXT from{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT};
+            from.requestedDataSourceCount=1;
+            from.requestedDataSources=&source;
+            XrHandTrackerCreateInfoEXT make{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+            if(fromController) make.next=&from;
+            make.hand=k ? XR_HAND_RIGHT_EXT : XR_HAND_LEFT_EXT;
+            make.handJointSet=XR_HAND_JOINT_SET_DEFAULT_EXT;
+            XrResult result=createTracker(session,&make,&trackers[k]);
+            if(XR_FAILED(result)) {
+                tracking=false;
+                __android_log_print(ANDROID_LOG_WARN,"Navigator","no hand tracker (%d)",result);
+            }
+        }
+        __android_log_print(ANDROID_LOG_INFO,"Navigator","fingers: tracking %d, from the controller %d, shape %d",
+                            tracking,fromController,holdsShape);
+    }
+    void locateFingers(Hand& h,int k,XrTime at) {
+        h.jointed=false;
+        if(!tracking || !h.tracked) return;
+        XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT];
+        XrHandJointLocationsEXT found{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+        found.jointCount=XR_HAND_JOINT_COUNT_EXT;
+        found.jointLocations=joints;
+        XrHandJointsMotionRangeInfoEXT range{XR_TYPE_HAND_JOINTS_MOTION_RANGE_INFO_EXT};
+        range.handJointsMotionRange=XR_HAND_JOINTS_MOTION_RANGE_CONFORMING_TO_CONTROLLER_EXT;
+        XrHandJointsLocateInfoEXT locate{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+        if(holdsShape) locate.next=&range;
+        locate.baseSpace=base;
+        locate.time=at;
+        XrResult result=locateJoints(trackers[k],&locate,&found);
+        constexpr auto valid=XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+        bool good=XR_SUCCEEDED(result) && found.isActive;
+        for(int i=0;good && i<25;i++) {
+            good=(joints[i+1].locationFlags & valid)==valid;                  // (0 is the palm)
+            h.joints[i]=joints[i+1].pose;
+        }
+        // A hand that is not at its controller is a mix-up.
+        auto a=h.pose.position;
+        auto b=h.joints[0].position;
+        h.jointed=good && std::hypot(a.x-b.x,a.y-b.y,a.z-b.z)<.25f;
+        if(h.jointed && at-lastAlign[k]>3'000'000'000LL) {
+            // For lining the controllers up with the hands: where the joints are, as seen from the controller's grip
+            // pose (metres), with what the fingers touch. (adb logcat -s Navigator)
+            lastAlign[k]=at;
+            auto local=[&](int i) {
+                auto p=h.joints[i].position;
+                V3 d=V3{p.x,p.y,p.z}-V3{a.x,a.y,a.z};
+                auto q=h.pose.orientation;
+                XrQuaternionf back{-q.x,-q.y,-q.z,q.w};
+                return HandPainter::turned(back,d);
+            };
+            V3 w=local(0),t=local(4),i=local(9),m=local(14),mk=local(11);
+            __android_log_print(ANDROID_LOG_INFO,"Navigator",
+                "align hand %d wrist %.4f %.4f %.4f thumbtip %.4f %.4f %.4f indextip %.4f %.4f %.4f middletip %.4f %.4f %.4f "
+                "middleknuckle %.4f %.4f %.4f | index %d pull %.2f squeeze %.2f stick %d low %d high %d rest %d",
+                k,w.x,w.y,w.z,t.x,t.y,t.z,i.x,i.y,i.z,m.x,m.y,m.z,mk.x,mk.y,mk.z,h.index,h.pull,h.squeeze,h.stick,h.low,h.high,h.rest);
+        }
+        if(!toldJoints && (h.jointed || at%64==0)) {
+            toldJoints=h.jointed;
+            __android_log_print(ANDROID_LOG_INFO,"Navigator","fingers of hand %d: result %d, active %d, used %d",k,result,
+                                found.isActive,h.jointed);
+        }
+    }
+
     // For drawing the controllers and fingers, and where the right one points.
     void feel(float* v,int bits,XrTime at) {
         XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
@@ -386,6 +565,13 @@ struct App {
         hands[1].pull=much(trigger); hands[1].squeeze=much(clutch);
         hands[0].lowDown=bits&4; hands[0].highDown=bits&8; hands[0].stickDown=bits&64;
         hands[1].lowDown=bits&1; hands[1].highDown=bits&2; hands[1].stickDown=bits&32;
+        for(int k=0;k<2;k++) {
+            locateFingers(hands[k],k,at);
+            // Looked at? A little harder to lose than to get, or the signs would flicker.
+            auto q=hands[k].pose.position;
+            V3 to=V3{q.x,q.y,q.z}-eyesAt;
+            hands[k].looked=hands[k].tracked && dot(unit(to),ahead)>(hands[k].looked ? .87f : .91f) && dot(to,to)<.8f;
+        }
         XrPosef ray;
         pointing=where(aimSpace,ray);
         if(pointing) {
@@ -413,6 +599,7 @@ struct App {
             painter.begin(eyes[i]);
             for(int k=0;k<2;k++) painter.hand(hands[k],k==1);
             if(beam && length>0) painter.beam(aimAt,aimWay,length,good);
+            for(int k=0;k<2;k++) painter.signs(hands[k],k==1);
             painter.end(panel.images[index].image);
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             XR(xrReleaseSwapchainImage(panel.chain,&release));
@@ -433,6 +620,15 @@ struct App {
             panels[3].upload(env,menu,session,format,nullptr);
             env->DeleteLocalRef(menu);
         }
+        jobject signs=env->GetObjectField(activity,tagUpdate);
+        if(signs) {
+            pixels(signs,[&](int w,int h,const void* rgba,int stride) { painter.tagPicture(w,h,rgba,stride); });
+            env->DeleteLocalRef(signs);
+        }
+        painter.tagMask=env->GetIntField(activity,tagMask);
+        HandPainter::fitUp=env->GetFloatField(activity,fitFields[0]);
+        HandPainter::fitForward=env->GetFloatField(activity,fitFields[1]);
+        HandPainter::fitTilt=env->GetFloatField(activity,fitFields[2])*3.14159265f/180;
         if(!packet) return;
         int next=env->GetIntField(packet,viewField);
         if(next==4) {
@@ -445,9 +641,20 @@ struct App {
         }
         if(current==4 && next!=4) anchored=false;
         current=next;
+        bool pictured=false;
+        if(env->GetBooleanField(packet,videoField)) {
+            auto array=(jfloatArray)env->GetObjectField(packet,matrixField);
+            float matrix[16];
+            env->GetFloatArrayRegion(array,0,16,matrix);
+            env->DeleteLocalRef(array);
+            int size=env->GetIntField(packet,pixelsField);
+            for(int k=0;k<2;k++) panels[k].show(filmProgram,filmTarget,film,matrix,k,size,session,format);
+            stereo=true;
+        }
         for(int i=0;i<3;i++) {
             jobject bitmap=env->GetObjectField(packet,bitmaps[i]);
-            if(i==1) stereo=bitmap!=nullptr;
+            if(i==0) pictured=bitmap!=nullptr;
+            if(i==1 && pictured) stereo=bitmap!=nullptr;
             if(bitmap) {
                 panels[i].upload(env,bitmap,session,format,i==2 ? nullptr : &scratch);
                 env->DeleteLocalRef(bitmap);
@@ -494,6 +701,8 @@ struct App {
         pointing=hands[0].tracked=hands[1].tracked=false;
         if(tracked && timing.shouldRender && state==XR_SESSION_STATE_FOCUSED && env->GetBooleanField(activity,resumed)) {
             v[0]=1;
+            ahead=HandPainter::turned(head.pose.orientation,{0,0,-1});
+            eyesAt={head.pose.position.x,head.pose.position.y,head.pose.position.z};
             int bits=pollControls(v,timing.predictedDisplayTime);
             if((bits & ~priorButtons) & 8) anchored=false;
             priorButtons=bits;
@@ -538,14 +747,14 @@ struct App {
                 refs[end.layerCount++]=reinterpret_cast<XrCompositionLayerBaseHeader*>(&world);
             } else if(current>=0 && stereo) {
                 for(int i=0;i<2;i++) {
-                    auto layer=panels[i].quad(base,anchor,1.92f,1.45f,i?XR_EYE_VISIBILITY_RIGHT:XR_EYE_VISIBILITY_LEFT);
+                    auto layer=panels[i].quad(base,anchor,3.44f,2.6f,i?XR_EYE_VISIBILITY_RIGHT:XR_EYE_VISIBILITY_LEFT);
                     float fraction=current==0 ? .03f : current==1 ? .018f : .015f;
                     int crop=std::lround(fraction*panels[i].width);
                     layer.subImage.imageRect.extent.width-=crop;
                     if(!i) layer.subImage.imageRect.offset.x=crop;
                     submit(layer);
                 }
-            } else if(current>=0) submit(panels[0].quad(base,anchor,1.92f,1.45f,XR_EYE_VISIBILITY_BOTH));
+            } else if(current>=0) submit(panels[0].quad(base,anchor,3.44f,2.6f,XR_EYE_VISIBILITY_BOTH));
             if(hands[0].tracked || hands[1].tracked) {
                 paintHands(eyes,handViews);
                 holding.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
@@ -555,9 +764,9 @@ struct App {
                 refs[end.layerCount++]=reinterpret_cast<XrCompositionLayerBaseHeader*>(&holding);
             }
             bool locked=god || current<0;
-            float distance=god ? env->GetFloatField(activity,hudDistance) : 1.45f;
+            float distance=god ? env->GetFloatField(activity,hudDistance) : 2.6f;
             float width=god ? 3.55f*std::sqrt(distance/2.4f)*env->GetFloatField(activity,hudScale)
-                            : (locked ? 2.65f : 3.2f);
+                            : (locked ? 4.75f : 5.73f);
             auto hud=panels[2].quad(locked?view:base,locked?identity:anchor,width,distance,XR_EYE_VISIBILITY_BOTH);
             hud.layerFlags=XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
             submit(hud);

@@ -46,8 +46,12 @@ _SURFACES = [
 ]
 
 # Filament quality settings, read by MuJoCo from the model's custom fields.
-_NUMERIC = {"filament.ao.ssct": 1, "filament.ao.radius": 0.6, "filament.ao.bent_normals": 1,
-            "filament.bloom.enabled": 1, "filament.bloom.strength": 0.08,
+# No "ssct" (soft shadows guessed from what is in the picture): patches on plain walls changed with every step of the
+# camera. Moved by 2 mm, 11% of the picture visibly changed; without it 0.04%.
+_NUMERIC = {"filament.ao.ssct": 0, "filament.ao.radius": 0.6, "filament.ao.bent_normals": 1,
+            # No glow (bloom): on this graphics chip it now and then spoiled a picture, a white-red glare or dark
+            # circles over all of it (6 of 400 in one of three runs), and the robot works from these pictures.
+            "filament.bloom.enabled": 0,
             "filament.shadows.map_size": 2048, "filament.haze.enabled": 0}
 _TEXT = {"filament.shadows.type": "soft", "filament.ao.type": "ground_truth",
          "filament.ao.quality": "high", "filament.ao.upsampling": "high",
@@ -401,10 +405,12 @@ class _Filament:
         return spec
 
     def _render(self, target, pos, forward, up, window=(0, 0, 1, 1), **kw):
+        self._r.render([self._view_cls(scene="room", target=target, camera=self._camera(pos, forward, up, window), **kw)])
+
+    def _camera(self, pos, forward, up, window=(0, 0, 1, 1)):
         x0, y0, x1, y1 = (2 * self._top * (v - 0.5) for v in window)      # at the near plane
-        cam = self._rf.Camera(pos=pos, forward=forward, up=up, frustum_bottom=-y1, frustum_top=-y0,
-                              frustum_center=(x0 + x1) / 2, frustum_near=self.NEAR, frustum_far=self.FAR)
-        self._r.render([self._view_cls(scene="room", target=target, camera=cam, **kw)])
+        return self._rf.Camera(pos=pos, forward=forward, up=up, frustum_bottom=-y1, frustum_top=-y0,
+                               frustum_center=(x0 + x1) / 2, frustum_near=self.NEAR, frustum_far=self.FAR)
 
     def rgb(self, pos, forward, up):
         self._render("rgb", pos, forward, up)
