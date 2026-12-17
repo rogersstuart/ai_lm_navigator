@@ -556,16 +556,23 @@ class Grabber:
     def _know(self) -> None:
         """Put together what is known about the thing from the measurement and the look from above."""
         t = self.target
-        w, seen = (float(v) for v in t.size)
         down = -float(t.line[2])                      # looking down on it, its top adds to the height seen
         flat = max(math.sqrt(1 - down * down), 0.35)  # (seen from right above its height does not show)
-        upright, round_ = (seen - w * down) / flat, math.sqrt(max(seen ** 2 - (w * down) ** 2, 0)) / flat
-        h = max(0.012, (upright + round_) / 2)        # (a cup is one, a potato the other)
+        for _ in range(3):
+            w, seen = (float(v) for v in t.size)
+            upright, round_ = (seen - w * down) / flat, math.sqrt(max(seen ** 2 - (w * down) ** 2, 0)) / flat
+            h = max(0.012, (upright + round_) / 2)    # (a cup is one, a potato the other)
+            # Nothing lies under the floor, and where the floor is the robot knows exactly (its camera's height).
+            # From 2.5 m the head cameras put a potato on the floor 5 cm too far along the line of sight, half of it
+            # under the floor: out of the hand's reach, so "no side" and it gave up without going nearer.
+            if t.p[2] - h / 2 >= -0.005 or down < 0.05:
+                break
+            t.p = t.at(t.distance - (h / 2 - t.p[2]) / down)
         levels = self._table_levels(t.p, w)
         if levels:                                    # better: how far is its middle above the table?
             # All pictures vote, and so does the guess above: in a single one, stereo may smear the rim of the
             # thing over the table next to it (a 15 cm cup once became 3 cm low that way).
-            table = float(np.median(levels + [t.p[2] - h / 2]))
+            table = max(float(np.median(levels + [t.p[2] - h / 2])), 0.0)          # (the floor is the lowest)
             h = float(np.clip(2 * (t.p[2] - table), 0.012, 1.3 * round_ + 0.01))
         # (From the side a mug's handle makes it look wider than it has to be held. The look from above will
         # tell; until then, don't rule it out.)

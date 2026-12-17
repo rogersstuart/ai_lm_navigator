@@ -115,7 +115,7 @@ Lessons: fold the arm before the body turns or moves; never trust one lucky run,
 let the referee say which HALF of the plan is wrong (`chosen spot: the robot CAN/CANNOT stand there ...`).
 
 **Drills (`robot/drills.py`, also "Test gripper" / "Test driving" in the app)**: one subsystem at a time,
-no GPT, the simulator hands over the box and referees. `python -m robot.drills grab FloorPlan10 --starts 2`.
+no GPT, the simulator hands over the box and referees. `python -m robot.drills grab FloorPlan10 --starts 2`. `floor` puts small things on open floor first.
 Use these to judge any change to grabbing or driving; single runs mislead. The exam is a fixed list of 135 grabs,
 `--cases eval/grab_cases.json` (~2.5 h in two processes; the same version varies by 5-8 cases). `--real` = like real
 hardware: position from wheel encoders + gyro (`odometry.WheelsAndImu`), play in the arm's joints
@@ -171,8 +171,11 @@ the angle like an arm joint (`ThorSensorSource.tilt`). To look sideways it still
 error lifts it into the obstacle band) and 4 of 8 drives past a moved chair arrived instead of 8. It tilts to LOOK at a
 target (`Grabber.LOOK_AT`, `tilt_towards`; drills `--level` turns it off): a mug on the floor 0.9 m ahead is seen at once
 instead of never; 27 exam grabs: 26 with it, 25 level. The lift goes down to 0.25 m (was 0.40; user approved, the rails
-already reached): things on the floor 12 of 18 (tomato and lettuce too wide for the hand, small low potatoes and an egg
-not yet), exam unchanged. Floor drill: scratch `floordrill.py`, not in the repo yet.
+already reached), exam unchanged. Things on the floor: 16 of 18 (`python -m robot.drills floor FloorPlan1 FloorPlan2 FloorPlan4
+FloorPlan5 FloorPlan10 FloorPlan11`, 3 per room; was 12 with the potatoes and an egg failing). From 2-2.5 m the head cameras put
+small low things 2-5 cm too far along the line of sight, i.e. partly UNDER the floor, out of the hand's reach: "no side",
+and it gave up without going nearer. Now `Grabber._know` slides it back along the line until it rests on the floor (whose
+height the robot knows exactly), and a measured table is never below the floor. Left: lettuce (21 cm, wider than the hand).
 **The robot keeps its map** (`robot/keeper.py`, user request): from the moment a room is loaded, between jobs too (a
 picture whenever it is moved, turned or the room changes); jobs start from it (`args.grid`, `drills.grab(grid=)`), the
 look-around before a grab is skipped where the map knows the area (`_knows_around`), the X-ray keeps growing. Search

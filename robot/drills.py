@@ -408,6 +408,46 @@ def grab_plan(c, starts=2, only=None, seed=0):
     return jobs
 
 
+FLOOR_KINDS = {"Mug", "Apple", "Potato", "Tomato", "Egg", "Cup", "SaltShaker", "PepperShaker", "SoapBottle", "Lettuce",
+               "Bread"}
+
+
+def floor_plan(c, room, per=3, seed=7):
+    """[(object id, (x, z), (put x, put z))]: `per` small things, each put on open floor in turn, with a start
+    1.9-2.6 m away from which the head camera sees it. Run each with `put_down` first."""
+    rng, jobs = np.random.default_rng(seed), []
+    free = sorted(c._free_cells())
+    things = [o for o in c.objects if o["type"] in FLOOR_KINDS]
+    rng.shuffle(things)
+    for o in things:
+        if len(jobs) >= per:
+            break
+        put = put_down(c, room, o["id"], rng, free)
+        o = _object(c, o["id"])
+        if put is None or o["pos"][2] > 0.15:             # (it has to lie on the floor)
+            continue
+        starts = [np.array(f) * 0.1 for f in free if 1.9 < math.dist(np.array(f) * 0.1, o["pos"][:2]) < 2.6]
+        rng.shuffle(starts)
+        for s in starts[:25]:
+            c.reset(start=(*s, _facing(s, o["pos"])))
+            if box_of(c, o["id"]) is not None:
+                jobs.append((o["id"], tuple(float(v) for v in s), put))
+                break
+    return jobs
+
+
+def put_down(c, room, oid, rng=None, free=None, at=None):
+    """The room as it was, but with this thing on the floor (at `at`, else on a random free spot). -> (x, z) or None."""
+    free = free if free is not None else sorted(c._free_cells())
+    for _ in range(30 if at is None else 1):
+        c.layout = None
+        c.reset(room)
+        d = at if at is not None else np.array(free[rng.integers(len(free))]) * 0.1
+        if c._change({"id": oid, "x": float(d[0]), "z": float(d[1])}) == "done":
+            return float(d[0]), float(d[1])
+    return None
+
+
 def drive_plan(c, starts=10, seed=0):
     """[((x, z, yaw), (x, z))]: pairs of spots at least 2.5 m of walking apart."""
     rng, jobs = random.Random(seed), []
@@ -428,10 +468,12 @@ def drive_plan(c, starts=10, seed=0):
 def main() -> None:
     import argparse
     from robot.mujoco_sim import MujocoController
-    ap = argparse.ArgumentParser(description="Test grabbing or driving alone, without GPT.")
-    ap.add_argument("what", choices=["grab", "drive"])
+    ap = argparse.ArgumentParser(description="Test grabbing or driving alone, without GPT. floor: small things put "
+                                 "down on open floor, picked up from 1.9-2.6 m away (--starts of them per room)")
+    ap.add_argument("what", choices=["grab", "drive", "floor"])
     ap.add_argument("rooms", nargs="+")
-    ap.add_argument("--starts", type=int, default=2)
+    ap.add_argument("--starts", type=int, default=None, help="per room: starts per thing (grab, 2), drives (2), "
+                    "things (floor, 3)")
     ap.add_argument("--only", default=None, help="grab: just these types, e.g. Mug,Cup")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cases", help="grab: a file with [room, object id, start] to run instead, e.g. eval/grab_cases.json: "
@@ -479,18 +521,22 @@ def main() -> None:
             c.reset(room)
         only = set(args.only.split(",")) if args.only else None
         jobs = [(oid, tuple(at)) for r, oid, at in json.load(open(args.cases)) if r == room] if args.cases else \
-            grab_plan(c, args.starts, only, args.seed) if args.what == "grab" else \
-            drive_plan(c, args.starts, args.seed)
+            grab_plan(c, args.starts or 2, only, args.seed) if args.what == "grab" else \
+            floor_plan(c, room, args.starts or 3, 7 + args.seed) if args.what == "floor" else \
+            drive_plan(c, args.starts or 2, args.seed)
         for k, job in enumerate(jobs):
             said = []
+            if args.what == "floor":                      # (put it down again: the last job moved it elsewhere)
+                put_down(c, room, job[0], at=job[2])
+                job = job[:2]
             try:
-                r = (grab if args.what == "grab" else drive)(c, *job, log=said.append)
+                r = (drive if args.what == "drive" else grab)(c, *job, log=said.append)
             except Exception as e:
                 r = {"ok": False, "what": args.what, "why": f"CRASHED {type(e).__name__}: {e}", "seconds": 0}
             done.append(r)
             extra = f"{r['distance']:.1f} m" if "distance" in r else \
                 f"{r.get('walked')} m walked, {r.get('shortest')} m shortest, {r.get('bumps')} bumps"
-            off = f", position off by {r['off_cm']} cm" if args.what == "grab" and "off_cm" in r else ""
+            off = f", position off by {r['off_cm']} cm" if args.what != "drive" and "off_cm" in r else ""
             off += f" <turned {sum(map(sum, r['turned'].values()))} degrees>" if r.get("turned") else ""
             off += "".join(f" <knocked {cm:.0f} cm: {what}>" for what, cm in r.get("knocked", []))
             off += "".join(f" [{a['right']:+.0f} right {a['deep']:+.0f} deep {a['high']:+.0f} high at {a['away']}]"
