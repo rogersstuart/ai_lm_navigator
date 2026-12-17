@@ -129,13 +129,24 @@ def possible(c, oid):
                   lambda x, y: 0.0 if (round(x / 0.1), round(y / 0.1)) in free else math.inf)
 
 
-def _robot(c, watch, log, fold=False):
+def _knows_around(grid, x, z, radius=1.5, share=0.6) -> bool:
+    """Does the robot's map already say, for most of the floor around (x, z), whether it is free or not?"""
+    if grid.origin is None:
+        return False
+    col, row = grid.world_to_cell(x, z)
+    r = int(radius / grid.res)
+    p = grid.prob()[max(0, row - r):row + r + 1, max(0, col - r):col + r + 1]
+    return bool(p.size) and float(np.mean(np.abs(p - 0.5) > 0.15)) >= share
+
+
+def _robot(c, watch, log, fold=False, grid=None):
     from agent import build_robot, show_live
     if watch:
         watch.placed()
     seed = round(1000 * abs(c.x) + 10 * abs(c.z))     # (other errors in every test, the same ones every time)
     c.loosen(seed if REAL["on"] in ("both", "arm") else None)
-    sensor, grid, rec, follower = build_robot(c, NS(**{**ARGS, "localize": {"seed": seed} if REAL["on"] in ("both", "drift") else False}))
+    sensor, grid, rec, follower = build_robot(c, NS(**{**ARGS, "grid": grid,
+                                                       "localize": {"seed": seed} if REAL["on"] in ("both", "drift") else False}))
     rec.keep = False
     dbg = {"status": "looking around", "goal": None}
     if watch:
@@ -146,12 +157,21 @@ def _robot(c, watch, log, fold=False):
         from robot.grasp import Grabber
         grid.update(sensor.read())
         Grabber(c, sensor, follower, rec, dbg=dbg, log=log)._stow()
-    for action in ("RotateLeft", "RotateRight", "RotateRight", "RotateLeft") if LOOK["around"] else ():  # what's around?
+    around = LOOK["around"] and not _knows_around(grid, c.x, c.z)                 # (its map may know it already)
+    for action in ("RotateLeft", "RotateRight", "RotateRight", "RotateLeft") if around else ():  # what's around?
         rec.step(c, action, degrees=90)
         f = sensor.read()
         grid.update(f)
         grid.update(f)
     return sensor, grid, rec, follower, dbg
+
+
+def _tilt_at(c, sensor, rec, place) -> None:
+    """Tilt the head at what was pointed at (from the headset, or GPT's pin): something low or on the floor is not in
+    the picture of a level head. Only with Grabber.LOOK_AT; it rests level again before it drives on (robot/grasp.py)."""
+    from robot.grasp import Grabber
+    if Grabber.LOOK_AT:
+        Grabber.tilt_towards(c, sensor, rec, place)
 
 
 def _where_it_sees(c, oid, follower, rec, sensor, grid, seed, log):
@@ -168,6 +188,7 @@ def _where_it_sees(c, oid, follower, rec, sensor, grid, seed, log):
         x, z, yaw = sensor.pose_now()
         turn = (_facing((x, z), _object(c, oid)["pos"]) - yaw + 180) % 360 - 180
         rec.step(c, "RotateRight" if turn > 0 else "RotateLeft", degrees=abs(turn))
+        _tilt_at(c, sensor, rec, _object(c, oid)["pos"])
         grid.update(sensor.read())
         box = box_of(c, oid, np.random.default_rng(seed))
         if box is not None and math.dist(sensor.pose_now()[:2], _object(c, oid)["pos"][:2]) < 3.3:
@@ -175,9 +196,9 @@ def _where_it_sees(c, oid, follower, rec, sensor, grid, seed, log):
     return None
 
 
-def grab(c, oid, start=None, watch=None, log=print, seed=0) -> dict:
+def grab(c, oid, start=None, watch=None, log=print, seed=0, grid=None) -> dict:
     """From `start` (x, z): turn to the object, get its box, and let the grabber do the rest. Without `start`: from
-    where the robot is now, with everything left as it is."""
+    where the robot is now, with everything left as it is. `grid`: the map it already has (robot/keeper.py)."""
     from robot.grasp import Grabber, pick_up
     from robot.stand import to_map, to_robot
     t0 = time.time()
@@ -188,7 +209,7 @@ def grab(c, oid, start=None, watch=None, log=print, seed=0) -> dict:
     else:
         c.reset(start=(*start[:2], _facing(start, o["pos"])))
     kind, distance = o["type"], math.dist(start[:2], o["pos"][:2])
-    sensor, grid, rec, follower, dbg = _robot(c, watch, log, fold=here)
+    sensor, grid, rec, follower, dbg = _robot(c, watch, log, fold=here, grid=grid)
     out = {"test": "grab", "what": kind, "id": oid, "start": [float(v) for v in start[:2]],
            "goal": [float(v) for v in o["pos"][:2]], "distance": round(distance, 2)}
     if here:
@@ -430,6 +451,8 @@ def main() -> None:
     ap.add_argument("--arm-from", type=float, default=None, help="metres: from farther away the arm stays folded")
     ap.add_argument("--landmark", action="store_true", help="correct the robot's position by the target")
     ap.add_argument("--tof", action="store_true", help="put a time-of-flight distance sensor in the hand")
+    ap.add_argument("--tilt", type=float, default=None, help="degrees down: where the head rests (MujocoController.HEAD_TILT)")
+    ap.add_argument("--level", action="store_true", help="never tilt the head at the target (Grabber.LOOK_AT off)")
     ap.add_argument("-v", action="store_true", help="print what the robot says (for failures)")
     args = ap.parse_args()
     c, done = None, []
@@ -442,8 +465,11 @@ def main() -> None:
     MujocoController.has_tof = args.tof
     if args.one_eye:
         MujocoController.HEAD_PAIR = 0
+    if args.tilt is not None:
+        MujocoController.HEAD_TILT = args.tilt
     from robot.grasp import Grabber
     Grabber.LANDMARK = args.landmark
+    Grabber.LOOK_AT = not args.level
     Grabber.TRUST_HEAD = args.trust_head if args.trust_head is not None else Grabber.TRUST_HEAD
     Grabber.ARM_FROM = args.arm_from or Grabber.ARM_FROM
     for room in args.rooms:

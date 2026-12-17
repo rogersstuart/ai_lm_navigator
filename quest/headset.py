@@ -263,7 +263,7 @@ class Headset:
         kinds = {m["id"]: m["kind"] for m in room.get("movables", [])}
         if self.dragging is not None:                 # being carried: where it will go
             start, way = self.viewer.beam
-            at = start + way * self.dragging[1]
+            at = (start + way * self.dragging[1])[:2] + self.dragging[3]
             marks.append(("ring", (at[0], at[1], self.mirror.top_at(at[0], at[1], 2.4)), BLUE, 0.12))
         if self.viewer.beam is not None:
             o, at, reach = pointed_at(self.mirror, *self.viewer.beam, things)
@@ -316,18 +316,21 @@ class Headset:
         if look["hold"] and self.dragging is None and hover and hover.get("kind") == "move" and not hover["ok"] \
                 and self.viewer.beam is not None:
             start, way = self.viewer.beam
-            self.dragging = hover["id"], float(np.linalg.norm(hover["at"] - start)), 0.0
+            far = float(np.linalg.norm(hover["at"] - start))
+            # Held where the beam meets it: it keeps that offset (else it jumps the moment it is taken, as the beam
+            # points at its top and not at its middle).
+            self.dragging = hover["id"], far, 0.0, np.asarray(hover["at"])[:2] - (start + way * far)[:2]
         if self.dragging is None:
             return
-        oid, far, last = self.dragging
+        oid, far, last, offset = self.dragging
         start, way = self.viewer.beam if self.viewer.beam is not None else (None, None)
         if start is not None and (not look["hold"] or now - last > 0.25):   # (not more often: each one is a jump)
-            to = start + way * far
+            to = (start + way * far)[:2] + offset
             try:
                 self.said = self.session.rearrange({"id": oid, "x": float(to[0]), "z": float(to[1])}), now
             except ValueError:
                 pass
-            self.dragging = oid, far, now
+            self.dragging = oid, far, now, offset
         if not look["hold"]:
             self.dragging = None
 

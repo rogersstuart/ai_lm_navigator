@@ -121,6 +121,7 @@ def test_look_point_and_pick_up(base, s):
         assert g.head["live"], "nobody else may steer while the robot works"
         assert time.time() - t0 < 240
     print(f"    {n / (time.time() - t0):.0f} pictures a second while it worked; it said:", sorted(seen)[:6])
+    assert s.belief.grid is s.keeper.grid, "the job went on with the map it had"
     assert st["outcome"]["ok"], st["outcome"]
     assert s.c.held({"Mug"}) and st["holding"] == "mug"
     head = g.look()
@@ -220,7 +221,8 @@ def test_steering_needs_a_fresh_picture(base, s):
     assert abs(c.yaw - before) < 0.1
     g.look("eyes", depth=True)
     g.look("eyes", depth=True)
-    assert len(g.pics) == 3 and g.pics[2].shape[:2] == (256, 256) and not s.snapshot()["manual"]
+    # (the panel: the robot's own depth picture once it has one, else what its head cameras make of it)
+    assert len(g.pics) == 3 and g.pics[2].shape[0] == g.pics[2].shape[1] >= 256 and not s.snapshot()["manual"]
 
 
 def _arm(epoch, **kw):
@@ -317,6 +319,27 @@ def test_keyboard(base, s):
     call(base, "/api/manual", {"on": False})
 
 
+def test_the_map_is_kept(base, s):
+    """The robot maps from the moment the room is loaded (robot/keeper.py), also while somebody steers it, and every job
+    starts from that map instead of an empty one."""
+    keeper = s.keeper
+    assert keeper is not None and keeper.pictures >= 1 and keeper.grid.origin is not None
+    before, known = keeper.pictures, int((np.abs(keeper.grid.prob() - 0.5) > 0.15).sum())
+    call(base, "/api/manual", {"on": True})
+    t0, answers = time.time(), []
+    while time.time() - t0 < 2.5:                     # turn round by hand
+        answers.append(call(base, "/api/steer", {"turn": 1})[1]["ok"])
+        time.sleep(0.04)
+    call(base, "/api/manual", {"on": False})
+    print(f"    {sum(answers)} of {len(answers)} steering commands taken while it mapped")
+    assert sum(answers) >= 0.8 * len(answers), "mapping must not get in the way of steering"
+    time.sleep(1.5)
+    now = int((np.abs(keeper.grid.prob() - 0.5) > 0.15).sum())
+    print(f"    turning by hand: {keeper.pictures - before} more pictures, {known} -> {now} cells of floor known")
+    assert keeper.pictures > before and now > known
+    assert s.belief.grid is keeper.grid, "the X-ray shows that same map"
+
+
 def test_rearranging(base, s):
     """Put a chair in the robot's way, open a door; with the app, with the headset, and while it works."""
     c, room = s.c, call(base, "/api/room")[1]
@@ -340,19 +363,32 @@ def test_rearranging(base, s):
     o = next(o for o in c.objects if o["id"] == chair["id"])
     h.viewer = None
     g.look()
-    spot = min(c._free_cells(), key=lambda p: abs(math.dist((p[0] * .1, p[1] * .1), o["pos"][:2]) - 1.5))
-    h.viewer.point = np.array(spot) * 0.1
-    h.viewer.offset = math.atan2(*(o["pos"][:2] - h.viewer.point))
-    g.point_at(h.viewer, o["pos"] + [0, 0, 0.2])
-    head = g.look()
-    assert head["hover"]["kind"] == "move" and "Hold the grip" in head["task"], head
+    def in_the_way(p):                                # (the robot between them hides the chair from the beam)
+        a, b, r = np.array(p) * .1, o["pos"][:2], np.array([c.x, c.z])
+        t = np.clip((r - a) @ (b - a) / ((b - a) @ (b - a)), 0, 1)
+        return np.linalg.norm(a + t * (b - a) - r) < 0.45
+    spots = sorted((p for p in c.view_spots(o["id"], 1.0, 2.5) if not in_the_way(p)),
+                   key=lambda p: abs(math.dist((p[0] * .1, p[1] * .1), o["pos"][:2]) - 1.5))
+    for spot in spots[:40]:                           # where the beam meets the chair first, not a shelf in front of it
+        h.viewer.point = np.array(spot) * 0.1
+        h.viewer.offset = math.atan2(*(o["pos"][:2] - h.viewer.point))
+        g.point_at(h.viewer, o["pos"] + [0, 0, 0.2])
+        head = g.look()
+        if head["hover"] and head["hover"]["name"] == "chair":
+            break
+    assert head["hover"]["kind"] == "move" and "Hold the grip" in head["task"], (head["hover"], head["task"])
     was = o["pos"].copy()
+    # Swing the beam sideways (it is carried at the same distance along the beam), to the side with open floor.
+    line = (was[:2] - h.viewer.point) / np.linalg.norm(was[:2] - h.viewer.point)
+    free = c._free_cells()
+    toward = max((np.r_[-line[1], line[0], 0], np.r_[line[1], -line[0], 0]),
+                 key=lambda d: sum((round((was[0] + k * d[0]) / .1), round((was[1] + k * d[1]) / .1)) in free for k in (.4, .5, .6)))
     for k in range(12):
-        g.point_at(h.viewer, was + [0.03 * k, 0.03 * k, 0.2])
+        g.point_at(h.viewer, was + 0.04 * k * toward + [0, 0, 0.2])
         req_hold(g, True)
     req_hold(g, False)
     moved = math.dist(next(o for o in c.objects if o["id"] == chair["id"])["pos"][:2], was[:2])
-    print(f"    the headset carried the chair {moved:.2f} m")
+    print(f"    the headset carried the chair {moved:.2f} m ({h.said and h.said[0]})")
     assert moved > 0.15
     # while it works: a door opens in front of it
     s.ask_place(*s.room_start)

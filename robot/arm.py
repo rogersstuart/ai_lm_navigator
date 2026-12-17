@@ -16,6 +16,7 @@ origin on the floor under the robot's centre. Grasping is real contact physics.
 from __future__ import annotations
 
 import math
+import os
 
 import numpy as np
 
@@ -30,7 +31,10 @@ CAMERA_UP = 0.060                                     # gripper camera: above th
 GROUP = 2                                             # geom group of the robot's visible parts
 
 JOINTS = ("lift", "shoulder", "elbow", "yaw", "pitch", "roll")
-LOW = np.array([0.40, -1.95, -3.05, -3.00, -0.35, -1.65])
+# The lift's lowest point: 0.25 m since 2026-12-16 (was 0.40; the rails always reached down to 0.16 m). The grip then
+# gets down to 1.3 cm instead of 16 cm: 12 of 18 things on the floor picked up instead of none, exam grabs unchanged
+# (25 of 27, --real). NAV_LIFT_LOW tries another (read by every process, so simulator and renderers agree).
+LOW = np.array([float(os.getenv("NAV_LIFT_LOW", "0.25")), -1.95, -3.05, -3.00, -0.35, -1.65])
 HIGH = np.array([1.50, 1.95, 3.05, 3.00, 1.75, 1.65])
 SPEED = np.array([0.25, 1.1, 1.5, 2.2, 1.8, 2.2])     # m/s, rad/s: what an STS3215 can also stop again
 # Folded for driving: upper arm across the front, forearm back under it, hand hanging down at the side.

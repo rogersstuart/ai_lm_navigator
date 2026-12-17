@@ -98,7 +98,7 @@ class MujocoController:
             self.x, self.z, self.yaw = self._spawn()
         else:
             self.place(*start)
-        self.horizon = 0.0
+        self.horizon = self.HEAD_TILT
         return self._event(True)
 
     def _index(self, meta):
@@ -465,6 +465,9 @@ class MujocoController:
         return self.camera.rgb_part(*self._axes(), window)
 
     HEAD_PAIR = 0.12                                  # metres from the main camera to a second one on its right (0 = none)
+    # The head (both cameras on one bar) tilts on a servo, -30 (up) to 60 degrees (down): `LookDown` / `LookUp`. The robot
+    # reads its angle (cameraHorizon), as it reads the arm's joints. HEAD_TILT: where it rests.
+    HEAD_TILT = 0.0
     _PAIR_TURN = np.radians([0.04, -0.05, 0.03])      # what calibrating the pair leaves; the robot does not know it
 
     def head_right_image(self) -> np.ndarray | None:

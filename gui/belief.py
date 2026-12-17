@@ -1,7 +1,9 @@
 """What the robot believes about the room, as one 3D model for people to walk around in: the headset's X-ray (button B).
 
-  seen      every depth picture it took in this job, merged into a solid surface (a volume of sightings: each one adds where
-            it met something and takes away where it looked through; marching cubes then makes the surface). Coloured by
+  seen      every depth picture it took in this job, merged into a solid surface (a volume of sightings: each picture adds
+            one where it met something and takes away where it looked through; marching cubes then makes the surface of
+            what at least two pictures saw). Only what its map believes too: depth up to its near field, no depth edges
+            (robot/mapping.py: _smeared), never mirrors or glass. Coloured by
             how far it is from where the robot is now, red near, blue far, with scan lines every 8 cm of height.
   floor     its floor map as its planner uses it: cyan where its body fits, amber too close to something for its body,
             red blocks where something stands. What it is unsure of is left out, as the planner leaves it out.
@@ -28,7 +30,8 @@ NEAR, FAR = 0.3, 6.0           # m: the colour scale, red to blue
 STRIPE = 0.08                  # m between scan lines
 EVERY = 1.0                    # s: the model is made anew at most this often
 MOST = 400_000                 # corners in the model at most (quest/render.py: room on the graphics chip)
-SAMPLES = 120                  # a depth picture is taken in at about this many points across
+SAMPLES = 160                  # a depth picture is taken in at about this many points across
+LEVEL = 0.95                   # the surface: where at least two pictures saw something
 
 # The colours: one small picture. Left 3/4: near to far; right 1/4: fixed colours. The top rows are a little lighter: the
 # scan lines (v counts in STRIPEs, and repeats).
@@ -118,7 +121,7 @@ class Belief:
             self.grid = self.planner = self.follower = self.pose = None
             self.volume, self.corner = None, None
             self.waiting, self.built, self.version, self.model = deque(maxlen=12), 0.0, 0, None
-            self.changed, self.sightings = False, 0
+            self.changed, self.sightings, self.trusted = False, 0, 2.5
 
     # --- from the robot's thread: cheap ---------------------------------------------------------------
     def add(self, frame, grid, follower=None) -> None:
@@ -134,8 +137,9 @@ class Belief:
             self.follower = follower
             self.planner = getattr(follower, "planner", None)
             self.pose = frame.pose
-            self.waiting.append((d[::step, ::step].astype(np.float32), step, frame.intr, frame.pose,
-                                 None if surface is None else surface[::step, ::step]))
+            self.trusted = grid.near_field
+            self.waiting.append((np.array(d, np.float32), step, frame.intr, frame.pose,
+                                 None if surface is None else np.array(surface, bool)))
             self.changed = True
         self._wake.set()
 
@@ -175,13 +179,15 @@ class Belief:
                 self.volume = np.zeros((n, n, int(round(HEIGHT / RES))), np.float32)
             self._sightings(depth, step, intr, pose, surface)
 
-    def _sightings(self, d, step, intr, pose, surface) -> None:
-        """Into the volume: +1 where the picture met something, a little less where it looked through."""
+    def _sightings(self, full, step, intr, pose, surface) -> None:
+        """Into the volume: +1 where the picture met something (once per cell), less where it looked through."""
+        from robot.mapping import _smeared
+        ok = np.isfinite(full) & (full > 0.15) & (full < self.trusted) & ~_smeared(full)
+        if surface is not None:
+            ok &= ~surface                             # (mirrors and glass: what they show is not there)
+        d, ok = full[::step, ::step], ok[::step, ::step]
         H, W = d.shape
         v, u = np.mgrid[0:H, 0:W]
-        ok = np.isfinite(d) & (d > 0.15) & (d < 5.0)
-        if surface is not None:
-            ok &= ~surface.astype(bool)                # (mirrors and glass: what they show is not there)
         u, v, dd = u[ok] * step + step / 2, v[ok] * step + step / 2, d[ok]
         xc, yc = (u - intr.cx) / intr.fx, (v - intr.cy) / intr.fy
         th, ph = math.radians(pose.yaw_deg), math.radians(pose.pitch_deg)
@@ -200,9 +206,9 @@ class Belief:
         for t in (0.3, 0.5, 0.65, 0.78, 0.88):
             keep = dd * t < dd - 0.12
             k, _ = cells(eye + ray[keep] * (dd[keep] * t)[:, None])
-            flat[k] = np.maximum(flat[k] - 0.6, 0)
-        k, inside = cells(eye + ray * dd[:, None])
-        np.add.at(flat, k, np.where(dd < 2.5, 1.0, 0.5)[inside])       # (further than its map trusts: half)
+            flat[k] = np.maximum(flat[k] - 1.0, 0)
+        k, _ = cells(eye + ray * dd[:, None])
+        flat[np.unique(k)] += 1.0                      # (one picture is one sighting, however many of its points land there)
         np.minimum(flat, 20, out=flat)
         self.sightings += 1
 
@@ -220,10 +226,11 @@ class Belief:
         nz = np.argwhere(vol > 0.5) if vol is not None else ()
         if len(nz):
             lo, hi = np.maximum(nz.min(0) - 2, 0), np.minimum(nz.max(0) + 3, vol.shape)
-            field = gaussian_filter(vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]], 1.0)
-            if field.max() > 0.8 and min(field.shape) >= 2:
+            # Smoothed a little: a surface seen by one picture peaks at about 0.55 after this, by two at 1.1.
+            field = gaussian_filter(vol[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]], 0.7)
+            if field.max() > LEVEL and min(field.shape) >= 2:
                 for step in (1, 2, 3):
-                    p, tri, nrm, _ = marching_cubes(field, 0.8, step_size=step)
+                    p, tri, nrm, _ = marching_cubes(field, LEVEL, step_size=step)
                     if len(p) <= MOST * 0.8:
                         break
                 p = self.corner + (p + lo) * RES

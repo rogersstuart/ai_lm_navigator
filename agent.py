@@ -125,10 +125,11 @@ def _write_trace(path, trace, result):
 
 
 def build_robot(c, args):
-    """The robot's own software on controller `c`: (sensor, grid, recorder, follower)."""
+    """The robot's own software on controller `c`: (sensor, grid, recorder, follower). `args.grid`: the map it already
+    has (robot/keeper.py), else it starts with an empty one."""
     sensor = ThorSensorSource(c, depth_source=make_depth_source(args.depth, args.depth_scale),
                               localizer=make_localizer(c, args.localize, args.odom_noise, args.vo))
-    grid, recorder = OccupancyGrid(), Recorder(smooth=args.smooth, substeps=args.substeps)
+    grid, recorder = getattr(args, "grid", None) or OccupancyGrid(), Recorder(smooth=args.smooth, substeps=args.substeps)
     return sensor, grid, recorder, Follower(c, sensor, grid, Planner(grid), recorder=recorder)
 
 

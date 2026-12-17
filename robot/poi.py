@@ -82,12 +82,14 @@ class PoiAgent(VisionAgent):
         super().__init__(*args, **kw)
         self.pins: list[Pin] = []
         self.calls = 0
+        self.looked_from: list = []                   # where this job took its photos from
 
     # --- photos -----------------------------------------------------------------
     def _photo(self) -> View:
         """The current view plus a high-resolution photo of it (3 x 3 tiles of the sensor image), so
         any part can be enlarged later without turning back to it."""
         v = View(self.sensor.read())
+        self.looked_from.append((v.frame.pose.x, v.frame.pose.z))
         v.photo = None
         if hasattr(self.c, "zoom_image"):
             t = [k / 3 for k in range(4)]
@@ -226,7 +228,32 @@ class PoiAgent(VisionAgent):
                 goal = far[0] if far else self.frontiers[-1]
                 best = Pin(len(self.pins) + 1, "unexplored edge of the map", "edge", goal, 5)
                 self.pins.append(best)
+            elif (goal := self._not_looked_from(here)) is not None:
+                # The map may be complete from earlier jobs (robot/keeper.py), but GPT has not seen those parts of the
+                # room with THIS target in mind: go and look from there.
+                best = Pin(len(self.pins) + 1, "part of the room not looked at in this search", "edge", goal, 5)
+                self.pins.append(best)
         return best
+
+    def _not_looked_from(self, here, far=2.0):
+        """The nearest open floor more than `far` from everywhere this search has looked from (or None)."""
+        g = self.grid
+        if g.origin is None:
+            return None
+        rows, cols = np.nonzero(g.prob() < g.free_thr)
+        if not len(rows):
+            return None
+        x = (cols - g.n / 2 + 0.5) * g.res + g.origin[0]
+        z = (rows - g.n / 2 + 0.5) * g.res + g.origin[1]
+        tried = self.looked_from + [p.xz for p in self.pins if p.kind == "edge"] + list(self.blocked)
+        if tried:
+            gap = np.min(np.hypot(x[:, None] - np.array([t[0] for t in tried]), z[:, None] - np.array([t[1] for t in tried])), 1)
+            keep = gap > far
+            x, z = x[keep], z[keep]
+        if not len(x):
+            return None
+        k = int(np.argmin(np.hypot(x - here[0], z - here[1])))
+        return float(x[k]), float(z[k])
 
     def _visit(self, pin: Pin) -> None:
         """Walk to a pin and photograph it. No GPT involved."""

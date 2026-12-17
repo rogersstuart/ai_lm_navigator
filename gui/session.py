@@ -160,7 +160,9 @@ class Session:
         self.room: dict | None = None
         self._s = {"phase": "idle", "message": "", "room": None, "robot": None, "pins": [], "trail": [],
                    "status": "", "pics": {}, "sight": None, "spots": [], "results": [], "drill": None, "aim": None, "aim_id": None, "holding": None, "in_hand": None, "manual": False, "waits": None, "room_version": 0, "run": None, "outcome": None, "goal": None, "target": None}
+        self.keeper = None                            # robot/keeper.py: the robot's map, from the moment a room is loaded
         threading.Thread(target=self._work, daemon=True, name="simulator").start()
+        threading.Thread(target=self._mapping, daemon=True, name="mapping").start()
 
     @staticmethod
     def _openai(key):
@@ -362,7 +364,7 @@ class Session:
         command = parse(d["arm"]) if d.get("arm") else None
         now = time.monotonic()
         dt, self._steer_at = now - self._steer_at, now
-        if not self.sim.acquire(timeout=0.05):
+        if not self.sim.acquire(timeout=0.2):        # (the robot may be taking a picture for its map: up to ~0.17 s)
             return {"ok": False}
         try:
             with self._lock:
@@ -400,6 +402,37 @@ class Session:
 
     def stop(self) -> None:
         self.stop_flag.set()
+
+    def _mapping(self) -> None:
+        """Between jobs the robot still maps: a picture whenever it has been moved, turned or the room has changed.
+        Only while nobody else moves it (a job maps by itself)."""
+        while True:
+            time.sleep(0.25)
+            keeper = self.keeper
+            if keeper is None or self._s["phase"] != "ready" or not keeper.due():
+                continue
+            try:
+                # Holding the robot only for the picture and for adding it to the map, not while the depth model works:
+                # somebody steering it would feel that.
+                if not self.sim.acquire(blocking=False):
+                    continue
+                try:
+                    if keeper is not self.keeper or self._s["phase"] != "ready":
+                        continue
+                    event, here = keeper.picture()
+                finally:
+                    self.sim.release()
+                frame = keeper.depth_of(event)
+                if not self.sim.acquire(timeout=0.5):
+                    continue
+                try:
+                    if keeper is self.keeper and self._s["phase"] == "ready":     # (a job may have started meanwhile)
+                        keeper.add(frame, here)
+                finally:
+                    self.sim.release()
+            except Exception:                         # (never in anybody's way; it tries again after the next move)
+                traceback.print_exc()
+                keeper.noted()
 
     def close(self) -> None:
         self.stop_flag.set()
@@ -463,6 +496,7 @@ class Session:
         self._hand_empty()
         self._set(room=None, robot=None, pins=[], trail=[], outcome=None, status="", pics={})
         self.belief.clear()
+        self.keeper = None
         self.live.load(scenes_dir() / "scenes" / "ithor" / f"{room}_physics.xml")      # side by side
         try:
             if self.c is None:
@@ -482,6 +516,10 @@ class Session:
         with self._lock:
             self._pics["plan"] = _jpeg(plan, 90)
         self.live.wait_loaded()
+        from robot.keeper import MapKeeper
+        self.keeper = MapKeeper(self.c)
+        self.keeper.on_picture = self.belief.add
+        self.keeper.look()                            # (it maps from the moment it is switched on)
         self._show_start()
         self._set(phase="ready", room=room, message="")
 
@@ -525,7 +563,9 @@ class Session:
                              here=here, model=model, max_steps=max_steps, depth="neural", depth_scale="ground",
                              localize=False, odom_noise=0.03, vo=False, smooth=False, substeps=1,
                              debug=False, verbose=False, trace=None)
+            args.grid = self.keeper.grid              # (it starts from what it knows of this room)
             result, _ = robot_agent.run_episode(self.c, args, watch)
+            self.keeper.noted()
             return verdict(result, goal, target)
         self._filmed(log, job)
 
@@ -583,7 +623,8 @@ class Session:
                 return dict(ok=False, title=f"The {self._s['in_hand']} is still in its hand", drill="grab", at=time.time(),
                             detail="Take over and put it down first.")
             watch.log(f"Somebody pointed at: {name}")
-            r = drills.grab(self.c, oid, watch=watch, log=watch.log)
+            r = drills.grab(self.c, oid, watch=watch, log=watch.log, grid=self.keeper.grid)
+            self.keeper.noted()
             self.live.drain(watch.check_stop)
             self.grabber = watch.grabber
             self._set(holding=name.lower() if r["ok"] else None,

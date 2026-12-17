@@ -53,6 +53,11 @@ class Follower:
         "arrived" within `arrive_m` + 10 cm of it. `side`: fn((x, z)) -> how many metres of
         detour it is worth NOT to stand there (inf = never). `avoid`: places beside the object that have already been tried in vain."""
         arrive_m = self.arrive_m if arrive_m is None else arrive_m
+        rest = getattr(self.c, "HEAD_TILT", None)
+        if rest is not None and hasattr(self.sensor, "tilt") and self.sensor.tilt() != rest:
+            # Drive with the head where it rests (level): tilted down, the map gets twice the phantom obstacles.
+            down = rest - self.sensor.tilt()
+            self._step("LookDown" if down > 0 else "LookUp", degrees=abs(down))
         stuck, path, since_replan, state, wi = 0, None, 99, "ALIGN", 1
         spot, travelled = None, 0.0
         for i in range(max_actions):

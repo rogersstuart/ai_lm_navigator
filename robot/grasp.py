@@ -61,6 +61,9 @@ class Grabber:
     TRUST_HEAD = 1.6                                  # metres: measured by the head from nearer, a big thing needs no more
     ARM_FROM = 1.05                                   # metres: farther away than it can reach, the arm stays folded
     TRIES = 8                                         # standing places
+    # Tilt the head at the target (pointed at, and to measure it). Measured 2026-12-16: a mug on the floor 0.9 m ahead is
+    # found at once instead of never; exam grabs (27, --real) 26 with it, 25 level, with less turning.
+    LOOK_AT = True
 
     def __init__(self, c, sensor, follower, recorder, dbg=None, log=print) -> None:
         self.c, self.sensor, self.follower, self.recorder = c, sensor, follower, recorder
@@ -119,9 +122,9 @@ class Grabber:
         return to_map(pos, at), to_map(fwd, at, False), to_map(up, at, False)
 
     def _head_axes(self):
-        at = self._at()
-        return (to_map(np.array([0, 0, self.sensor.cam_height]), at), to_map(np.array([0, 1.0, 0]), at, False),
-                np.array([0, 0, 1.0]))
+        at, p = self._at(), math.radians(self.sensor.tilt())
+        return (to_map(np.array([0, 0, self.sensor.cam_height]), at), to_map(np.array([0, math.cos(p), -math.sin(p)]), at, False),
+                to_map(np.array([0, math.sin(p), math.cos(p)]), at, False))
 
     def _away(self) -> float:
         return math.dist(self._at()[:2], self.target.p[:2])
@@ -595,7 +598,28 @@ class Grabber:
         return levels
 
     # --- 2. observe: what stands around it? --------------------------------------------------------------
+    def _look_at(self, point) -> None:
+        """Tilt the head (its servo) so that `point` is in the middle of its pictures, if it is not already near."""
+        if self.LOOK_AT and point is not None:
+            self.tilt_towards(self.c, self.sensor, self.recorder, point)
+
+    @staticmethod
+    def tilt_towards(c, sensor, recorder, point=None) -> None:
+        """Tilt the head at `point` (map coordinates; None: level again, as it rests to drive: tilted, its map gets
+        twice the phantom obstacles, floor seen steeply that a small depth error lifts into the obstacle band)."""
+        if point is None:
+            want = getattr(c, "HEAD_TILT", 0.0)
+        else:
+            x, y, _ = sensor.pose_now()
+            want = math.degrees(math.atan2(sensor.cam_height - point[2], max(math.dist((x, y), point[:2]), 0.1)))
+            want = min(60.0, max(-30.0, round(want)))
+        now = sensor.tilt()
+        if abs(want - now) >= 4 or (point is None and want != now):
+            recorder.step(c, "LookDown" if want > now else "LookUp", degrees=abs(want - now))
+
     def _take_head_view(self) -> None:
+        if self.thing is not None:
+            self._look_at(self.thing.p)
         raw = getattr(self.sensor.depth_source, "raw", None)
         if raw is not None:
             pos, fwd, up = self._head_axes()

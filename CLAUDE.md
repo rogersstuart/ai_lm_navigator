@@ -163,8 +163,20 @@ Snapdragon NPU, ~60 ms instead of ~430 ms, <1% different. WSL can't reach the NP
 Python runs it, talking through a pipe; falls back to the CPU (`NAV_NPU=0` forces that). Save the model
 from a live session, not with `ort.ModelCompiler`: that file runs 3x slower.
 
-**Camera: fixed, zoom only (user decision).** Pan/tilt was tried and dropped as too complicated: to
-look elsewhere the robot turns its body. GPT's `zoom` points at something in a picture and gets a sharp
+**Camera: tilt servo on the head, no pan (user decision 2026-12-16; was "fixed, zoom only").** Level, the head
+camera (1.58 m up, 90 degrees) sees no floor nearer than 1.6 m: things dropped near the robot were invisible. Both head
+cameras sit on one bar that tilts (`MujocoController.HEAD_TILT`, `LookDown`/`LookUp`, -30..60 degrees); the robot reads
+the angle like an arm joint (`ThorSensorSource.tilt`). To look sideways it still turns its body. It DRIVES level
+(`Follower.goto` levels it): tilted 20 degrees, the map got twice the phantom obstacles (floor seen steeply, a small depth
+error lifts it into the obstacle band) and 4 of 8 drives past a moved chair arrived instead of 8. It tilts to LOOK at a
+target (`Grabber.LOOK_AT`, `tilt_towards`; drills `--level` turns it off): a mug on the floor 0.9 m ahead is seen at once
+instead of never; 27 exam grabs: 26 with it, 25 level. The lift goes down to 0.25 m (was 0.40; user approved, the rails
+already reached): things on the floor 12 of 18 (tomato and lettuce too wide for the hand, small low potatoes and an egg
+not yet), exam unchanged. Floor drill: scratch `floordrill.py`, not in the repo yet.
+**The robot keeps its map** (`robot/keeper.py`, user request): from the moment a room is loaded, between jobs too (a
+picture whenever it is moved, turned or the room changes); jobs start from it (`args.grid`, `drills.grab(grid=)`), the
+look-around before a grab is skipped where the map knows the area (`_knows_around`), the X-ray keeps growing. Search
+falls back to "parts of the room not looked at in THIS search" when the map has no unexplored edges left. GPT's `zoom` points at something in a picture and gets a sharp
 close-up of it (a crop from a high-resolution camera). Synonyms count (`robot/targets.py`: a cup is a
 mug). To debug driving, compare exact vs model depth offline: the planner is fine, the map is what breaks.
 
