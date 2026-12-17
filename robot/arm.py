@@ -188,7 +188,8 @@ def add_arm(spec):
 
     def hub(body, name, pos, r, half, rgba, **kw):
         geom(body, name, G.mjGEOM_CYLINDER, pos, [r, half, 0], rgba, **kw)
-    hub(base, "base_disc", [0, 0, .09], .19, .07, dark)
+    # Solid: things that roll or are knocked against the robot stop at it (it reaches down to 2 cm).
+    hub(base, "base_disc", [0, 0, .09], .19, .07, dark, solid=True, friction=[.5, .01, .001])
     hub(base, "base_ring", [0, 0, .045], .193, .008, accent)           # the bumper ring (robot/mujoco_sim.py)
     for k, (x, y, yaw) in enumerate(((0, .19, 0), (.022, .188, 45), (-.022, .188, -45))):     # floor distance sensors
         a = math.radians(yaw) / 2

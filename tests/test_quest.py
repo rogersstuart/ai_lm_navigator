@@ -262,10 +262,11 @@ def test_arm_and_driving_at_once(base, s):
         head = g.look(manual=True, arm=_arm(3, preset="fold", jaw=-1))
         if (head["arm"] or {}).get("folded"):
             break
-    assert head["arm"]["folded"]
+    assert head["arm"]["folded"], (head["arm"], head.get("task"), head.get("status"))
     for _ in range(250):                              # straight on: it stops at the furniture, and never inside it
         g.look(manual=True, drive=1.0)
-        assert c._clear(c.x, c.z)
+        assert c._clear(c.x, c.z), ("inside", c.m.body(c.m.geom_bodyid[c.touched_geom]).name,
+                                    c.d.geom_xpos[c.touched_geom].round(2).tolist(), round(c.x, 2), round(c.z, 2))
     assert "in the way" in g.look(manual=True, drive=1.0)["status"]
     g.look()
     assert not s.snapshot()["manual"]

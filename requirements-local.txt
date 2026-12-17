@@ -9,7 +9,7 @@ imageio
 imageio-ffmpeg
 torch                # depth model (CPU is fine: ~0.4 s per frame)
 transformers>=4.45
-opencv-python        # --vo
+opencv-python        # --vo, the camera model (robot/camera_model.py), stereo
 zstandard            # tools/get_mujoco_scenes.py
 pyarrow
 ompl>=2.0            # arm paths (RRT-Connect, the planner MoveIt uses)

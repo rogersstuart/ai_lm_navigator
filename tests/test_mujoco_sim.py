@@ -172,6 +172,24 @@ def test_closeup_is_the_same_picture_only_sharper(c):
     assert err < 8 and err < shifted / 2, (err, shifted)
 
 
+def test_the_robot_gets_pictures_from_real_cameras(c):
+    """Lens, sensor and processing (robot/camera_model.py): not the renderer's perfect picture, and a zoom past the
+    sensor's pixels has no more detail than they hold."""
+    import cv2
+    import numpy as np
+    _near_the_mug(c)
+    win = (0.47, 0.47, 0.53, 0.53)                    # 6 % of the picture: 156 sensor pixels shown on 160
+    real, zoom = c.step("Pass").frame, c.zoom_image(win)
+    c.camera_effects = False
+    try:
+        clean, clean_zoom = c.step("Pass").frame, c.zoom_image(win)
+    finally:
+        c.camera_effects = True
+    assert np.abs(real.astype(float) - clean).mean() > 2
+    detail = lambda p: cv2.Laplacian(cv2.cvtColor(p, cv2.COLOR_RGB2GRAY), cv2.CV_64F).var()
+    assert detail(zoom) < detail(clean_zoom), (detail(zoom), detail(clean_zoom))
+
+
 def test_zoom_shows_what_was_pointed_at(c):
     from test_brain import _reply
     for turn_away in (0, 90):                         # still facing it / it was an earlier picture

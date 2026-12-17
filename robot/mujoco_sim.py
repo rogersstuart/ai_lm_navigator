@@ -24,6 +24,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 
 from robot import arm as scara
@@ -88,6 +89,10 @@ class MujocoController:
             self._index(json.loads(xml.with_name(f"{scene}_physics_metadata.json").read_text()))
             self.camera.load(xml)
             self._free = None
+            from robot.camera_model import hand_camera, head_camera
+            self._cams, self._fx_rng = {"head": head_camera(), "hand": hand_camera()}, np.random.default_rng(0)
+            for cam in self._cams.values():
+                cam.reset(self._fx_rng)
             self.scene = scene
             print(f"[mujoco] {scene} loaded, rendering on {self.camera.gpu}")
         self._mj.mj_resetData(self.m, self.d)          # objects back in place, arm folded
@@ -479,7 +484,7 @@ class MujocoController:
         """A sharp close-up of part of the current picture; the camera itself doesn't move."""
         if self.on_photo:
             self.on_photo()
-        return self.camera.rgb_part(*self._axes(), window)
+        return self._real(self.camera.rgb_part(*self._axes(), window), meter=False, window=window)
 
     HEAD_PAIR = 0.12                                  # metres from the main camera to a second one on its right (0 = none)
     # The head (both cameras on one bar) tilts on a servo, -30 (up) to 60 degrees (down): `LookDown` / `LookUp`. The robot
@@ -498,7 +503,8 @@ class MujocoController:
         fwd2 /= np.linalg.norm(fwd2)
         up2 = up - nod * fwd + roll * right
         up2 -= (up2 @ fwd2) * fwd2
-        return self.camera.rgb(eye + self.HEAD_PAIR * right, fwd2, up2 / np.linalg.norm(up2))
+        # (exposure and white balance as the first camera's: the pair is set alike)
+        return self._real(self.camera.rgb(eye + self.HEAD_PAIR * right, fwd2, up2 / np.linalg.norm(up2)), meter=False)
 
     def _sees(self, o, eye, fwd, up) -> bool:
         """Is any sampled point of the object in frame with nothing solid in front of it?"""
@@ -654,8 +660,27 @@ class MujocoController:
             self.on_photo()
         pos, fwd, up = scara.camera(self.real_arm()["q"])          # (from where it really is)
         self._show()
-        return self.camera.rgb_part(self.to_world(pos), self.to_world(fwd, False),
-                                    self.to_world(up, False), window)
+        pos, fwd, up = self.to_world(pos), self.to_world(fwd, False), self.to_world(up, False)
+        pic = self.camera.rgb_part(pos, fwd, up, window)
+        if not self.camera_effects:
+            return pic
+        depth = self.camera.true_depth(pos, fwd, up)               # (only for what is out of focus: see camera_model)
+        h, w = depth.shape
+        depth = depth[int(window[1] * h):max(int(window[3] * h), int(window[1] * h) + 1),
+                      int(window[0] * w):max(int(window[2] * w), int(window[0] * w) + 1)]
+        depth = cv2.resize(depth, pic.shape[1::-1], interpolation=cv2.INTER_NEAREST)
+        return self._cams["hand"].picture(pic, self._fx_rng, window, depth, meter=tuple(window) == (0.0, 0.0, 1.0, 1.0))
+
+    # Real cameras: lens, sensor and the camera's own processing (robot/camera_model.py). Only on what the robot's
+    # cameras deliver, never on the pictures for people. `python -m robot.drills ... --clean-cameras` or NAV_CAMERA_FX=0
+    # turns it off.
+    camera_effects = os.getenv("NAV_CAMERA_FX", "1") != "0"
+
+    def _real(self, pic, meter=True, window=(0.0, 0.0, 1.0, 1.0)) -> np.ndarray:
+        """A head camera's picture as the camera would deliver it."""
+        if not self.camera_effects:
+            return pic
+        return self._cams["head"].picture(pic, self._fx_rng, window, meter=meter)
 
     TOF_FOV, TOF_N = 45.0, 8
 
@@ -831,7 +856,7 @@ class MujocoController:
                          "axisAlignedBoundingBox": {"size": dict(zip(
                              "xzy", (float(q) for q in o["size"])))}})
         self.last_event = SimpleNamespace(
-            frame=self.camera.rgb(eye, fwd, up),
+            frame=self._real(self.camera.rgb(eye, fwd, up)),
             depth_frame=self.camera.true_depth(eye, fwd, up) if self.want_depth else None,
             metadata={"lastActionSuccess": ok, "actionReturn": ret, "fov": float(self.fov),
                       "objects": objs, "sceneName": self.scene,

@@ -201,10 +201,27 @@ than 1.6 m, and the simulated body only collided from 8 cm up. Now:
 - Drill: `python -m robot.drills drive FloorPlan1 FloorPlan2 FloorPlan5 FloorPlan10 FloorPlan11 --starts 5 --clutter 3
   --seed 11` (small things put on the way; `--no-floor-sensors` to compare): 25 of 25 arrived and 27 bumps with the
   sensors, 24 of 25 and 70 bumps without. Moved-chair drives: 8+8 of 16, 25 bumps (39 the day before). Grab exam (27,
-  --real) unchanged: 25. Rearranged things may be inside the robot's 2 cm-high outline now: the headset test waits for a
-  frame in which it had the robot (none while the map keeper takes a picture).
+  --real) unchanged: 25. The headset test waits for a frame in which it had the robot (none while the map keeper takes a
+  picture).
 They tell the robot THAT something is there, not WHAT: finding a dropped thing in a search still needs the head to look
 down (offered, not yet approved).
+The base disc is solid in the physics too (things rolling or knocked against the robot stop at it). Headset tests
+`test_arm_and_driving_at_once` (robot found inside something) and `test_rearranging` (beam never reaches the chair) fail
+now and then in the full suite, with and without the camera model, and pass alone: they depend on where earlier tests leave
+the robot.
+**Real cameras (`robot/camera_model.py`, user request 2026-12-17):** the robot's pictures (both head cameras, the zoom, the
+hand camera) go through a lens, a sensor and a camera's processing: softer corners, colour fringes, darker corners,
+photon + read noise per colour (cleaner when many sensor pixels are binned into one), a Bayer mosaic when a picture pixel is
+about one sensor pixel, clipping, auto exposure and white balance each a little off, muted colours, sharpening. A zoom past
+the sensor's pixels (12 MP head, 2592 px across the 90 degrees) is soft and grainy like digital zoom; the fixed-focus hand
+camera (5 MP, focus 25 cm) blurs what is very near (thin-lens circle of confusion from the simulator's depth: used for
+that only). Left out on purpose: lens distortion (a real robot straightens its pictures from a calibration) and motion
+blur (it takes pictures standing still). Never on what people see (live view, headset: `mirror.camera_effects = False`).
+~21 ms a head picture, ~56 ms a hand picture. Off: `NAV_CAMERA_FX=0`, drills `--clean-cameras`. Measured with it: grab exam
+(27, --real) 25 (same two misses as without), floor drill 15 of 18 (16 without; a 12 cm tomato at the hand's limit),
+clutter drives 24 of 25 and 26 bumps (25 and 27 without; the miss is the egg-beside-the-robot case, which fails without
+it too with other clutter). Depth model error on single pictures unchanged (39-76% either way). Searching with the real
+GPT on these pictures is not measured yet (costs money).
 
 **Hard rule from the user: no fake depth.** Any depth that reaches GPT (map, distances, remembered
 objects) comes from the depth model. `--brain vision` refuses `--depth thor`; simulator depth exists

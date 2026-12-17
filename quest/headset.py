@@ -87,6 +87,9 @@ class Headset:
                 if self.closed:                       # switched off meanwhile: leave no renderer behind
                     mirror.stop()
                     return
+                # What people see, at the best quality: not through the robot's camera model (robot/camera_model.py),
+                # not even when they look through its eyes.
+                mirror.camera_effects = False
                 self.mirror = mirror
             else:
                 self.mirror.reset(room)

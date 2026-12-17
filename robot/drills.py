@@ -522,6 +522,8 @@ def main() -> None:
     ap.add_argument("--level", action="store_true", help="never tilt the head at the target (Grabber.LOOK_AT off)")
     ap.add_argument("--clutter", type=int, default=0, help="drive: put this many small things on the floor in the way")
     ap.add_argument("--no-floor-sensors", action="store_true", help="without the low distance sensors on the base")
+    ap.add_argument("--clean-cameras", action="store_true", help="perfect pictures, without lens, sensor and processing "
+                    "(robot/camera_model.py)")
     ap.add_argument("-v", action="store_true", help="print what the robot says (for failures)")
     args = ap.parse_args()
     c, done = None, []
@@ -537,6 +539,7 @@ def main() -> None:
     if args.tilt is not None:
         MujocoController.HEAD_TILT = args.tilt
     MujocoController.has_floor_tof = not args.no_floor_sensors
+    MujocoController.camera_effects = not args.clean_cameras
     from robot.grasp import Grabber
     Grabber.LANDMARK = args.landmark
     Grabber.LOOK_AT = not args.level
