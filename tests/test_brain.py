@@ -18,7 +18,6 @@ from robot.memory import ObjectMemory
 from robot.planner import Planner
 from robot.runner import Recorder
 from robot.sensors import Pose, ThorSensorSource
-from robot.topdown import render_topdown
 
 PX = 120
 FRIDGE = (2.7, 2.7)                                   # centre of its near face is ~(2.4, 2.4)
@@ -146,7 +145,7 @@ def test_finds_hidden_target_end_to_end():
     assert a.recorder.path_len > 3.0                  # really drove around the divider
 
 
-def test_frames_and_map_are_sent_every_decision():
+def test_frames_and_no_map_are_sent_every_decision():
     _, a, client = _agent(lambda req: _reply(action="turn", degrees=45))
     a.run(3)
     counts = []
@@ -155,7 +154,8 @@ def test_frames_and_map_are_sent_every_decision():
         counts.append(sum(p["type"] == "image_url" for p in parts))
         assert all(p["image_url"]["url"].startswith("data:image/jpeg;base64,")
                    for p in parts if p["type"] == "image_url")
-    assert counts == [4, 2, 2]                        # sweep: 3 views + map; then 1 view + map
+    assert counts == [3, 1, 1]                        # sweep: 3 views; then 1 view (no picture of the map: CLAUDE.md)
+    assert not any("MAP" in p.get("text", "") for req in client.requests for p in req["messages"][1]["content"])
 
 
 def test_done_is_checked_and_bad_input_is_survivable():
@@ -247,18 +247,6 @@ def test_odometry_counts_motion_before_the_first_read():
     c.step("RotateLeft", degrees=90)
     err = (sensor.read().pose.yaw_deg - c.yaw + 180) % 360 - 180
     assert abs(err) < 12, err
-
-
-def test_topdown_is_heading_up():
-    g = OccupancyGrid()
-    g.origin = (0.0, 0.0)
-    gx, gz = g.world_to_cell(1.5, 0.0)                # a wall due +x of the robot
-    g.log[gz - 4:gz + 5, gx - 4:gx + 5] = 5.0
-    for yaw, (row, col) in {90.0: (0, 1), 0.0: (1, 2), 180.0: (1, 0), 270.0: (2, 1)}.items():
-        img = render_topdown(g, Pose(0, 0, yaw, 1.5), size=300)
-        black = np.argwhere((img == 0).all(axis=2))
-        r, c = black.mean(axis=0)
-        assert (int(r // 100), int(c // 100)) == (row, col), (yaw, r, c)
 
 
 def test_schema_is_strict():

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -55,17 +56,22 @@ def main() -> None:
                 print(f"{scene:14s} {target:12s} | (absent, skipped)")
                 continue
             args.scene, args.target = scene, target
+            from robot.brain import VisionBrain
+            used = dict(VisionBrain.used)
+            t0 = time.time()
             try:
                 res, _ = run_episode(c, args)
             except Exception as e:                      # one bad episode shouldn't kill the batch
                 print(f"{scene:14s} {target:12s} | ERROR {e!r}")
                 continue
+            res.update({k: VisionBrain.used[k] - used[k] for k in used}, seconds=time.time() - t0)
             rows.append(res)
             by_target[target].append(res)
             print(f"{scene:14s} {target:12s} | success={int(res['success'])} "
                   f"claimed={int(res['claimed'])} ({res['reason']}) "
                   f"steps={res['steps']:2d} spl={res['spl']:.2f} "
-                  f"path={res['path_len']:.1f}m short={res['shortest']}")
+                  f"path={res['path_len']:.1f}m short={res['shortest']} "
+                  f"gpt={res['calls']} tokens in={res['in']} out={res['out']} {res['seconds']:.0f}s", flush=True)
     c.stop()
 
     def agg(rs):
@@ -81,8 +87,9 @@ def main() -> None:
             print(f"{t:12s} n={n:2d}  SR={sr:.2f}  SPL={spl:.2f}")
     n, sr, spl = agg(rows)
     false_claims = sum(r["claimed"] and not r["success"] for r in rows)
-    print(f"\n=== OVERALL ({args.brain})  n={n}  SR={sr:.2f}  SPL={spl:.2f}  "
-          f"false claims={false_claims} ===")
+    print(f"\n=== OVERALL ({args.brain})  n={n}  SR={sr:.2f}  "
+          f"SPL={spl:.2f}  false claims={false_claims}  GPT questions={sum(r['calls'] for r in rows)}  tokens "
+          f"in={sum(r['in'] for r in rows)} out={sum(r['out'] for r in rows)} ===")
 
 
 if __name__ == "__main__":

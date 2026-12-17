@@ -22,15 +22,13 @@ from robot.brain import (_INT, _NUM, _NUMS, _STR, VisionAgent, VisionBrain, View
                          _side, _wrap)
 from robot.perception import localize_box
 from robot.targets import describe
-from robot.topdown import render_topdown
 
 SURVEY_PROMPT = """You are the eyes and judgement of a home robot that is searching for a TARGET. You \
 do not drive: you look at photos and say which places are worth checking. The robot pins them on its \
 map, zooms in on them, walks to the best ones and shows you what it finds.
 
-You get photos (some are CLOSE-UPS of part of another photo) and a top-down MAP (robot = red triangle, \
-facing up; blue numbers = places already pinned). Image coordinates are [x, y] from 0 to 1: x 0=left, \
-y 0=top.
+You get photos (some are CLOSE-UPS of part of another photo). Image coordinates are [x, y] from 0 to 1: \
+x 0=left, y 0=top.
 
 Answer with:
 - scene: one sentence on what these photos show and where the target would sensibly be.
@@ -57,10 +55,10 @@ SURVEY_SCHEMA = _obj(
 
 
 class PoiBrain(VisionBrain):
-    def survey(self, target: str, views, topdown, situation: str) -> dict:
-        return self._ask(SURVEY_PROMPT, f"TARGET: {describe(target)}\n{situation}",
-                         list(views) + [("MAP (top-down, robot faces up)", topdown)],
-                         "survey", SURVEY_SCHEMA)
+    # Photos only. Sending the top-down map as well (until 2026-12-17) did not help: with the real GPT, 11 searches each,
+    # 8 found and 2 wrong claims with it, 9 and 1 without; it was ~12% of the input tokens (CLAUDE.md).
+    def survey(self, target: str, views, situation: str) -> dict:
+        return self._ask(SURVEY_PROMPT, f"TARGET: {describe(target)}\n{situation}", list(views), "survey", SURVEY_SCHEMA)
 
 
 @dataclass
@@ -72,11 +70,16 @@ class Pin:
     chance: float
     open: bool = True                                 # False once checked or unreachable
     peeked: bool = False                              # already zoomed in on from a distance
+    height: float = 0.9                               # metres above the floor (counters are ~0.9 m high)
 
 
 class PoiAgent(VisionAgent):
     PEEKS = 3                                         # close-ups per look-around
     MERGE_M = 0.6                                     # nearer than this = the same place
+    # When GPT does not see the target at eye height, look around once more with the head tilted down (user request
+    # 2026-12-17): level, the head camera sees no floor nearer than 1.6 m, so a thing dropped by the robot is invisible.
+    LOOK_DOWN = 40.0                                  # degrees (0 = never)
+    LOW = 0.45                                        # a pin lower than this (m) is looked at with the head tilted
 
     def __init__(self, *args, **kw) -> None:
         super().__init__(*args, **kw)
@@ -104,6 +107,34 @@ class PoiAgent(VisionAgent):
             out.append(self._photo())
         return out
 
+    def _can_tilt(self) -> bool:
+        return self.LOOK_DOWN > 0 and hasattr(self.c, "HEAD_TILT") and hasattr(self.sensor, "tilt")
+
+    def _tilt(self, point=None) -> None:
+        """Tilt the head at `point` (x, z, height), or level again (None). (Like Grabber.tilt_towards, without
+        importing robot/grasp.py in the middle of a search: that held up the app's live view for a quarter second.)"""
+        want = getattr(self.c, "HEAD_TILT", 0.0)
+        if point is not None:
+            x, z, _ = self.sensor.pose_now()
+            want = math.degrees(math.atan2(self.sensor.cam_height - point[2], max(math.dist((x, z), point[:2]), 0.1)))
+            want = min(60.0, max(-30.0, round(want)))
+        now = self.sensor.tilt()
+        if abs(want - now) >= 1:
+            self.recorder.step(self.c, "LookDown" if want > now else "LookUp", degrees=abs(want - now))
+
+    def _down_photos(self) -> list[View]:
+        """The same three directions as `_sweep_photos`, back the other way, with the head tilted down. Kept out of the
+        map: tilted, depth lifts the floor into phantom obstacles."""
+        out = []
+        self.recorder.step(self.c, "LookDown", degrees=self.LOOK_DOWN - self.sensor.tilt())
+        for k, action in enumerate((None, "RotateLeft", "RotateLeft")):
+            if action:
+                self.recorder.step(self.c, action, degrees=90)
+            v = self._photo()
+            v.mapped = False
+            out.append(v)
+        return out
+
     def _enlarge(self, v: View, x: float, y: float, zoom: float = 3.0) -> View:
         """Close-up cut out of a photo already taken."""
         half = 0.5 / zoom
@@ -122,16 +153,18 @@ class PoiAgent(VisionAgent):
             return None
         w = v.frame.rgb.shape[1]
         x = (intr.cx + intr.fx * math.tan(math.radians(bearing))) / w
-        drop = p.cam_height - (0.0 if pin.kind != "surface" else 0.9)       # counters are ~0.9 m high
-        y = 0.5 + drop / (d * math.cos(math.radians(bearing))) / 2
-        return x, min(y, 0.95)
+        drop = p.cam_height - (0.0 if pin.kind != "surface" else pin.height)
+        below = math.atan2(drop, d * math.cos(math.radians(bearing))) - math.radians(p.pitch_deg)
+        if abs(below) > math.radians(43):             # above or below the picture
+            return None
+        return x, min(0.5 + math.tan(below) / 2, 0.95)
 
     # --- asking GPT ---------------------------------------------------------------
     def _survey(self, views, captions) -> None:
         self.views = views
         before = self.grid.log.copy(), self.grid.observed.copy()
         for v in views:
-            if v.closeup is None:
+            if v.closeup is None and v.mapped:
                 self._add_to_map(v.frame)
         pose = self.sensor.read().pose
         open_ = [p for p in self.pins if p.open]
@@ -144,9 +177,7 @@ class PoiAgent(VisionAgent):
         if self.ruled_out:
             lines.append("Objects already checked up close, NOT the target: " +
                          "; ".join(w for w, _ in self.ruled_out))
-        topdown = render_topdown(self.grid, pose, frontiers=[(p.id, p.xz) for p in open_])
-        r = self.brain.survey(self.target, list(zip(captions, (v.shown for v in views))), topdown,
-                              "\n".join(lines))
+        r = self.brain.survey(self.target, list(zip(captions, (v.shown for v in views))), "\n".join(lines))
         self.calls += 1
         # Reuse the shared handling of the target box and mirrors; points double as labelled objects
         # so that they show up in the debug video.
@@ -183,7 +214,12 @@ class PoiAgent(VisionAgent):
                 if p.open:
                     p.chance = max(p.chance, chance)
                 return                                # known place (if closed: it stays closed)
-        self.pins.append(Pin(len(self.pins) + 1, q["what"][:60], q["kind"], det.world_xz, chance))
+        from robot.geometry import _ray_dir
+        f = v.frame
+        dx, dy, dz = _ray_dir(x * f.rgb.shape[1], y * f.rgb.shape[0], f.pose, f.intr)
+        height = f.pose.cam_height + det.distance / max(math.hypot(dx, dz), 1e-6) * dy
+        self.pins.append(Pin(len(self.pins) + 1, q["what"][:60], q["kind"], det.world_xz, chance,
+                             height=float(min(max(height, 0.0), 2.0))))
         self.log(f"      pin {len(self.pins)}: {q['what'][:60]} ({q['kind']}, {det.distance:.1f} m away, "
                  f"chance {chance:.0f})")
 
@@ -274,10 +310,17 @@ class PoiAgent(VisionAgent):
             turn = self._rel(pin.xz, p)[1]
             if abs(turn) > 3:
                 self.recorder.step(self.c, "RotateRight" if turn > 0 else "RotateLeft", degrees=abs(turn))
+            low = pin.height < self.LOW and self._can_tilt()
+            if low:                                   # on the floor: level, it would be out of the picture
+                self._tilt((*pin.xz, pin.height))
             v = self._photo()
-            self._survey([v, self._enlarge(v, 0.5, 0.7, 2.0)],
-                         [f"VIEW 0: standing at pin {pin.id} ({pin.what})",
-                          "VIEW 1: CLOSE-UP of the lower middle of view 0"])
+            v.mapped = not low
+            # (Level, the place is a little below the middle; looked at, it is in the middle.)
+            self._survey([v, self._enlarge(v, 0.5, 0.5 if low else 0.7, 2.0)],
+                         [f"VIEW 0: standing at pin {pin.id} ({pin.what})" + (", looking down at it" if low else ""),
+                          f"VIEW 1: CLOSE-UP of the {'middle' if low else 'lower middle'} of view 0"])
+            if low and self._target_view() is None:
+                self._tilt(None)
         else:
             self._look_around()
 
@@ -293,6 +336,16 @@ class PoiAgent(VisionAgent):
         yaw = self.sensor.read().pose.yaw_deg
         self._survey(views, [f"VIEW {i}: {_side(_wrap(v.frame.pose.yaw_deg - yaw))}"
                              for i, v in enumerate(views)])
+        if self._target_view() is not None or not self._can_tilt():
+            return
+        # Not seen at eye height: the floor around the robot, which the level pictures don't show.
+        self.dbg["status"] = "looking down around me"
+        level = yaw
+        views = self._down_photos()
+        self._survey(views, [f"VIEW {i}: {_side(_wrap(v.frame.pose.yaw_deg - level))}, looking DOWN at the floor "
+                             f"around the robot" for i, v in enumerate(views)])
+        if self._target_view() is None:               # (seen: stay tilted, for the close look at it)
+            self._tilt(None)
 
     def run(self, max_steps: int) -> dict:
         """`max_steps` = the most GPT surveys to spend."""

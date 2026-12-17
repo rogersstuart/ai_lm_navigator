@@ -55,9 +55,9 @@ available.
 
 ## The code
 
-**Current agent: `agent.py` with `--brain vision` (default), in `robot/brain.py`.** Every decision
-sends GPT the camera frame(s) AND a top-down map built from depth (`robot/topdown.py`), and GPT picks
-the action (go_to an image point, explore a numbered edge, turn, ...). The stack below drives.
+**`--brain vision`, in `robot/brain.py`.** Every decision sends GPT the camera frame(s), and in words what the
+robot's map knows (numbered unexplored edges, remembered objects); GPT picks the action (go_to an image point, explore
+a numbered edge, turn, ...). No picture of the map since 2026-12-17 (user decision, see "Search" below). The stack below drives.
 The user decided this explicitly: **the deciding model must see frames** (the older text-only
 deciders worked poorly). `--brain ranker` is the older detector + text ranker, kept for comparison.
 `success` is confirmed by the simulator; `claimed` is only the robot's belief. Tests:
@@ -223,6 +223,21 @@ clutter drives 24 of 25 and 26 bumps (25 and 27 without; the miss is the egg-bes
 it too with other clutter). Depth model error on single pictures unchanged (39-76% either way). Searching with the real
 GPT on these pictures is not measured yet (costs money).
 
+**Search: looking down, and the map (user requests 2026-12-17).** When GPT does not see the target in the level
+look-around, the robot looks around once more with its head tilted down 40 degrees (`PoiAgent.LOOK_DOWN`; the level
+head sees no floor nearer than 1.6 m) and asks again; seen there, the head stays down for the close look. Those pictures
+stay out of the map (tilted, phantom obstacles). Pins remember their height (`Pin.height`): one on the floor is visited
+looking down at it. Test: `test_search_looks_down_when_not_seen_at_eye_height`.
+**GPT gets no map (user decision 2026-12-17):** only photos, and in words the pinned places, unexplored edges and
+remembered objects (distance and direction). `robot/topdown.py` is gone. Trial before that, with the real GPT (`eval/metrics.py --sim mujoco
+--scenes FloorPlan1,FloorPlan2,FloorPlan5,FloorPlan10 --targets Mug,Apple,Bread --max-steps 10`, same starts, look-down
+on in both): with the map 8 of 11 found, 2 wrong claims, 62 questions, 114k tokens in / 42k out, 31 m driven; without
+it 9 of 11, 1 wrong claim, 65 questions, 104k in / 46k out, 20 m. The map is ~340 input tokens a survey (~12%); output
+tokens (GPT's reasoning) are the larger cost either way. 11 searches each: no sign the map helps. `eval/metrics.py`
+prints GPT questions and tokens per search (`VisionBrain.used`).
+The app's live-view test stalled once per run (~235 ms, limit 150) in 3 of 8 runs with the look-down, never without it and
+not in the last 5; not pinned down (the search takes 3 more pictures with 9 high-resolution tiles each).
+
 **Hard rule from the user: no fake depth.** Any depth that reaches GPT (map, distances, remembered
 objects) comes from the depth model. `--brain vision` refuses `--depth thor`; simulator depth exists
 only for `eval/depth_eval.py`. Scale comes from the camera height (`robot/scale.py`): find the lowest
@@ -266,8 +281,9 @@ drop every light silently. MuJoCo's classic renderer hangs on this GPU.
 ## Key decisions & constraints (already settled — don't relitigate)
 
 - **Simulator: AI2-THOR / ProcTHOR** (free, interactive, the de-facto LLM-agent nav platform).
-- **Observations: camera frames + top-down depth map to the deciding model** (user decision,
-  Dec 2026; replaces the original "semantic text, not pixels").
+- **Observations: camera frames to the deciding model, plus what the map knows in words** (user decision,
+  Dec 2026; replaces the original "semantic text, not pixels"). The top-down map picture was dropped 2026-12-17
+  (user decision, after a trial: it did not help).
 - **Cost-sensitive ("cheap"):** prefer free/low-cost; one multi-image LLM call per decision, not per motor step.
 - **LLM:** OpenAI, default `gpt-6-luna` (user's choice; `gpt-5.4-mini` mistook a vase and a pot for a mug), via `OPENAI_API_KEY`.
 

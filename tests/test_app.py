@@ -155,7 +155,8 @@ def test_whole_run_and_its_prompt_log(base, s):
     asks = [i for i in log["items"] if i["kind"] == "ask"]
     assert [a["question"] for a in asks][0] == "survey" and asks[-1]["question"] == "identify"
     assert all(a["status"] == "done" and a["tokens"]["in"] == 3100 for a in asks)
-    assert asks[0]["images"][-1]["caption"].startswith("MAP") and "eyes and judgement" in asks[0]["system"]
+    assert "eyes and judgement" in asks[0]["system"]
+    assert all(i["caption"].startswith("VIEW") for i in asks[0]["images"])          # (photos only, no map)
     assert "Mug (a cup counts too)" in asks[0]["text"] and "VIEW" not in asks[0]["text"]
     for im in (i for a in asks for i in a["images"]):
         assert call(base, f"/runs/{st['run']}/{im['src']}")[1][:2] == b"\xff\xd8"

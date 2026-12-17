@@ -190,6 +190,63 @@ def test_the_robot_gets_pictures_from_real_cameras(c):
     assert detail(zoom) < detail(clean_zoom), (detail(zoom), detail(clean_zoom))
 
 
+def test_search_looks_down_when_not_seen_at_eye_height(c):
+    """A mug on the floor 0.9 m ahead is below the level picture: not seen there, the robot looks again with its head
+    tilted down, finds it, and identifies it with the head still down."""
+    import numpy as np
+    from robot.controller import Follower
+    from robot.depth import DepthSource
+    from robot.mapping import OccupancyGrid
+    from robot.memory import ObjectMemory
+    from robot.planner import Planner
+    from robot.poi import PoiAgent, PoiBrain
+    from robot.runner import Recorder
+    from robot.sensors import ThorSensorSource
+    from test_brain import FakeClient
+    mug = next(o for o in c.objects if o["type"] == "Mug")
+    c.layout = None
+    c.reset("FloorPlan10")
+    x, z = _open_floor(c)
+    assert c._change({"id": mug["id"], "x": x, "z": z + 0.9}) == "done"
+    c.reset(start=(x, z, 0.0))
+    p = next(o for o in c.objects if o["id"] == mug["id"])["pos"]
+
+    def where(pose):                                  # the mug in a picture taken from `pose`, 0..1, or None
+        a, q = math.radians(pose.yaw_deg), math.radians(pose.pitch_deg)
+        f = np.array([math.sin(a) * math.cos(q), math.cos(a) * math.cos(q), -math.sin(q)])
+        u = np.array([math.sin(a) * math.sin(q), math.cos(a) * math.sin(q), math.cos(q)])
+        v = p - np.array([pose.x, pose.z, pose.cam_height])
+        if v @ f <= 0.1:
+            return None
+        px, py = 0.5 + (v @ np.cross(f, u)) / (v @ f) / 2, 0.5 - (v @ u) / (v @ f) / 2
+        return (px, py) if 0.05 < px < 0.95 and 0.05 < py < 0.95 else None
+
+    class Exact(DepthSource):                         # tests only: never used with a real model
+        def depth(self, event):
+            return c.camera.true_depth(*c._axes()).astype(np.float32)
+    box = {}
+
+    def policy(req):
+        for i, v in enumerate(box["a"].views):
+            at = where(v.frame.pose) if v.closeup is None else None
+            if at:
+                return {"scene": "s", "target": {"view": i, "box": [at[0] - .03, at[1] - .03, at[0] + .03, at[1] + .03]},
+                        "points": [], "pins": [], "surfaces": []}
+        return {"scene": "s", "target": None, "points": [], "pins": [], "surfaces": []}
+    sensor, grid, rec = ThorSensorSource(c, depth_source=Exact()), OccupancyGrid(), Recorder()
+    tilts = []
+    sensor_read = sensor.read
+    sensor.read = lambda *a: (tilts.append(c.horizon), sensor_read(*a))[1]
+    a = PoiAgent(c, sensor, grid, Follower(c, sensor, grid, Planner(grid), recorder=rec), ObjectMemory(),
+                 PoiBrain(model="m", client=FakeClient(policy)), "Mug", rec, log=lambda *_: None)
+    box["a"] = a
+    res = a.run(4)
+    assert res["claimed"] and a.calls == 2, (res, a.calls)        # level look, then the look down
+    assert max(tilts) >= 35 and math.dist(a.claim["xz"], p[:2]) < 0.25, (max(tilts), a.claim)
+    c.layout = None
+    c.reset("FloorPlan10")
+
+
 def test_zoom_shows_what_was_pointed_at(c):
     from test_brain import _reply
     for turn_away in (0, 90):                         # still facing it / it was an earlier picture

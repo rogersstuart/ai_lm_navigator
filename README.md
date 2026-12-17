@@ -12,8 +12,8 @@ policy** — moved to a simulator built for embodied AI, where LLM navigation ac
   for LLM-agent navigation research. No API keys, no scene-license friction.
 - **Free Colab GPU**: AI2-THOR renders headlessly via `CloudRendering` (Vulkan) on Colab's
   free tier — the cheapest way to get real rendering without owning a GPU.
-- **GPT sees what the robot sees**: each decision sends the camera frames plus a top-down map
-  built from depth, and GPT picks the next action (`robot/brain.py`). Planning, driving and
+- **GPT sees what the robot sees**: each decision sends the camera frames, plus what the robot's
+  map knows in words, and GPT picks the next action (`robot/brain.py`). Planning, driving and
   localization stay classical. (`navigator.py` is the original text-only v0.)
 
 ## Ported IP from v1

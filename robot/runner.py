@@ -146,7 +146,7 @@ def add_objects_arg(ap) -> None:
 def add_brain_arg(ap) -> None:
     ap.add_argument("--brain", choices=["poi", "vision", "ranker"], default="poi",
                     help="poi=GPT pins places worth checking, the robot visits them by itself; "
-                         "vision=GPT sees the camera frames + top-down map and picks every action; "
+                         "vision=GPT sees the camera frames and picks every action; "
                          "ranker=older text-only landmark ranking + scripted search")
 
 

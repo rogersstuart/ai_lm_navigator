@@ -1,7 +1,7 @@
 """The vision brain: ONE model looks at the camera frames and decides what the robot does.
 
-Every decision sends GPT the actual camera image(s), a top-down map built from depth, and its own
-notes + recent action results. It answers with what it sees (target box, landmarks, mirrors/glass)
+Every decision sends GPT the actual camera image(s), its own notes + recent action results, and in words what the
+map knows (unexplored edges, remembered objects). No picture of the map: it did not help (CLAUDE.md, 2026-12-17). It answers with what it sees (target box, landmarks, mirrors/glass)
 AND the next action, so seeing and deciding can't disagree. The stack below still does the honest
 work: depth places image points in the world, A* plans, the follower drives, the EKF tracks pose.
 
@@ -23,7 +23,6 @@ import numpy as np
 
 from robot.perception import _is_reflective, _jpeg_b64, localize_box, surface_mask
 from robot.targets import describe
-from robot.topdown import render_topdown
 
 ACTIONS = ("go_to", "go_to_object", "turn", "forward", "look_around", "zoom", "explore", "done", "give_up")
 
@@ -34,19 +33,17 @@ choose its next action; a lower-level navigator drives.
 Each turn you get:
 - VIEW images: camera pictures taken from where the robot is now (90 degree field of view). Image \
 coordinates are normalized [x, y]: x 0=left..1=right, y 0=top..1=bottom.
-- A top-down MAP built from the robot's depth sensing. The robot is the red triangle and always \
-faces UP. White = open floor, black = obstacle, grey = not seen yet. Blue numbered circles = \
-unexplored edges. Dots = remembered objects. Depth is imperfect: when map and camera disagree, \
-trust the camera.
-- Your NOTES and the results of recent actions.
+- In words: the numbered unexplored edges of the robot's own map (distance and direction), remembered \
+objects, your NOTES and the results of recent actions. The map comes from depth sensing, which is \
+imperfect: when it and the camera disagree, trust the camera.
 
 Actions (set unused fields to null):
 - go_to: drive toward something you can see. Give `view` and `point`. Point at open FLOOR you want \
 to reach (a doorway, past a counter), or at an object to drive up to it. This is your main action.
 - go_to_object: drive back to a remembered object that is not in view. Give `object`.
 - turn: rotate in place. Give `degrees`, positive = right, negative = left.
-- forward: drive straight without the map, stopping on contact. Give `meters`, negative = back up. \
-Use when the map wrongly blocks you or you must back out.
+- forward: drive straight without planning, stopping on contact. Give `meters`, negative = back up. \
+Use when the robot wrongly thinks the way is blocked, or you must back out.
 - look_around: sweep the camera left, ahead, right and get all three views.
 - zoom: get a sharp close-up of something in the picture. Give `view`, `point` (right ON the thing, \
 not beside it) and `zoom` (2-6). The robot faces it if needed but does not drive. Use it to identify \
@@ -106,6 +103,17 @@ class VisionBrain:
         self.client = client
         self.notes = ""
 
+    used = {"calls": 0, "in": 0, "out": 0}           # all brains together, for eval/metrics.py
+
+    def _create(self, **request):
+        resp = self.client.chat.completions.create(**request)
+        use = getattr(resp, "usage", None)
+        VisionBrain.used["calls"] += 1
+        if use is not None:
+            VisionBrain.used["in"] += getattr(use, "prompt_tokens", 0) or 0
+            VisionBrain.used["out"] += getattr(use, "completion_tokens", 0) or 0
+        return resp
+
     def _ask(self, system: str, text: str, pictures, name: str, schema: dict) -> dict:
         """One question with pictures [(caption, rgb)]; returns the reply parsed against `schema`."""
         content = [{"type": "text", "text": text}]
@@ -114,7 +122,7 @@ class VisionBrain:
             content.append({"type": "image_url", "image_url": {
                 "url": f"data:image/jpeg;base64,{_jpeg_b64(rgb)}", "detail": "high"}})
         for _ in range(2):                            # one re-ask for an empty/cut-off reply
-            resp = self.client.chat.completions.create(
+            resp = self._create(
                 model=self.model,
                 messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
                 response_format={"type": "json_schema", "json_schema": {
@@ -127,19 +135,17 @@ class VisionBrain:
                 continue
         raise RuntimeError(f"{self.model} returned no usable answer twice in a row")
 
-    def decide(self, target: str, views, topdown, situation: str) -> dict:
+    def decide(self, target: str, views, situation: str) -> dict:
         """`views` = [(caption, rgb)]; returns the parsed reply (see SCHEMA)."""
         reply = self._ask(SYSTEM_PROMPT, f"TARGET: {describe(target)}\n{situation}\n"
-                          f"NOTES: {self.notes or '(none yet)'}",
-                          list(views) + [("MAP (top-down, robot faces up)", topdown)],
-                          "robot_decision", SCHEMA)
+                          f"NOTES: {self.notes or '(none yet)'}", list(views), "robot_decision", SCHEMA)
         self.notes = str(reply.get("notes") or "")[:2000]
         return reply
 
     def identify(self, target: str, crop) -> dict:
         """Second look before declaring success: name what is in a zoomed-in crop, THEN judge it.
         Asked without the search context, so the wish to have found it can't colour the answer."""
-        resp = self.client.chat.completions.create(
+        resp = self._create(
             model=self.model,
             messages=[{"role": "user", "content": [
                 {"type": "text", "text":
@@ -171,7 +177,7 @@ class VisionBrain:
                 "right may be swapped from where the hand looks.")
         photo = lambda p: {"type": "image_url", "image_url": {
             "url": f"data:image/jpeg;base64,{_jpeg_b64(p)}", "detail": "high"}}
-        resp = self.client.chat.completions.create(
+        resp = self._create(
             model=self.model,
             messages=[{"role": "user", "content": [
                 {"type": "text", "text":
@@ -207,7 +213,7 @@ class VisionBrain:
                  "at what they hold (very close)."]
         if len(pictures) > 1:
             views.append("PHOTO 2: the hand seen from the robot's head; the arm may hide part of it.")
-        resp = self.client.chat.completions.create(
+        resp = self._create(
             model=self.model,
             messages=[{"role": "user", "content": [
                 {"type": "text", "text":
@@ -234,6 +240,7 @@ class View:
     surfaces: list = field(default_factory=list)
     window: tuple = (0.0, 0.0, 1.0, 1.0)              # the part of `frame` this view shows
     closeup: object = None                            # its sharp picture, if it is a close-up
+    mapped: bool = True                               # False: kept out of the map (taken with the head tilted down)
 
     @property
     def shown(self):
@@ -373,14 +380,11 @@ class VisionAgent:
                 self._add_to_map(v.frame)
         pose = self.views[-1].frame.pose
         self._refresh_frontiers(pose)
-        topdown = render_topdown(
-            self.grid, pose, [(e["label"], e["world_xz"]) for e in self.memory.objects],
-            [(i + 1, xz) for i, xz in enumerate(self.frontiers)], self.target)
         captions = [f"VIEW {i}: {_side(_wrap(v.frame.pose.yaw_deg - pose.yaw_deg))}"
                     if v.closeup is None else f"VIEW {i}: CLOSE-UP of part of view {i - 1}"
                     for i, v in enumerate(self.views)]
         reply = self.brain.decide(self.target, list(zip(captions, (v.shown for v in self.views))),
-                                  topdown, self._situation(step, max_steps, pose))
+                                  self._situation(step, max_steps, pose))
         self._ingest(reply, step, before)
         return reply
 
@@ -412,7 +416,7 @@ class VisionAgent:
             for v in self.views:
                 if v.surfaces:
                     v.frame.surface = surface_mask(v.surfaces, v.frame.depth.shape)
-                if v.closeup is None:
+                if v.closeup is None and v.mapped:
                     self._add_to_map(v.frame)
         for v in self.views:
             self.memory.update(v.dets, step, v.frame.pose)
